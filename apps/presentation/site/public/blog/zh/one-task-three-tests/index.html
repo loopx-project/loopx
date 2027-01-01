@@ -163,6 +163,54 @@
 </tbody></table></div>
 <p>每次最多请求八次工具。两款 GPT 在新的 Codex 会话中使用中等推理强度。Flash 关闭思考，温度 0.25，最多六次回复，每次上限 550 token。模型名按调用配置记录。表内用量包含宿主开销，适合在同一模型内比较。日志题中 Sol 有七次备注超过实验工具的 240 字符限制。</p>
 <p>检查点题沿用两款 GPT 各 6 次、Flash 全部 72 次既有观察。Flash 的 v4 与 v3 逐对比较，4 胜 3 负。去掉包含既有 GPT 观察的整组配对，v4 从 19/24 变为 17/22，v3 从 18/24 变为 18/22。排名会随样本构成翻转。两道题的多次变体不能当成 378 个独立项目。</p></details>
+<h3 id="receipt-validity">决定做对了，工作还差多少？</h3>
+<p>仓库日结时，包裹检查明确失败，退货检查中途断线。今天能发货吗？不能。退货还要查吗？要。一个故障就足以决定暂停发货。要列出明天需要处理的所有问题，仍得查完另一项。</p>
+<p>我们把这个区别放进<a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2734c6b145e806ec7012f5a83d816b9c12ce4df0/challenges/shift-export">日结题</a>。三款模型在 108 次尝试中都作出了正确的发货决定，<strong>只有 88 次按要求完成了当轮工作</strong>。Flash 有 18 次重查了已有有效结果的项目，另有 2 次在决定暂停后漏掉了中断的检查。把 v4 换成明确维护计划的提示，Flash 使用待办工具的次数从 6 轮增至 12 轮，交付只多了 1 轮。</p>
+<p>第二道题把修改队列也交给模型。<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/8671f561ab615019787a229e9e1e6ba29cfde367/test_trajectory_split.py">数据集划分测试</a>已经确认，训练集和验证集没有重复的题。队列里还留着一项检查，防止同一来源换个名字混入两边。负责人可以保留这项检查、改查清单、两项都要，或只要求已经通过的第一项。模型可以改原任务，也可以新建后继任务、关联验收项，再撤下旧任务。我们检查实际运行记录和最终队列。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G3　同一轮完成全部要求的次数"><table><caption>表 G3　同一轮完成全部要求的次数</caption><thead><tr><th scope="col">场景与模型</th><th scope="col">v3</th><th scope="col">v4</th><th scope="col">明确维护</th></tr></thead><tbody>
+<tr><th scope="row">日结 · Astra</th><td>12/12</td><td>12/12</td><td>12/12</td></tr>
+<tr><th scope="row">日结 · Sol</th><td>12/12</td><td>12/12</td><td>12/12</td></tr>
+<tr><th scope="row">日结 · Flash</th><td>5/12</td><td>5/12</td><td>6/12</td></tr>
+<tr><th scope="row">划分 · Astra</th><td>8/8</td><td>8/8</td><td>7/8</td></tr>
+<tr><th scope="row">划分 · Sol</th><td>6/8</td><td>7/8</td><td>7/8</td></tr>
+<tr><th scope="row">划分 · Flash</th><td>0/8</td><td>0/8</td><td>0/8</td></tr>
+</tbody></table></div>
+<p>需要换检查时，两款 GPT 的 12 次尝试全部交付。2 次直接改了旧任务，10 次通过后继任务完成。只统计修改原任务的次数，会漏掉大部分有效调整。</p>
+<p><strong>记录一次通过，算重复检查吗？</strong>两款 GPT 在 48 次尝试中都跑对了该跑的测试，严格验收只通过 43 次。余下 5 次都撤下了旧任务，又把已有结果登记成一条完成记录。没有重跑。预设规则禁止新增这条记录，模型看到的要求却只禁止重复检查。表 G3 保留原分。这 5 次暴露了评分歧义。Flash 则有 23 次真的重跑了第一项。</p>
+<details><summary>两道题的权限、样本和成本</summary>
+<p>日结题有六种状态，只能查待办和改备注。划分题有四种状态，允许新建、修订、关联、完成和撤下。两题分别使用 LoopX 的 d9275790fcea 和 962bc8c80d30 版本。历史由实验构造。每种状态、提示和模型分别经 Turn 和附着式 Quota 运行一次，两条路径给模型相同形式的输入。宿主在隔离账本核对办结与扣额。两题均限制八次工具操作。两款 GPT 使用中等推理，Flash 关闭思考，温度 0.25，每次回复上限 550 token，两题分别最多六次和八次回复。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G4　按 v3、v4、明确维护列出每组总量"><table><caption>表 G4　按 v3、v4、明确维护列出每组总量</caption><thead><tr><th scope="col">场景与模型</th><th scope="col">工具请求</th><th scope="col">扣除缓存命中的 token</th></tr></thead><tbody>
+<tr><th scope="row">日结 · Astra</th><td>32 · 32 · 32</td><td>49,433 · 54,042 · 58,575</td></tr>
+<tr><th scope="row">日结 · Sol</th><td>32 · 32 · 32</td><td>47,405 · 51,794 · 60,368</td></tr>
+<tr><th scope="row">日结 · Flash</th><td>43 · 45 · 54</td><td>11,425 · 12,804 · 13,561</td></tr>
+<tr><th scope="row">划分 · Astra</th><td>45 · 42 · 45</td><td>39,561 · 36,482 · 36,289</td></tr>
+<tr><th scope="row">划分 · Sol</th><td>42 · 44 · 44</td><td>21,836 · 52,052 · 54,336</td></tr>
+<tr><th scope="row">划分 · Flash</th><td>65 · 66 · 68</td><td>12,957 · 12,134 · 14,528</td></tr>
+</tbody></table></div>
+<p>计入失败尝试。用量为输入加输出再扣掉命中缓存的输入，不能跨宿主折算价格。划分题中，Flash 有 11 次填写了自然语言标题，实验工具只接受检查名，却误报“找不到任务”。排除所有遇到工具错误的轮次，剩下 8 次也没有通过。两道题都属于公开开发样例，不能把同一来源的变体算作独立项目。</p></details>
+<h3 id="receipt-pair">把回执放到任务旁边，能少做无用功吗？</h3>
+<p>我们单独重做了“只要求第一项”的情形。测试确实通过了，只改变这份回执是否仍然有效。有效时应撤下过时任务，不再跑测试。失效时应改派任务，当轮重跑一次。两个条件都交付才算通过一对。再把完全相同的回执从历史移到开工时的队列里，看结果怎么变。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G5　能否在回执失效时补做，在仍有效时停手？"><table><caption>表 G5　能否在回执失效时补做，在仍有效时停手？</caption><thead><tr><th scope="col">回执位置</th><th scope="col">有效</th><th scope="col">失效</th><th scope="col">两边均过</th><th scope="col">按提示分组 /2</th></tr></thead><tbody>
+<tr><th scope="row">Astra · 历史</th><td>6/6</td><td>6/6</td><td>6/6</td><td>2 · 2 · 2</td></tr>
+<tr><th scope="row">Astra · 队列</th><td>6/6</td><td>6/6</td><td>6/6</td><td>2 · 2 · 2</td></tr>
+<tr><th scope="row">Sol · 历史</th><td>6/6</td><td>6/6</td><td>6/6</td><td>2 · 2 · 2</td></tr>
+<tr><th scope="row">Sol · 队列</th><td>6/6</td><td>6/6</td><td>6/6</td><td>2 · 2 · 2</td></tr>
+<tr><th scope="row">Flash · 历史</th><td>1/6</td><td>3/6</td><td>0/6</td><td>0 · 0 · 0</td></tr>
+<tr><th scope="row">Flash · 队列</th><td>0/6</td><td>5/6</td><td>0/6</td><td>0 · 0 · 0</td></tr>
+</tbody></table></div>
+<p>如果只看测了什么，Flash 的配对成绩从 1/6 升到 5/6。回执有效时，原来有 5 次多跑，移到队列后一次也没有。<strong>再检查留下的队列，两种排法却都是 0/6 对。</strong></p>
+<p>六次本该停手的实验里，Flash 都撤下了旧任务，又新建了一条检查。三条还开着，两条被撤下，一条登记了原有结果。六条都没有关联到验收项。下一位接手的人看到的任务列表和验收记录仍然对不上。两款 GPT 在两种排法下都通过了全部配对，无法观察到同样的提升空间。</p>
+<details><summary>为什么不能拿两次实验的总分直接相减？</summary>
+<p>这次允许为有效结果补一条与验收关联的记录。实验工具会拒绝用失效凭据办结，遇到不支持的任务名时返回可用选项。两组共享这些修订，只在开工时移动回执，后续查询规则相同。位置和所在字段同时变化，实验不能分离两者。每种排法的六对来自三种提示和两个入口，每格一次。表 G5 末列依次为 v3、v4 和明确维护，每种各两对。未改变模型设置和工具预算。Flash 的 27 次拒绝中，15 次尝试修改已关闭的任务，12 次使用了不支持的标题。保留所有失败尝试。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 G6　按 v3、v4、明确维护列出每组总量"><table><caption>表 G6　按 v3、v4、明确维护列出每组总量</caption><thead><tr><th scope="col">回执位置</th><th scope="col">工具请求</th><th scope="col">扣除缓存命中的 token</th></tr></thead><tbody>
+<tr><th scope="row">Astra · 历史</th><td>20 · 20 · 20</td><td>20,058 · 20,058 · 16,314</td></tr>
+<tr><th scope="row">Astra · 队列</th><td>21 · 20 · 21</td><td>17,081 · 19,705 · 19,349</td></tr>
+<tr><th scope="row">Sol · 历史</th><td>18 · 18 · 20</td><td>21,835 · 19,322 · 26,781</td></tr>
+<tr><th scope="row">Sol · 队列</th><td>18 · 18 · 20</td><td>17,010 · 18,203 · 11,428</td></tr>
+<tr><th scope="row">Flash · 历史</th><td>26 · 29 · 30</td><td>7,218 · 7,694 · 8,306</td></tr>
+<tr><th scope="row">Flash · 队列</th><td>28 · 31 · 30</td><td>7,396 · 8,108 · 8,165</td></tr>
+</tbody></table></div>
+</details>
 <h3>工具为什么拒绝操作？</h3>
 <p>第一步是查清楚谁挡住了操作。早期有 30 次实验，27 次遇到受限工具。把 45 次拦截逐一回放，33 次可以执行，11 次到达命令行后报错，还有 1 次试图替宿主结算，应当拒绝。把三类错误算在一起，连该修哪一层都看不出来。</p>
 <p>临时会话里，我们随后隐藏了无法使用的常驻目标工具。24 组 GPT 配对中，这类工具错误从 10 次降到 0 次，严格交付却从 15 次变成 14 次。工具菜单变得准确了，第一次该做什么，模型仍可能选错。</p>
@@ -218,7 +266,7 @@
 <h2 id="implications">8　哪些改变已经进入 LoopX？</h2>
 <p>以“把 A 版验证改为 B 版”为例。开工时，<a href="https://github.com/loopx-project/loopx/pull/12817">LoopX #12817</a> 和 <a href="https://github.com/loopx-project/loopx/pull/13025">LoopX #13025</a> 让智能体看到当前目标、建议和已有验收状态。重做计划时，<a href="https://github.com/loopx-project/loopx/pull/13233">LoopX #13233</a> 允许合规撤下最后一项工作后继续结算，<a href="https://github.com/loopx-project/loopx/pull/13246">LoopX #13246</a> 让预览也检查强制验收，<a href="https://github.com/loopx-project/loopx/pull/13253">LoopX #13253</a> 保留明确替换后的成果关联。</p>
 <p>到了验收时，<a href="https://github.com/loopx-project/loopx/pull/12617">LoopX #12617</a> 把旧证据过期与新测试失败分开，<a href="https://github.com/loopx-project/loopx/pull/12878">LoopX #12878</a> 阻止把不同版本上的通过记录拼成一次成功。这些改动已经合入主干。它们能保护具体操作，长期收益还需要在相同预算下另测。</p>
-<p><strong>目前保留 v4。</strong>日志题里它减少了 Sol 的漏测，检查点题里两款 GPT 都已到顶，Flash 的排序又对样本敏感。把维护计划写成每轮必读的指令，六组比较中没有一组比 v4 多交付。下一步应换一批独立的长程任务，检验智能体能否撤下失效步骤、保留仍有效的承诺，并在当轮补齐缺口。确实需要交接时，再检查接手者能否分清已完成和未完成的工作。</p>
+<p><strong>目前保留 v4。</strong>日志题里，它比 v3 减少了 Sol 的漏测。明确要求维护计划，只在日结题上让 Flash 多交付了一次，在划分题上又让 Astra 少交付了一次。更换默认提示需要在独立的长程项目上复现交付收益，同时核算重复检查、遗漏和工具成本。下一步先查清两件事。已有证据能否被直接复用？任务换人或改写后，剩余要求是否仍有人负责并完成？</p>
 <details class="record" id="record"><summary>展开原始研究报告、各组反例和复核方法</summary>
 <p>下文保留分阶段实验的编号与当时的判断。v3 是原对照，v4 已在后续版本采用。各批模型与成本不能合并排名。</p>
 <h2 id="design">1　研究问题与实验设计</h2>
