@@ -965,7 +965,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
 
     reviews = []
 
-    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False):
+    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False,
+            failure="no_typed_host_result"):
         waits, rechecked, executions, proofs = [], [], [], {}
         lineage = {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}
         effects = dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)
@@ -988,7 +989,7 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
                 inspection=dict(schema_version="loopx_turn_journal_inspection_v1", journal_consistent=True,
                                 replay_legal=True, journal_status="stopped", turn_key_matches=True, goal_matches=True,
                                 owner_matches=True, recorded_effects=effects),
-                incomplete_result=not dependency and (not reset or i == count - 1),
+                incomplete_result=failure if not dependency and (not reset or i == count - 1) else None,
                 delivered_live_steer=steer and i == count - 1,
                 stop=stopped, observed_at_ms=end_ms + elapsed,
             )
@@ -1039,14 +1040,15 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         return op, rechecked, waits
 
-    for count, delay in [(2, 300_000), (3, 600_000), (4, 1_200_000)]:
+    for count, delay in [(2, 300_000), (3, 600_000), (4, 1_200_000), (5, 2_400_000), (8, 18_000_000), (9, 18_000_000)]:
         for nomination in ("todo_other", "todo_a"):
             assert run(count, delay - 1, nominated=nomination) == (None, [], [(False, end_ms + delay)])
             op, checks, waits = run(count, delay, nominated=nomination)
             assert op == f"advancement.{'a' * 40}.progress.{count}" and not waits
             assert checks == ([] if nomination == "todo_a" else ["todo_a"])
     for nomination in ("todo_other", "todo_a"):
-        assert run(5, 3_600_000, nominated=nomination) == (None, [], [(False, None)])
+        for reason in (True, "unsupported_host_result_kind", "missing_host_execution_evidence"):
+            assert run(5, 86_400_000, nominated=nomination, failure=reason) == (None, [], [(False, None)])
     assert run(5, 0, reset=True)[1] == ["todo_a"]
     assert run(5, 0, steer=True, nominated="todo_a")[0].endswith(".progress.5")
     assert not reviews

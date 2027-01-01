@@ -1345,8 +1345,8 @@ def _journal_observation(
         if execution.get("result_kind") == "wait" and isinstance(receipt, Mapping):
             from ...control_plane.turn_driver.host_candidate import stopped_result_reason
 
-            if stopped_result_reason(journal, receipt) not in (None, "wait"):
-                facts["incomplete_result"] = True
+            if (reason := stopped_result_reason(journal, receipt)) not in (None, "wait"):
+                facts["incomplete_result"] = reason
         if "status" not in execution:
             facts["inspection"].update(recovery_decision=proof["recovery_decision"], completed_phases=journal["completed_phases"])
         if isinstance(journal.get("host"), Mapping):

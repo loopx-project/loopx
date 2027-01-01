@@ -147,7 +147,8 @@ function progressHistory(params: JsonObject): JsonObject {
       // Count only matching journal-backed waits. Model output errors and
       // ordinary dependencies must never extend one another's streak.
       const waiting = receipt.result_kind === "wait";
-      incomplete = waiting && proof.incomplete_result === true ? incomplete + 1 : 0;
+      const reason = proof.incomplete_result;
+      incomplete = waiting && (reason === true || typeof reason === "string") ? incomplete + 1 : 0;
       waits = waiting && !incomplete && ids.length === 1 && proof.delivered_live_steer !== true
         && closedTaskWindow(run, proof) ? waits + 1 : 0;
       if (final) stopWindow = taskStopWindow(receipt.result_kind, proof, incomplete, waits);
