@@ -384,3 +384,58 @@ def test_public_status_projects_verified_count_without_private_provider_ids(tmp_
     }
     assert CHAT_ID not in json.dumps(projection)
     assert MESSAGE_ID not in json.dumps(projection)
+
+
+def test_verified_gate_covers_only_the_current_blockage(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.blocked_transition_notice import (
+        collect_blocked_transition_notices,
+    )
+    from loopx.extensions.lark.goal_channel_contracts import semantic_key
+
+    path = tmp_path / "goal-channel.json"
+    _binding(path)
+    first = {
+        "role": "user",
+        "task_class": "user_gate",
+        "todo_id": "todo_first",
+        "status": "blocked",
+        "text": "Confirm the schedule",
+        "reason": "Awaiting a date",
+    }
+    second = {**first, "todo_id": "todo_second", "text": "Confirm the venue"}
+
+    def snapshot(*items: dict[str, str]) -> dict[str, object]:
+        return {
+            "attention_queue": {
+                "items": [{"goal_id": GOAL_ID, "user_todos": {"items": list(items)}}]
+            }
+        }
+
+    both = snapshot(first, second)
+    notices, _ = collect_blocked_transition_notices(both, GOAL_ID, {})
+    covered = {n["blocker_identity"]: n["blocker_revision"] for n in notices}
+    assert len(covered) == 2
+    payload = read_goal_channel_binding(path)
+    payload["bindings"][GOAL_ID]["receipts"]["gate"] = {
+        "kind": "gate_notification",
+        "message_id": "om_gate",
+        "readback_verified": True,
+        "target_generation": semantic_key("lark_goal_channel_target_v0", CHAT_ID),
+        "covered_blockers": covered,
+    }
+    write_goal_channel_binding(path, payload)
+
+    calls: list[list[str]] = []
+    assert _send(path, both, calls)["delivered_count"] == 2
+    # Omission cannot retire the other item in the same verified message.
+    _send(path, snapshot({**first, "status": "open"}), calls)
+    assert not any("+messages-send" in args for args in calls)
+    assert _send(path, both, calls)["delivered_count"] == 2
+    assert _send(path, both, calls)["delivered_count"] == 2
+    assert sum("+messages-send" in args for args in calls) == 1
+    receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+    assert receipts["gate"]["covered_blockers"] == covered
+    assert receipts["gate"]["readback_verified"] is True
+    assert [r["blocker_identity"] for r in receipts.values() if r["kind"] == "blocked_notice"] == [
+        "todo:todo_first"
+    ]

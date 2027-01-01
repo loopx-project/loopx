@@ -6,10 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.quota.blocked_transition_notice import (
-    collect_blocked_transition_notices,
-    build_blocked_transition_notice,
-)
+from ...control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from ...capabilities.manager_context.goal_notice import NoticeSynthesizer
 from .goal_channel_notice import render_channel_notice
 from .goal_channel_contracts import _gate_notice_projection
@@ -62,43 +59,46 @@ def _reconcile_receipts(
     receipts: dict[str, Any],
     observed: Mapping[str, Mapping[str, Any]],
     *,
-    notices: Sequence[Mapping[str, Any]] | None = None,
+    notices: Sequence[Mapping[str, Any]],
 ) -> bool:
-    notices_by_identity = (
-        {
-            str(entry["blocker_identity"]): entry
-            for entry in notices
-            if isinstance(entry, Mapping) and entry.get("blocker_identity")
-        }
-        if notices is not None
-        else None
-    )
-    changed = False
-    for key, receipt in list(receipts.items()):
-        if (not isinstance(receipt, Mapping)
-                or receipt.get("kind") != "blocked_notice"
-                or receipt.get("state") in BLOCKED_NOTICE_RETIRED_STATES):
-            continue
-        identity = str(receipt.get("blocker_identity") or "")
+    revisions = {entry["blocker_identity"]: entry["blocker_revision"] for entry in notices}
+
+    def retirement(identity: str, revision: object) -> BlockedNoticeReceiptState | None:
         item = observed.get(identity)
         if item is None:
-            continue  # A missing or paginated row is not a recovery observation.
-        status = normalize_todo_status(item.get("status"))
-        notice = (
-            notices_by_identity.get(identity)
-            if notices_by_identity is not None
-            else build_blocked_transition_notice(item)
-        )
-        state = None
+            return None  # An omitted or paginated row does not establish recovery.
         if item.get("superseded_by"):
-            state = BlockedNoticeReceiptState.SUPERSEDED
-        elif notice is not None:
-            if notice["blocker_revision"] != receipt.get("blocker_revision"):
-                state = BlockedNoticeReceiptState.SUPERSEDED
-        elif status == TODO_STATUS_OPEN:
-            state = BlockedNoticeReceiptState.RESUMED
-        elif status in TODO_TERMINAL_STATUS_VALUES:
-            state = BlockedNoticeReceiptState.RESOLVED
+            return BlockedNoticeReceiptState.SUPERSEDED
+        if identity in revisions:
+            # Even an open Todo can still be waiting for a resume condition.
+            return None if revisions[identity] == revision else BlockedNoticeReceiptState.SUPERSEDED
+        status = normalize_todo_status(item.get("status"))
+        if status == TODO_STATUS_OPEN:
+            return BlockedNoticeReceiptState.RESUMED
+        if status in TODO_TERMINAL_STATUS_VALUES:
+            return BlockedNoticeReceiptState.RESOLVED
+        return None
+
+    changed = False
+    for key, receipt in list(receipts.items()):
+        if not isinstance(receipt, Mapping):
+            continue
+        if receipt.get("kind") == "gate_notification":
+            # One message may cover several blockers. Preserve the original
+            # evidence and retire each item's deduplication independently.
+            retired = _mapping(receipt.get("retired_blockers"))
+            previous_count = len(retired)
+            for identity, revision in _mapping(receipt.get("covered_blockers")).items():
+                if identity not in retired and (state := retirement(identity, revision)) is not None:
+                    retired[identity] = state
+            if len(retired) != previous_count:
+                receipts[key] = {**receipt, "retired_blockers": retired}
+                changed = True
+            continue
+        if (receipt.get("kind") != "blocked_notice"
+                or receipt.get("state") in BLOCKED_NOTICE_RETIRED_STATES):
+            continue
+        state = retirement(str(receipt.get("blocker_identity") or ""), receipt.get("blocker_revision"))
         if state is not None:
             receipts[key] = {**receipt, "state": state, "reconciled_at": now_iso()}
             changed = True
@@ -233,15 +233,19 @@ def deliver_blocked_notices(
     receipts = _mapping(raw_binding.get("receipts"))
     changed = _reconcile_receipts(receipts, observed, notices=notices)
     candidates = []
+    target = semantic_key("lark_goal_channel_target_v0", chat_id)
+    covered: set[tuple[str, str]] = set()
+    for gate in receipts.values():
+        if (isinstance(gate, Mapping) and gate.get("kind") == "gate_notification"
+                and gate.get("readback_verified") is True and gate.get("target_generation") == target):
+            retired = _mapping(gate.get("retired_blockers"))
+            for identity, revision in _mapping(gate.get("covered_blockers")).items():
+                if identity not in retired and isinstance(revision, str):
+                    covered.add((identity, revision))
+
     for notice in notices:
-        # A verified steward gate message already explained this exact blocker.
-        # A changed revision or destination requires its own presentation.
-        covered = any(isinstance(r, Mapping) and r.get("kind") == "gate_notification"
-            and r.get("readback_verified") is True
-            and r.get("target_generation") == semantic_key("lark_goal_channel_target_v0", chat_id)
-            and (r.get("covered_blockers") or {}).get(notice["blocker_identity"]) == notice["blocker_revision"]
-            for r in receipts.values())
-        if covered:
+        # Verified gate messages cover only uninterrupted blockers at this destination.
+        if (notice["blocker_identity"], notice["blocker_revision"]) in covered:
             continue
         key, receipt = _receipt_for_notice(receipts, notice, goal_id=goal_id, chat_id=chat_id)
         if key not in receipts:
