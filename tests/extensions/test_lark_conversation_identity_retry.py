@@ -160,3 +160,52 @@ def test_observe_raises_exact_error_when_transient_retries_exhausted() -> None:
         )
     assert calls == 3
     assert sleeps == [0.25, 0.5]
+
+
+@pytest.mark.parametrize(("failed", "audience", "expected_calls"), [
+    ("bot", "group", 2), ("bot", "owner", 2), ("user", "owner", 2), ("user", "group", 1),
+])
+def test_zero_exit_verify_failure_rechecks_only_required_identities(failed, audience, expected_calls):
+    first = json.loads(_verified_payload())
+    first["identities"][failed] = {"available": False, "verified": False, "status": "verify_failed"}
+    calls = []
+
+    def runner(args, cwd, timeout):
+        calls.append(args)
+        return {"returncode": 0, "stdout": json.dumps(first) if len(calls) == 1 else _verified_payload()}
+
+    sleeps = []
+    observed = observe_lark_conversation_identity(
+        profile="test-app", audience=audience, runner=runner, cli_bin="lark-cli", sleep=sleeps.append)
+    assert observed["verified"] is True
+    assert calls == [["lark-cli", "--profile", "test-app", "auth", "status", "--verify", "--json"]] * expected_calls
+    assert sleeps == [0.25] * (expected_calls - 1)
+
+
+def test_owner_retry_requires_both_proofs_in_same_probe():
+    first, second = json.loads(_verified_payload()), json.loads(_verified_payload())
+    first["identities"]["user"] = {"available": False, "verified": False, "status": "verify_failed"}
+    second["identities"]["bot"] = {"available": False, "verified": False, "status": "not_configured"}
+    payloads = iter([first, second])
+    with pytest.raises(ValueError, match="selected App identity"):
+        observe_lark_conversation_identity(
+            profile="test-app", cli_bin="lark-cli", sleep=lambda _: None,
+            runner=lambda *_: {"returncode": 0, "stdout": json.dumps(next(payloads))})
+
+
+@pytest.mark.parametrize(("denied", "attempts"), [(True, 1), (False, 3)])
+def test_failed_probe_stays_closed_and_explicit_denial_wins(denied, attempts, caplog):
+    payload = json.loads(_verified_payload())
+    payload["identities"]["bot"] = {
+        "status": "verify_failed", "available": False, "verified": False, "message": "private diagnostic",
+    }
+    if denied:
+        payload["error"] = {"type": "permission"}
+    sleeps = []
+    with pytest.raises(ValueError, match="selected App identity"):
+        observe_lark_conversation_identity(
+            profile="test-app", cli_bin="lark-cli", sleep=sleeps.append,
+            runner=lambda *_: {"returncode": 0, "stdout": json.dumps(payload)})
+    assert len(sleeps) == attempts - 1
+    assert ("identity=bot attempts=3" in caplog.text) == (not denied)
+    assert "private diagnostic" not in caplog.text
