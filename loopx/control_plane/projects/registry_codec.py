@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -186,6 +186,12 @@ def _read_document(path: Path) -> _ProjectRegistryDocument:
 
 
 def _require_current_goal_activation(payload: dict[str, Any]) -> None:
+    generations = payload.get("goal_agent_generations", {})
+    if not isinstance(generations, dict) or any(
+        not isinstance(agents, dict) or any(type(n) is not int or n < 1 for n in agents.values())
+        for agents in generations.values()
+    ):
+        raise ProjectRegistryProtocolError("invalid Agent generations")
     goals = payload.get("goals")
     for goal in goals if isinstance(goals, list) else []:
         if isinstance(goal, dict):
@@ -201,6 +207,16 @@ def load_project_registry(path: Path) -> dict[str, Any]:
     payload = _read_document(path.expanduser()).payload
     _require_current_goal_activation(payload)
     return payload
+
+
+def observed_agent_generations(registry: Mapping[str, Any], goal: dict[str, Any]) -> dict[str, int]:
+    """Expose only live members with a nonzero epoch, never departed identities."""
+    from ...agent_registry import registered_agent_ids_for_goal
+
+    epochs = registry.get("goal_agent_generations", {}).get(goal["id"], {})
+    if not epochs:
+        return {}
+    return {agent: epochs[agent] for agent in registered_agent_ids_for_goal(goal) if agent in epochs}
 
 
 def decode_project_registry(raw_bytes: bytes) -> dict[str, Any]:
@@ -358,16 +374,53 @@ def _require_source_session_writer(document: _ProjectRegistryDocument) -> None:
         )
 
 
+def project_registry_commit_postimage(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Derive the committed payload from the locked or backed-up registry preimage."""
+    if before.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
+        return after
+
+    from ...agent_registry import registered_agent_ids_for_goal
+
+    key = "goal_agent_generations"
+    generations = before.get(key, {})
+    if key in after and after[key] != generations:
+        raise ProjectRegistryMutationError("Agent generations are owned by registry commits")
+
+    def by_id(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        rows = payload.get("goals")
+        return {row["id"]: row for row in rows if isinstance(row, dict)
+                and isinstance(row.get("id"), str)} if isinstance(rows, list) else {}
+
+    updated = dict(generations)
+    current = by_id(after)
+    for goal_id, old in by_id(before).items():
+        new = current.get(goal_id, {})
+        if old == new:
+            continue
+        removed = set(registered_agent_ids_for_goal(old)) - set(registered_agent_ids_for_goal(new))
+        # An old alias must not mask removal from the canonical coordination list.
+        removed.update(set(registered_agent_ids_for_goal({"coordination": old.get("coordination")}))
+                       - set(registered_agent_ids_for_goal({"coordination": new.get("coordination")})))
+        if removed:
+            epochs = dict(generations.get(goal_id, {}))
+            for agent in removed:
+                epochs[agent] = epochs.get(agent, 0) + 1
+            updated[goal_id] = epochs
+    return {**after, key: updated} if updated else after
+
+
 class ProjectRegistryTransaction:
     def __init__(
         self,
         path: Path,
         *,
         document: _ProjectRegistryDocument,
+        guards: ExitStack,
         existed: bool,
         mode: int | None,
     ) -> None:
         self._path = path
+        self._guards = guards
         self._document = document
         self._existed = existed
         self._mode = mode
@@ -393,11 +446,17 @@ class ProjectRegistryTransaction:
         if not isinstance(payload, dict):
             raise TypeError("project registry payload must be a JSON object")
         _require_current_goal_activation(payload)
+        if self._existed:
+            payload = project_registry_commit_postimage(self._document.payload, payload)
         wrote = not self._existed or payload != self._document.payload
         if not wrote:
             self._finished = True
             return False
 
+        if self._existed and self._document.format is not _ProjectRegistryFormat.STRICT_ENVELOPE_V2:
+            from ..goals.turn_publication import guard_debit_changes
+
+            guard_debit_changes(self._guards, self._path, self._document.payload, payload)
         encoded = _encode_document(
             payload,
             format=self._document.format,
@@ -510,7 +569,7 @@ def _registry_transaction(
         expanded,
         agent_id=agent_id,
         operation=operation,
-    ):
+    ), ExitStack() as guards:
         existed = expanded.exists()
         if existed:
             document = _read_document(expanded)
@@ -528,6 +587,7 @@ def _registry_transaction(
         yield ProjectRegistryTransaction(
             expanded,
             document=document,
+            guards=guards,
             existed=existed,
             mode=mode,
         )

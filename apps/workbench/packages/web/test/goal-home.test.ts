@@ -5,6 +5,7 @@ import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
+import { GoalHome, selectNewestAcceptanceTree } from '../src/components/GoalHome';
 import GoalSurfaceRenderer from '../src/components/GoalSurfaceRenderer';
 import { Api } from '../src/api';
 import { t } from '../src/i18n';
@@ -732,4 +733,62 @@ test('A review opens the exact missing evidence or failed criterion in the accep
     }
     assert.ok(calls.every(method => method === 'GET'));
   } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); }
+});
+
+test('GoalHome selects the newest AcceptanceTree revision across observations and live tree without regressing', async () => {
+  const makeTree = (revision: number, bestValue: number) => ({
+    revision,
+    objective: 'Lower retrieval P95 latency <= 150 ms',
+    firstScreenMode: 'climbing_curve' as const,
+    activeTier: 'default_on' as const,
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'ratchet_promoted',
+    gates: [{ id: 'gate.recall', title: '100% recall', tier: 'default_on' as const, verdict: 'passed' as const, thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'cold_start' as const }],
+    metrics: [{
+      id: 'metric.p95', title: 'Retrieval P95', metric: 'p95_ms', unit: 'ms', higherIsBetter: false, primary: true,
+      runnerStrategy: 'single_shot' as const, sealedHoldout: false, baselineValue: 220, bestValue,
+      bestCandidateRef: `pr#${12000 + revision}`, l4Escalated: false,
+      history: [{ turnIndex: 1, candidateRef: `pr#${12000 + revision}`, value: bestValue, status: 'promoted' as const, runnerStrategy: 'single_shot' as const, recordedAt: '2026-12-25T00:00:00Z', failingGateIds: [] }],
+    }],
+    pendingOwnerGate: null,
+  });
+
+  const staleObsTree = makeTree(3, 185);
+  const newerLiveTree = makeTree(5, 112);
+  const newestObsTree = makeTree(6, 98);
+  assert.equal(selectNewestAcceptanceTree(staleObsTree, newerLiveTree)?.revision, 5);
+  assert.equal(selectNewestAcceptanceTree(newestObsTree, newerLiveTree)?.revision, 6);
+  assert.equal(selectNewestAcceptanceTree(null, newerLiveTree)?.revision, 5);
+  assert.equal(selectNewestAcceptanceTree(staleObsTree, null)?.revision, 3);
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalHome, {
+        goalId: goal.goalId,
+        refreshKey: 1,
+        detail: parseGoalDetail(payload(), goal.goalId),
+        goal,
+        tree: newerLiveTree,
+        observations: {
+          goal: { id: goal.goalId, title: goal.title, status: 'active' },
+          acceptanceTree: staleObsTree,
+          loops: [],
+          deliveryChecks: [],
+          mountedVerifyTree: null,
+        } as never,
+        draftEdits: {},
+        onChoose() {},
+        onDraft() {},
+        onOpen() {},
+      }));
+    });
+    const rendered = JSON.stringify(renderer!.toJSON());
+    assert.ok(rendered.includes('112'), 'newer live rev 5 metric must not regress to stale observation rev 3');
+    assert.ok(!rendered.includes('185'), 'stale observation rev 3 value must not replace rev 5');
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
 });

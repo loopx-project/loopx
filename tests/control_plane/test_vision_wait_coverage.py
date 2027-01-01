@@ -115,14 +115,14 @@ def test_only_active_vision_needs_wait_projection(monkeypatch, has_active_vision
     methods = []
     prepared = []
     original = goal_vision_wait.effect_runtime_result
-    project_wires = quota_summary._project_quota_wires
+    project_wires = quota_summary.project_quota_wires
 
     def counted(method, request, **kwargs):
         methods.append(method)
         return original(method, request, **kwargs)
 
-    def capture_basis(requests, *, error):
-        wires = project_wires(requests, error=error)
+    def capture_basis(requests, **kwargs):
+        wires = project_wires(requests, **kwargs)
         prepared.extend(
             "vision_wait_basis" in wire
             for request, wire in zip(requests, wires, strict=True)
@@ -131,7 +131,7 @@ def test_only_active_vision_needs_wait_projection(monkeypatch, has_active_vision
         return wires
 
     monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", counted)
-    monkeypatch.setattr(quota_summary, "_project_quota_wires", capture_basis)
+    monkeypatch.setattr(quota_summary, "project_quota_wires", capture_basis)
     decision(runs=[vision_run()] if has_active_vision else [])
 
     assert methods == (["goal.vision_wait.project"] if has_active_vision else [])

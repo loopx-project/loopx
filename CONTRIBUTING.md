@@ -120,6 +120,12 @@ or release behavior, read the bilingual
 Before adding or consolidating a public smoke, use the bilingual
 [good smoke guide](docs/development/good-smokes.md) to define its durable
 invariant, independent oracle, cadence, and public-safe fixture boundary.
+Keep the smallest reproducible public example and its decisive failure case
+in an existing suite. Link the passing check in the PR. You can contribute
+without mounting private packs. Maintainers can extend combinations in L2
+and report held-out L3 results through opaque attestations.
+See [VerifyTree distribution](tests/verify_tree/README.md#3-tier-distribution)
+before moving coverage.
 
 ### Prerequisites and one-time setup
 
@@ -220,6 +226,7 @@ fixing it there.
 | `package-smoke.yml` | `packages/**`, distribution tests, extension entrypoints, and `pyproject.toml` (plus `main` push and nightly schedule) | no | `loopx-core` and extension packages install, entrypoints, and example schemas |
 | `release-artifacts.yml` | release, installer, packaging metadata, and browser recovery paths (plus `release` and read-only nightly schedule) | no | release identity and a release build from this source |
 | `split-release-candidate.yml` | no (manual, existing Python prerelease tag) | no | same-version split wheels and sdists, checksum manifest, and offline install. [Migration and rollback checks](packages/loopx-meta/README.md#switch-from-a-monolithic-installation) |
+| `native-node-runtime.yml` | Core packaging, Node companion, sidecar builder and related workflow or smoke paths | no | native wheel installation, deep runtime checks and removal on Linux, macOS and Windows for x64 and arm64 |
 | `runtime-snapshots.yml` | runtime artifact, installer, and updater paths | no | qualified, revision-addressed runtime archives and the main channel pointer |
 | `memt-turn.yml` | optional MemT package, Turn driver, lock, and packaging paths | no | explicit optional dependency installation, complete adapter workflow, stdio MCP, and driver binding |
 | `dsh-plugin.yml` | DSH plugin and distribution workflow paths | no | Linux/Windows package install and uninstall, typed host contracts, and Linux real LoopX/web runtime admission |

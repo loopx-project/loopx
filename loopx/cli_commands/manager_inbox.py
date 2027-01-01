@@ -329,6 +329,8 @@ def register_manager_inbox(subparsers, add_format):
         "--phase", choices=("decision", "conclusion"), default="conclusion"
     )
     parser.add_argument("--reply-text")
+    parser.add_argument("--repository-delivery", type=json.loads,
+                        help="Report public repository evidence as JSON with repository, head and pr (omit pr for main), or a private blocked patch handoff.")
     parser.add_argument("--remaining-work", help="For report: accepted work still owed after this partial conclusion; pair with --resume-when. No Todo or execution is created.")
     parser.add_argument("--resume-when", help="For report: concrete continuation condition for --remaining-work; descriptive only, not a scheduler rule.")
     parser.add_argument("--checked-output", action="append", nargs=5,
@@ -421,6 +423,9 @@ def _native_opening(args, registry_path, runtime_root, *, session, confirmation,
 def handle_manager_inbox(args, registry_path, runtime_root):
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
+        delivery = getattr(args, "repository_delivery", None)
+        if delivery is not None and (args.manager_inbox_action != "report" or not isinstance(delivery, dict)):
+            raise ValueError("--repository-delivery requires report and a JSON object")
         outputs = getattr(args, "checked_output", None)
         if outputs and (len(outputs) != 1 or args.manager_inbox_action != "report"):
             raise ValueError("--checked-output is only supported once for report")
@@ -712,6 +717,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 checked_output=dict(zip(("todo_id", "operation_id", "criterion_id", "ref", "sha256"),
                                         outputs[0], strict=True)) if outputs else None,
                 request_revision=getattr(args, "request_revision", None),
+                repository_delivery=delivery,
                 remaining_work={"summary": remainder, "resume_when": resume} if remainder is not None else None,
                 workspace=Path.cwd(),
                 registry=registry_path,

@@ -163,8 +163,8 @@ export function actorlessHardLeaseRecovery(registeredAgents: readonly string[]):
     execution_authority_granted: false,
     reason_code: "actor_required",
     reason:
-      "This hard_lease Todo operation requires --agent-id for a registered agent holding the claim " +
-      "and active execution lease. Pass --agent-id and claim or inspect this Todo before retrying.",
+      "Check whether your assignment permits this change. If not, leave the Todo unchanged. " +
+      "The authorized lease holder can use their own --agent-id and --claim-operation-id from their current claim.",
   };
 }
 

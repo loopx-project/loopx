@@ -2,35 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import json
 import hashlib
 import os
 import re
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_cross_runtime_file_lock, write_json_atomic
 from ...release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, installed_source_runtime_identity
-from ..coordination.shadow_management import (
-    runtime_artifact_lock_target,
-    shadow_maintenance_lock_target,
-)
+from ..coordination.shadow_management import shadow_maintenance_lock_target
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
     effect_runtime_request_scope,
     effect_runtime_result,
 )
+from ..goals.turn_publication import runtime_artifact_publication
 from ..quota.codex_session_usage import CODEX_USAGE_PROVIDER
 from ..quota.usage_collector import build_compact_usage_row
 from ..runtime.file_paths import open_binary_read_sharing_delete
 from .turn_journal_runtime import (
     write_turn_journal,
 )
+
+
+if TYPE_CHECKING:
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 
 
 LOOPX_TURN_JOURNAL_SCHEMA_VERSION = "loopx_turn_journal_v0"
@@ -258,31 +260,39 @@ def _turn_journal_goal_route(path: Path) -> tuple[Path, str] | None:
 
 
 @contextmanager
-def turn_runtime_artifact_mutation(path: Path, *, source_admitted: bool = False) -> Iterator[None]:
+def turn_runtime_artifact_mutation(path: Path) -> Iterator[None]:
     route = _turn_journal_goal_route(path)
     if route is None:
         yield
         return
-    runtime_root, goal_id = route
-    guard = nullcontext() if source_admitted else exclusive_cross_runtime_file_lock(
-        runtime_artifact_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_guard",
-    )
-    with guard, exclusive_cross_runtime_file_lock(
-        shadow_maintenance_lock_target(runtime_root, goal_id), operation="turn_journal_runtime_artifact_commit",
-    ):
+    with runtime_artifact_publication(*route, "turn_journal", wait_seconds=None):
         yield
 
 
 def write_turn_journal_checkpoint(
     path: Path, journal: Mapping[str, Any], *, source_admission: Mapping[str, Any] | None = None,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> None:
-    with effect_runtime_request_scope(), turn_runtime_artifact_mutation(path, source_admitted=source_admission is not None):
+    route = _turn_journal_goal_route(path)
+    if goal_admission is not None and (not route or route[1] != goal_admission.goal_id or source_admission is not None):
+        raise ValueError("journal source admission does not match the runtime route")
+    with effect_runtime_request_scope(), ExitStack() as stack:
+        if route and source_admission is not None:
+            # Effect preparation owns the artifact and source. Never reacquire its witness.
+            stack.enter_context(exclusive_cross_runtime_file_lock(
+                shadow_maintenance_lock_target(*route), operation="turn_journal_runtime_artifact_commit",
+            ))
+        elif route:
+            source_admission = stack.enter_context(runtime_artifact_publication(
+                *route, "turn_journal", admit=goal_admission.journal_source_guard if goal_admission else None,
+            ))
         write_turn_journal(
             str(path),
             journal,
             expected_effect_id=journal_committed_effect_id(journal),
             source_admission=source_admission,
         )
+
 
 def load_loopx_turn_plan_from_journal(
     runtime_root: Path,

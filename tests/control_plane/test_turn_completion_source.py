@@ -382,6 +382,13 @@ calls.write_text(calls.read_text() + "x" if calls.exists() else "x")""",
         assert code == 0 and result["status"] == "committed", result
         assert current["status"] == "done"
         assert result["effects"]["quota_spent"] is True
+        if change == "note":
+            assert current["note"] == "A concurrent observation."
+        else:
+            assert not current.get("note")
+        assert _turn_journal(runtime)["host_result"]["next_action"] == (
+            "Select the next Todo from a fresh decision."
+        )
         return
 
     assert code == 1, result

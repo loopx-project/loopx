@@ -294,6 +294,23 @@ for (const field of ["goal_id", "agent_id"]) {
   });
 }
 
+test("a late linked Todo defers the entire page without exposing partial local advice", async t => {
+  const f = fixture(t), first = f.publish(1), last = f.publish(2);
+  mkdirSync(join(f.base, "links"));
+  writeFileSync(join(f.base, "links", first.request_id + ".json"), "{");
+  writeFileSync(join(f.base, "links", last.request_id + ".json"), JSON.stringify({
+    goal_id: last.goal_id, agent_id: last.agent_id, request_id: last.request_id, goal_ref: ref,
+    todo_ids: ["todo_linked"], evidence_ids: [],
+  }));
+  const prepared = await f.call("receiver_read");
+  const items = (prepared.result as JsonObject).items as JsonObject[];
+  assert.deepEqual(items.map(item => item.request_id), [first.request_id, last.request_id]);
+  assert.equal(items[0].warnings, undefined);
+  assert.equal(prepared.completed, undefined);
+  assert.equal(prepared.followthrough, undefined);
+  assert.equal(existsSync(join(f.base, "reads")), false);
+});
+
 test("input-provider work defers receipts until finalization", async t => {
   const f = fixture(t), request = f.publish(1, {brief: {inputs: [{ref: "artifact.txt"}]}});
   const prepared = await f.call("receiver_read");
@@ -736,7 +753,11 @@ test("the attention cursor reaches all open sent requests without redelivering a
   const open = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "turn-original"})).result as JsonObject;
   assert.equal((open.items as JsonObject[]).length, 20);
   assert.deepEqual(open.open_request_summaries, []);
-  assert.ok(open.peer_returns);
+  const result = (page: JsonObject) => ((page.peer_returns as JsonObject).items as JsonObject[])[0];
+  assert.equal(Object.hasOwn(result(open), "result_key"), false);
+  const privateRead = await f.call("receiver_read", {attention_only: true, turn_instance_id: "turn-work",
+    private_work_answer: true});
+  assert.equal(result(privateRead.result as JsonObject).result_key, "conclusion");
   const originalReceipt = sourceBytes(replies);
   await assert.rejects(f.call("pending", {cursor: open.next_cursor}), /pending request cursor scope mismatch/);
   await assert.rejects(f.call("pending", {attention_only: true, cursor: open.next_cursor, agent_id: "other"}),

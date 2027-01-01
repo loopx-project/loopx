@@ -254,28 +254,21 @@ export async function previousReplyTurns(params: JsonObject): Promise<JsonObject
   } catch {
     return { turns: [] };
   }
-  let data: Buffer;
-  let offset = 0;
+  let slice: Buffer;
   try {
-    const info = await handle.stat();
-    offset = Math.max(0, info.size - TAIL_READ_BYTES);
-    const toRead = Math.min(info.size - offset, TAIL_READ_BYTES + 1);
-    data = Buffer.alloc(toRead);
-    const { bytesRead } = await handle.read(data, 0, toRead, offset);
-    data = data.subarray(0, bytesRead);
+    const { size } = await handle.stat();
+    // One byte of lookbehind distinguishes a complete first row from a cut record.
+    const offset = Math.max(0, size - TAIL_READ_BYTES - 1);
+    const data = Buffer.alloc(size - offset);
+    const { bytesRead } = await handle.read(data, 0, data.length, offset);
+    // A short read can end on an older newline and masquerade as the latest reply.
+    if (bytesRead !== data.length || data.at(-1) !== 0x0a) return { turns: [] };
+    const start = size > TAIL_READ_BYTES ? data.indexOf(0x0a) + 1 : 0;
+    slice = data.subarray(start, -1);
   } catch {
     return { turns: [] };
   } finally {
     await handle.close();
-  }
-  if (data.length > TAIL_READ_BYTES || data.length === 0 || data[data.length - 1] !== 0x0a) {
-    return { turns: [] };
-  }
-  let slice = data.subarray(0, data.length - 1);
-  if (offset > 0) {
-    const firstNl = slice.indexOf(0x0a);
-    if (firstNl < 0) return { turns: [] };
-    slice = slice.subarray(firstNl + 1);
   }
   let rows: JsonObject[];
   try {
@@ -294,7 +287,14 @@ export async function previousReplyTurns(params: JsonObject): Promise<JsonObject
   while (end > 0 && rows[end - 1].role === terminalRole) {
     const tid = rows[end - 1].turn_id;
     if (typeof tid !== "string" || !tid) break;
-    const turnParsed = await loadTurnFromPath(turnPath(paths, sessionId, tid), paths);
+    let path: string;
+    try {
+      path = turnPath(paths, sessionId, tid);
+    } catch {
+      // An invalid journal locator ends the adjacent window.
+      break;
+    }
+    const turnParsed = await loadTurnFromPath(path, paths);
     const turn = turnParsed?.value;
     if (!turn || turn.turn_id !== tid || turn.session_id !== sessionId) break;
     copySourceNumbersForTree(turn, turnParsed.numbers, turnNumbers);

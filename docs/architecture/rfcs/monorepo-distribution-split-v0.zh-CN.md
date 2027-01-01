@@ -613,6 +613,28 @@ Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新�
 `tests/test_core_distribution.py::test_installed_core_live_codex_recovery`。
 该用例需要 POSIX、已认证的 Codex 和临时工作区写权限，会消耗真实模型用量。
 
+**已安装 R1 恢复耗时样本。** 上述真实宿主用例在 `d1b3aed33b` 和 `037a4a49ea` 的 Core 2.4.10 上通过。
+下表单独测量本地路径，排除模型执行。两版 wheel 使用 `d1b3aed33b` 的同一个
+`test_installed_core_recovers_confirmed_result_after_process_loss[None-sqlite]` 用例。
+合成宿主结果落盘后强杀 CLI，删除适配器，验证缺少校验器时拒绝执行，再分别围绕
+每次 `_run` 测量按原键成功恢复及重放，包含进程启动、必要校验、存储和标准输出捕获。
+每组都要求仅调用一次宿主、结算一次，重放无副作用。
+
+环境为 Apple M3 Pro、macOS 27.3、Python 3.12.16 和 Node 24.24.0。两个独立安装环境
+交替先后顺序，使用新进程、热文件系统缓存，每次重建任务状态。丢弃一对预热后测量
+30 对，单位为毫秒，列出中位数 / 最近秩 p95。末列为各对差值（候选减基线）的中位数。
+
+| 操作 | fdb6b660f3 | d1b3aed33b | 配对差值 |
+| --- | ---: | ---: | ---: |
+| import | 16.7 / 18.3 | 16.6 / 21.2 | -0.1 |
+| help | 63.6 / 78.9 | 63.6 / 67.8 | -1.1 |
+| turn_help | 92.8 / 103.8 | 94.1 / 104.1 | -0.4 |
+| resume | 657.7 / 765.4 | 648.7 / 762.0 | -2.7 |
+| replay | 268.3 / 319.5 | 271.7 / 305.4 | +2.8 |
+
+前三行分别测量隔离 Python 导入 `loopx`、顶层 `--help` 和 `turn run-once --help`。
+这组无竞争的小状态 SQLite 样本无法证明性能提升、提供商成本、大状态尾延迟或 D6 预算。
+
 | 主张 | 测试或证据 | 要求结果 | 边界 / 排除 |
 | --- | --- | --- | --- |
 | 顶层模块数量不增长 | `tests/architecture/test_top_level_module_budget.py` | `len(loopx/*.py) > max_top_level_modules` 时失败 | 不评判模块质量 |
@@ -848,7 +870,7 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
    [制品校验](../../../scripts/release_artifacts.py)
 
-   **D1 证据与待评审建议。** 当前 Core wheel 只声明 `standard` extra，未内置
+   **D1 证据与待评审建议。** 当前 Core wheel 声明 `standard` 和 `runtime` extra，未内置
    Node 可执行文件。[解析器](../../../loopx/control_plane/runtime/node_probe.py)
    优先使用 `LOOPX_NODE_BIN`，显式路径无效时拒绝回退。未指定时先查 PATH，
    再查当前解释器的脚本目录。
@@ -915,9 +937,18 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    前驱包是使用相同 Node 的本地版本夹具，并非已发布的旧版本。
    六目标合成 wheel 测试覆盖标签、文件归属及许可证缺失/重复/符号链接拒绝；
    本轮仅 macOS arm64 有真实执行证据。wheel 标签无法表达 Node 的 13.5 下限，
-   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 依赖保持原状；
-   Core 的 `runtime` extra、候选流水线的可选包生产、其他原生平台及公开发布
-   资格仍待完成，此生产器不关闭 D1。
+   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 的默认依赖保持原状。
+   Core 的 `runtime` extra 现在精确 pin 同版伴包；候选流水线按 Desktop
+   目标清单构建其源码归档和全部六平台 wheel，再进入既有校验和门禁。
+   裸 Core 和 Meta 必须不安装伴包。
+   [原生矩阵](../../../.github/workflows/native-node-runtime.yml) 在 Linux、macOS
+   和 Windows 的 x64 与 arm64 上检出记录的源码提交，复用同一份候选制品。
+   各平台校验清单，仅以固定版本的 Core extra 为请求根离线安装，对照已验证的
+   wheel 检查 pip 报告，实测 Node 架构并通过深度 Doctor 探测 SQLite。
+   卸载伴包后，原显式路径必须报告缺失。Ubuntu 旅程还检查原有命令保持不变。
+   PR 构建一份未打标签的候选制品，供六个平台共用。手动运行原生工作流仍验证
+   从源码归档构建的路径。D1 仍需带标签的候选流程成功运行
+   并通过公开发布资格验收。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
    默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；

@@ -30,7 +30,7 @@ from .private_verify_tree import (
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 30
+REVIEW_POLICY_REVISION = 31
 
 TEST_OR_EXAMPLE_DIR_SEGMENTS = frozenset({
     "examples",
@@ -1437,29 +1437,23 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                     "duplication_verdict",
                     "same_author_batch_scan",
                     "consolidation_or_thinning_recommendation",
-                    "real_product_or_repo_value_verdict",
+                    "repository_local_case_ids",
                     "verdict",
                 ],
                 "smoke_only_fields": [
                     "repeat_offender_escalation",
                 ],
                 "rule": (
-                    "For example, walkthrough, smoke-only PRs, and mixed PRs that add "
-                    "or modify tests alongside production or policy changes, prove "
-                    "that the added or kept tests deliver real, durable value to the "
-                    "repository or product: each guards shipped behavior, a high-risk "
-                    "boundary, or an independently detectable regression that existing "
-                    "suites miss, and justifies its ongoing runtime and maintenance "
-                    "holding cost. Running successfully, being deterministic, and being "
-                    "public-safe are necessary but not sufficient. Distinguish PR-scoped "
-                    "temporary verification, profiling, or equivalence probes (which "
-                    "belong in PR evidence) from permanent regression contracts; a "
-                    "well-evidenced PR does not require a synthetic new unit test. "
-                    "Scan nearby affected suites, shared fixtures, and recent merged or "
-                    "open sibling PRs of the same pattern without running heavy "
-                    "full-repository scans; reject copy-pasted subprocess harnesses, "
-                    "shallow callable-only checks, brittle internal module-count pins, "
-                    "one-off scaffolding, same-shape batch farming, or duplication of "
+                    "Prove real, durable value for tests and examples, including mixed PRs. "
+                    "In repository_local_case_ids list distinct case_id strings from validation_matrix.items "
+                    "for required, passed checks reproducible from the reviewed repository. "
+                    "Cite at least one. Reuse existing cases. Check their commands and results. "
+                    "For a public contract retain the smallest decisive public L0/L1 proof, including "
+                    "material counterexamples, without a private mount. In the thinning recommendation "
+                    "route deep combinations to L2, held-out evaluation to opaque L3 receipts and "
+                    "one-off probes to PR evidence. Private receipts cannot replace local cases. "
+                    "Compare the boundary, oracle and holding cost with nearby suites, shared fixtures "
+                    "and sibling PRs. Reject copied harnesses, shallow checks and duplication of "
                     "existing smokes. Never downgrade or strip independent positive and "
                     "negative protection for permissions, privacy, money/quota spend, "
                     "persistence, concurrency, idempotency, irreversible operations, "

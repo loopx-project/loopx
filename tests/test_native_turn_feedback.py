@@ -339,11 +339,14 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
 
     host = {"turn_key": "same", "schema_version": "loopx_turn_result_v0", "result_kind": "validated_progress",
             "summary": "Published the first check.", "next_action": "This stays private."}
-    assert _original_summary({"host_result": host}, "same") == host["summary"]
+    journal = {"host_result": host, "result_kind": "validated_progress"}
+    assert _original_summary(journal, "same") == host["summary"]
+    assert _original_summary({"host_result": host}, "same") is None
+    assert _original_summary({**journal, "result_kind": "validated_completion"}, "same") is None
     for change in ({"turn_key": "different"}, {"schema_version": "unknown"}, {"result_kind": "wait"},
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
-        assert _original_summary({"host_result": {**host, **change}}, "same") is None
+        assert _original_summary({**journal, "host_result": {**host, **change}}, "same") is None
 
 
 def test_interval_wait_renders_distinct_non_failure_feedback_and_reprojects_saved_failure_copy():
@@ -468,6 +471,72 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     path.unlink()
     assert not rotates()
     assert project() == row
+
+
+def test_two_terminal_transport_stops_offer_one_in_place_handoff(tmp_path, monkeypatch):
+    import json
+    from loopx.capabilities.native_chat import managed_progress as progress
+    from loopx.control_plane.effect_program import SettlementIdentity
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.control_plane.turn_driver.session_recovery import observe_turn_executor_activity, record_executor_cutover
+
+    actor = dict(session_id="s", goal_id="g", goal_instance_id="gen", agent_id="a")
+    session = dict(actor, managed_agent_id="a", session_mode="managed_runtime", adapter_kind="oar_runtime",
+                   upstream_thread_id="original")
+    monkeypatch.setattr(progress, "native_goal_source", lambda *_: (tmp_path, tmp_path))
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "100000")
+    path = tmp_path / "original" / ".system_generated" / "logs" / "transcript.jsonl"
+    path.parent.mkdir(parents=True)
+    turns, rows = [], []
+    for i in (1, 2):
+        clock = f"2026-01-01T00:0{i}:"
+        rows.append(dict(type="USER_INPUT", source="USER_EXPLICIT"))
+        for attempt in (1, 2):
+            rows.append(dict(type="ERROR_MESSAGE", source="SYSTEM", status="DONE", created_at=clock+f"0{attempt}Z",
+                             error=f"API error (attempt {attempt}): transport: EOF"))
+        key = "sha256:" + str(i) * 64
+        identity = SettlementIdentity("g", "a", "todo", str(i))
+        receipt = dict(status="stopped", result_kind="wait", turn_key=key,
+                       lineage=dict(goal_id="g", agent_id="a", todo_id="todo"))
+        execution = dict(receipt, schema_version="loopx_turn_execution_v0", ok=True, receipt=receipt,
+                         resume_turn_key=key, quota_slot_spend_count=0, effects=dict(quota_spent=False))
+        journal = dict(receipt, schema_version="loopx_turn_journal_v0", receipt=receipt, host=dict(kind="oar"),
+                       host_result=dict(schema_version="loopx_turn_result_v0", result_kind="wait",
+                                        turn_key=key, classification="no_typed_host_result"),
+                       plan=dict(goal_ref=dict(goal_instance_id="gen"),
+                                 transaction=dict(settlement_plan=dict(identity=identity.as_dict()))))
+        file = turn_journal_path(tmp_path, goal_id="g", turn_key=key)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(journal))
+        turns.insert(0, dict(turn_id=str(i), session_id="s", origin="native_loopx", status="completed",
+                             created_at=clock+"00Z", completed_at=clock+"03Z", loopx_execution=True,
+                             _automatic_continuation=True, _managed_source_thread_id="original",
+                             loopx_request=dict(actor=actor, host="oar", turn_instance_id=str(i)),
+                             response=dict(native_loopx=execution)))
+
+    def offer(extra=()):
+        path.write_text("".join(json.dumps(x)+"\n" for x in [*rows, *extra]))
+        store = SimpleNamespace(previous_reply_turns=lambda *a, **kw: turns)
+        return progress.managed_thread_rotation(SimpleNamespace(store=store), session, "agy-cli", "original",
+                                                stalled_turn=turns[0])
+
+    binding = dict(goal_id="g", agent_id="a", host="oar", runtime_id="antigravity", native_session_id="original")
+    observe_turn_executor_activity(tmp_path, **binding, work_attempted=True, turn_committed=True)
+    assert offer()
+    assert not offer([dict(type="PLANNER_RESPONSE")])
+    rows[-1]["source"] = "MODEL"
+    assert not offer()
+    rows[-1]["source"] = "SYSTEM"
+    turns[1]["_managed_source_thread_id"] = "other"
+    assert not offer()
+    turns[1]["_managed_source_thread_id"] = "original"
+    turns[0]["completed_at"] = "2026-01-01T00:02:01Z"
+    assert not offer()
+    turns[0]["completed_at"] = "2026-01-01T00:02:03Z"
+    assert offer()
+    record_executor_cutover(tmp_path, **binding, from_executor="agy-cli", to_executor="agy-cli", auto_rotation=True)
+    assert not offer()
 
 
 def test_bounded_native_history_reads_original_receipts_without_reconnecting(history_server, monkeypatch):  # noqa: F811

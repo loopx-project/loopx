@@ -435,6 +435,31 @@ function heartbeatLeaseTakeover(original: JsonObject, current: JsonObject,
   return takeoverReceipt(verified, original, identity, "lease_takeover");
 }
 
+function samePreparedGeneration(lease: JsonObject, previous: HeartbeatPreparedLease): boolean {
+  return previous.prepared_lease_epoch !== undefined && lease.lease_epoch === previous.prepared_lease_epoch &&
+    typeof lease.version === "number" && Number.isSafeInteger(lease.version) &&
+    lease.version >= previous.prepared_lease_version &&
+    typeof lease.idempotency_key === "string" && lease.idempotency_key.length > 0 &&
+    createHash("sha256").update(lease.idempotency_key).digest("hex") === previous.prepared_lease_key_sha256;
+}
+
+function expiredClaimStep(current: JsonObject, identity: SettlementIdentity, previous: HeartbeatPreparedLease): boolean {
+  const source = jsonObject(current.lease_takeover_source);
+  const todo = jsonObject(jsonObject(source?.takeover_basis)?.todo);
+  const lease = Array.isArray(source?.leases) && source.leases.length === 1 ? jsonObject(source.leases[0]) : null;
+  if (previous.prepared_lease_epoch === undefined || current.claim_lease_epoch !== previous.prepared_lease_epoch + 1 ||
+      current.closeout_required !== false || !source || source.handoff_mode !== "hard_lease" ||
+      source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
+      source.decision_read_from_provider !== true || source.legacy_fallback_used !== false ||
+      !["file_v0", "sqlite_v0"].includes(String(source.source_authority)) || !source.provider_revision ||
+      todo?.todo_id !== identity.todo_id || todo?.status !== "open" || todo.claimed_by !== identity.agent_id ||
+      todo.archive_state !== "active" || todo.done === true || !lease || lease.status !== "active" ||
+      lease.todo_id !== identity.todo_id || lease.owner !== identity.agent_id ||
+      !samePreparedGeneration(lease, previous)) return false;
+  const at = takeoverClock(source.observed_at), expires = takeoverClock(lease.expires_at);
+  return at !== null && expires !== null && expires <= at;
+}
+
 /** Bind a completed Todo's retired completing generation under the maintenance fence
  * when completion preceded takeover and no writeback or spend has started yet. */
 function heartbeatCompletedLeaseTakeover(original: JsonObject, current: JsonObject,
@@ -447,13 +472,8 @@ function heartbeatCompletedLeaseTakeover(original: JsonObject, current: JsonObje
   const previous = heartbeatPreparedWorkAdmission(original, identity);
   const leases = source.leases;
   const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
-  if (previous !== null && previous.prepared_lease_epoch !== undefined && lease !== null &&
-      lease.todo_id === identity.todo_id && lease.owner === identity.agent_id &&
-      lease.status === "released" && typeof lease.idempotency_key === "string" && lease.idempotency_key &&
-      lease.lease_epoch === previous.prepared_lease_epoch &&
-      typeof lease.version === "number" && Number.isSafeInteger(lease.version) &&
-      lease.version >= previous.prepared_lease_version &&
-      createHash("sha256").update(lease.idempotency_key).digest("hex") === previous.prepared_lease_key_sha256) {
+  if (previous && lease && lease.todo_id === identity.todo_id && lease.owner === identity.agent_id &&
+      lease.status === "released" && samePreparedGeneration(lease, previous)) {
     return replay;
   }
   const verified = verifyTakeoverCommon(original, current, identity, previous, reject);
@@ -558,6 +578,11 @@ export function heartbeatWorkRequalification(
       throw receiptIdentityConflict("review cannot change the original task lease generation or version");
     }
     if (previous !== null && preparedLease === null && currentDetails.prepared_lease_required === true) {
+      // Keep the ordinary claim visible without admitting work or replacing the receipt.
+      // A subsequent delivery guard must still prove the new generation under the fence.
+      if (heartbeatPreparedWorkAdmission(original, identity) && expiredClaimStep(currentDetails, identity, previous)) {
+        return replay;
+      }
       return heartbeatLeaseTakeover(original, currentDetails, identity, previous, preparedLease);
     }
     return replay;

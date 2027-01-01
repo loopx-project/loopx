@@ -49,6 +49,7 @@ class _CanonicalAuthorityWorker:
         provider_module = module.parent / "local_authority_provider.ts"
         fence_module = package / "control_plane/coordination/legacy_writer_fence.ts"
         codec_module = package / "control_plane/coordination/authority_store_codec.ts"
+        planning = package / "control_plane/work_items/planning_inventory.ts"
         return (
             "import {createInterface} from 'node:readline';"
             f"import {{FileAuthorityStore}} from {json.dumps(module.as_uri())};"
@@ -71,6 +72,9 @@ class _CanonicalAuthorityWorker:
             "state:'engaged',goal_id:req.goal,fence_id:'canonical-fixture',source_version:'canonical-fixture',"
             "source_projection_sha256:canonicalAuthoritySha256(req.projection),expected_shadow_provider_revision:result.provider_revision}});"
             "if(fence.status!=='applied')throw new Error(JSON.stringify(fence));"
+            "}else if(req.op==='inventory'){"
+            f"const {{continuationInventory}}=await import({json.dumps(planning.as_uri())});"
+            "result=continuationInventory(req.todos,req.agent,req.scope);"
             "}else if(req.op==='advance'){"
             "const store=await openLocalAuthorityStore(req.root,req.goal);"
             "const head=await store.loadAuthority();"
@@ -573,3 +577,11 @@ def change_unrelated_goal_title(registry_path: Path, unrelated_goal_id: str = "u
         )
         unrelated["title"] = "Renamed Unrelated Goal"
         transaction.commit(payload)
+
+
+def continuation_inventory(rows):
+    """Stub the store only. Keep the real scoped policy for synthetic wake inputs."""
+    def read(_controller, actor, _holds, scope):
+        worker = _get_canonical_authority_worker(Path(loopx.__file__).resolve().parent)
+        return worker.request({"op": "inventory", "todos": rows, "agent": actor["agent_id"], "scope": scope})
+    return read

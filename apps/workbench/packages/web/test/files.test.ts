@@ -31,6 +31,13 @@ test('links inside a Markdown file are taken from its folder; web links are not 
   assert.equal(resolveRelative('/w/code', '#top'), null);
 });
 
+test('a Markdown link to a name with spaces or non-ASCII letters opens that file', () => {
+  // react-markdown hands the link over percent-encoded.
+  assert.equal(resolveRelative('/w/code/docs', '%E8%AE%BE%E8%AE%A1.md'), '/w/code/docs/设计.md');
+  assert.equal(resolveRelative('/w/code/docs', '../release%20notes.md#v2'), '/w/code/release notes.md');
+  assert.equal(resolveRelative('/w/code/docs', '100%.md'), '/w/code/docs/100%.md', 'a stray percent sign is kept');
+});
+
 test('language by name, plain text when unknown', () => {
   assert.equal(languageOf('/w/App.tsx'), 'typescript');
   assert.equal(languageOf('/w/Dockerfile'), 'dockerfile');

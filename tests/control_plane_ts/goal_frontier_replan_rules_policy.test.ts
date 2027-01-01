@@ -286,3 +286,25 @@ test("evaluateGoalFrontierReplanRules supports fused evaluate, fails closed on b
     EffectRuntimeRequestError,
   );
 });
+
+test("receipt matching uses each predecessor's chain checkpoint and keeps live gates", () => {
+  const revision = "a".repeat(64);
+  const id = "replan-bbbbbbbbbbbbbbbb";
+  const observation = {trigger: {threshold: 15, trigger_count: 16, frontier_revision: revision},
+    threshold: 15, trigger_count: 16, frontier_revision_complete: true, frontier_revision: revision};
+  const ack = (frontier_revision: string) => ({recorded: true, semantic_delta: {accepted: true,
+    obligation_id: id, trigger_kinds: ["long_todo_chain"],
+    trigger_checkpoints: [{kind: "long_todo_chain", frontier_revision}]}});
+  const expected = buildRuleReplanObligation({rule: "long_todo_chain", agent_id: "agent-a",
+    long_chain_observation: observation, long_chain_ack_decision: {rearmed_after_obligation_id: id}});
+  assert.ok(expected);
+  const match = (sources: unknown[], gates = {}) => evaluateGoalFrontierReplanRules({
+    schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_REQUEST_SCHEMA, operation: "match_receipt",
+    agent_id: "agent-a", obligation_id: expected.obligation_id, source_acks: sources,
+    facts: {selectable_frontier_advancement: 0, ...gates}, long_chain_observation: observation,
+  }).obligation;
+  const changed = ack("c".repeat(64));
+  assert.equal(match([ack(revision), null]), null);
+  assert.deepEqual(match([null, changed]), expected);
+  assert.equal(match([changed], {blocking_handoff_gate_count: 1}), null);
+});

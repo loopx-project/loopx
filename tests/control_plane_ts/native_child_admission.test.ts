@@ -373,6 +373,24 @@ test("fenced takeover preserves admission and rejects competing or stale source 
     validateHeartbeatTakeoverParent(resumed, original, identity);
     const obligation = "replan-0000000000000001";
     const bound = {...original, details: {...original.details, semantic_replan_obligation_id: obligation}};
+    const expired = {...source.leases[0]!, expires_at: source.observed_at};
+    const admitted = {...bound, details: {...bound.details,
+      prepared_lease_key_sha256: current.prepared_lease_key_sha256, prepared_lease_version: 2, prepared_lease_epoch: 2}};
+    const claim = {...event.details, interaction_mode: "autonomous_replan", delivery_allowed: false,
+      closeout_required: false, prepared_lease_required: true, semantic_replan_obligation_id: obligation,
+      claim_lease_epoch: 3, lease_takeover_source: {...source, leases: [expired]}};
+    const preview = (patch: JsonObject) =>
+      heartbeatWorkRequalification(admitted, {...claim, ...patch}, identity, "open", false);
+    assert.deepEqual(preview({}), {append: false, details: null});
+    for (const patch of [{owner: "peer"}, {status: "released"}, {lease_epoch: 1}, {version: 1},
+      {idempotency_key: "different"}, {expires_at: "invalid"}, {expires_at: source.leases[0]!.expires_at}]) {
+      assert.throws(() => preview({lease_takeover_source: {...source, leases: [{...expired, ...patch}]}}),
+        /original task lease generation/);
+    }
+    for (const patch of [{claim_lease_epoch: 4}, {closeout_required: true}, {lease_takeover_source: null},
+      {lease_takeover_source: {...claim.lease_takeover_source, decision_read_from_provider: false}}]) {
+      assert.throws(() => preview(patch), /original task lease generation/);
+    }
     const next = {...current, semantic_replan_obligation_id: obligation};
     const qualified = heartbeatWorkRequalification(bound, next, identity, "open", false);
     assert.equal(qualified.append, true);

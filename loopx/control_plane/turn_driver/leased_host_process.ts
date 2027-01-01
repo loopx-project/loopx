@@ -2,7 +2,7 @@
  * The CLI includes Host execution and independent Turn validation. */
 import {canonicalTaskLease} from "../coordination/task_lease_state.ts";
 import {leaseEpoch, leaseIsActive, leaseVersion, normalizeTtl, type LeaseRecord} from "../work_items/task_lease_acquire.ts";
-import {requireJsonObject} from "../runtime_decode.ts";
+import {type JsonObject, requireJsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {runHostProcess, type HostProcessRequest, type HostProcessResult, type HostProcessOutput,
   type HostProcessSpawned} from "./host_process.ts";
@@ -102,8 +102,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
   };
   // A receipt is historical. This exact claim replay proves the original
   // execution is still current and returns its latest version, not a new key.
-  const currentProof = (raw: unknown): LeaseRecord => {
-    const result = requireJsonObject(raw, "delegated current proof");
+  const currentProof = (result: JsonObject): LeaseRecord => {
     if (result.ok !== true) throw new LeaseSupervisionFailure("execution_proof_rejected");
     const record = requireJsonObject(result.lease, "delegated current lease");
     const observed = canonicalTaskLease(record, String(lease.goal_id), String(lease.todo_id));
@@ -117,7 +116,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
     provedExpiry = provedExpiry === undefined || version > previousVersion ? expiry : Math.min(provedExpiry, expiry);
     return observed;
   };
-  const cli = async (argv: string[]): Promise<unknown> => {
+  const cli = async (argv: string[]): Promise<JsonObject> => {
     let stdout = "";
     const result = await runHostProcess({...request, argv, input: "", timeout_ms: 60_000,
       drain_timeout_ms: 2000, stdout_limit_bytes: 128_000}, async item => {
@@ -126,8 +125,16 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
     if (result.outcome !== "exited" || !result.output_complete) {
       throw new LeaseTransportUnavailable("delegated lease command unavailable");
     }
-    try { return JSON.parse(stdout); }
+    let raw: unknown;
+    try { raw = JSON.parse(stdout); }
     catch { throw new LeaseTransportUnavailable("delegated lease reply unavailable"); }
+    const reply = requireJsonObject(raw, "delegated lease reply");
+    // The CLI also exits nonzero on explicit refusal. Preserve that decision
+    // without retrying, but never accept success from a failed or signalled process.
+    if (reply.ok === true && result.returncode !== 0) {
+      throw new LeaseTransportUnavailable("delegated lease command failed after output");
+    }
+    return reply;
   };
   const lose = (reason: LeaseFailureReason, boundary: LeaseFailureBoundary) => {
     // Keep the first failure, before aborting its in-flight transport. A later
@@ -168,7 +175,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
           if (renew) {
             const argv = [...context.renew_argv, "--expected-version", String(leaseVersion(lease)),
               "--ttl-seconds", String(context.ttl_seconds)];
-            let renewed: unknown;
+            let renewed: JsonObject;
             try { renewed = await cli(argv); }
             catch (error) {
               if (!(error instanceof LeaseTransportUnavailable) || controller.signal.aborted) throw error;
@@ -176,7 +183,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
               // adopt a newer version by editing the rejected renewal request.
               renewed = await cli(argv);
             }
-            if (requireJsonObject(renewed, "delegated renewal").ok !== true) throw new LeaseSupervisionFailure("renewal_rejected");
+            if (renewed.ok !== true) throw new LeaseSupervisionFailure("renewal_rejected");
           }
           const observed = currentProof(await cli(context.read_argv));
           if (renew && leaseVersion(observed) <= leaseVersion(lease)) throw new LeaseSupervisionFailure("renewal_not_advanced");

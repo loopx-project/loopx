@@ -31,7 +31,7 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
-from .runtime.startup_timing import observe_exchange
+from .runtime.startup_timing import observe_exchange, turn_cost
 from .runtime.child_reaper import (
     linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
     reap_exited_runtime_child as _reap_exited_runtime_child,
@@ -51,6 +51,7 @@ from .runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous as EffectRuntimeResponseAmbiguous,
     EffectRuntimeStartupError as EffectRuntimeStartupError,
     EffectRuntimeTransientIOError as EffectRuntimeTransientIOError,
+    JOURNAL_HISTORY_READS,
     LOCAL_CONTROL_READS,
     _remote_runtime_error,
 )
@@ -141,9 +142,9 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 # turns an in-flight write into an avoidable ambiguous response.
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
-# A local read may queue behind a canonical writer on the same runtime.
-# Bound the complete response after dispatch, independently of connect/send.
-LOCAL_READ_RESPONSE_SECONDS = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+# A full history scan validates every journal to distinguish absence from
+# ambiguity. Its reply can outlast a single writer's lock window on cold reads.
+JOURNAL_HISTORY_RESPONSE_SECONDS = 180.0
 
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
 _RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
@@ -563,7 +564,12 @@ def _runtime_environment(token: str) -> dict[str, str]:
 
 
 def _uses_stdio_runtime() -> bool:
-    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    # Network-disabled Codex tools can deny even loopback. Keep the existing
+    # explicit transport override and avoid a failed dispatch before using pipes.
+    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    if transport is None:
+        return (os.name == "posix" and bool(os.environ.get("CODEX_THREAD_ID"))
+                and os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1")
     if transport == "tcp":
         return False
     if transport != "stdio":
@@ -849,7 +855,9 @@ def _request_with_info(
     }
     if pipe is None and tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection):
         request["keep_alive"] = True
-    with ExitStack() as stack:
+    # Keep arbitrary method strings out of diagnostics, including on rejection.
+    label = method if type(method) is str and (method in LOCAL_SNAPSHOT_METHODS or method in LOCAL_CONTROL_READS) else "other_rpc"
+    with turn_cost(label, snapshot=large_local_snapshot), ExitStack() as stack:
         response_sink: Path | None = None
         if large_local_snapshot:
             if method not in LOCAL_SNAPSHOT_METHODS:
@@ -899,9 +907,10 @@ def _request_with_info(
             elapsed = time.monotonic() - started
             observe_exchange(elapsed)
             if response_timeout is not None and elapsed >= 5.0:
-                logging.getLogger(__name__).warning(
-                    "Slow local Effect read method=%s elapsed_ms=%d", method, elapsed * 1000,
-                )
+                with suppress(Exception):
+                    logging.getLogger(__name__).warning(
+                        "Slow local Effect response method=%s elapsed_ms=%d", label, elapsed * 1000,
+                    )
         timeout = response_timeout or timeout
         try:
             response: object = json.loads(frame.split(b"\n", 1)[0])
@@ -1779,11 +1788,17 @@ def effect_runtime_request(
     large_local_snapshot: bool = False,
 ) -> dict[str, object]:
     """Call the managed TS runtime, retrying only idempotent typed effects."""
-    response_timeout = LOCAL_READ_RESPONSE_SECONDS if (
-        timeout is None and method in LOCAL_CONTROL_READS
-    ) else None
+    response_timeout = None
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
+        if method in JOURNAL_HISTORY_READS:
+            response_timeout = JOURNAL_HISTORY_RESPONSE_SECONDS
+        # A journal commit and its exact confirmation can queue behind
+        # the same writer. Extend only the response, never replay permission.
+        elif method in LOCAL_CONTROL_READS or method in (
+            "collaboration.inbox.read", "quota.settlement.read", "turn_journal.write", "turn_journal.confirm",
+        ):
+            response_timeout = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     use_stdio = _uses_stdio_runtime()
     fingerprint = _runtime_fingerprint_for_request()
     request_id = str(uuid.uuid4())

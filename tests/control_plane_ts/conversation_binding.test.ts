@@ -1172,6 +1172,28 @@ test("unfinished completed work requires typed intent and pinned settled native/
       observed_at: "2026-01-01T00:10:00Z", steering_observed: false, stop_observed: false, attachments_present: false,
       queued_input_present: false, later_equivalent_input_present: false,
       source_verified: true, native_observation: native}};
+  const steward = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
+  const saved = resolveBoundConversation({current: planConversationBinding({...request, binding: steward}).state,
+    binding_id: row.binding_id, observation, available_projects: [project], ...source}).context;
+  const owner = {...session, project_context: null, goal_id: "loopx-manager", steward_context: saved,
+    channel_id: `manager.external.native.${row.binding_id}.${source.source_ref}`,
+    manager_runtime_profile: "trusted_owner", manager_runtime_status: "ready", manager_context_version: 21};
+  const partial = {...completed, client_turn_id: `external-${packet.request.request_ref}`, message: packet.request.message};
+  const evidence = {...packet.context_recovery, failed_turn: partial, live_work_owner: true, later_source_input_present: false};
+  const bound = {...packet, binding: steward, current_session: owner, context_recovery: evidence};
+  const resumed = planBoundConversationRequest(bound);
+  assert.equal(resumed.recovery_eligible, true);
+  assert.equal(resumed.work_attempt, 1);
+  for (const change of [{live_work_owner: false}, {later_source_input_present: true}, {stop_observed: true},
+    {source_verified: false}, {native_observation: {...native, all_effects_settled: false}},
+    {failed_turn: {...partial, message: "Another request"}},
+    {failed_turn: {...partial, response: {...partial.response, gate: {kind: "confirmation_required"}}}}]) {
+    assert.equal(planBoundConversationRequest({...bound, context_recovery: {...evidence, ...change}}).recovery_eligible, false);
+  }
+  for (const change of [{manager_runtime_profile: "restricted"}, {manager_runtime_status: "unavailable"},
+    {manager_context_version: 20}]) {
+    assert.equal(planBoundConversationRequest({...bound, current_session: {...owner, ...change}}).recovery_candidate, false);
+  }
   const plan = planBoundConversationRequest(packet);
   assert.equal(plan.recovery_eligible, true);
   assert.equal(plan.work_attempt, 1);
@@ -1374,6 +1396,20 @@ test("a legacy Steward recovery adopts its exact admitted Turn after the session
     turn_id: "failed", source, message, origin: "lark", context_recovery: reservation},
   context_recovery: {version: 22, failed_turn: failed, steering_observed: false, source_verified: true,
     native_observation: null, admitted_turn: admitted}};
+  const proof = {thread_id: session.upstream_thread_id, turn_id: failed.upstream_turn_id,
+    only_original_user_item: true, codex_error_info: "contextWindowExceeded"};
+  const retry = { ...packet.context_recovery, admitted_turn: null, native_observation: proof,
+    failed_turn: {...failed, origin: "lark", message, client_turn_id: `external-${ref}`},
+    attachments_present: false, stop_observed: false, later_equivalent_input_present: false};
+  const eligible = (change: JsonObject) => planBoundConversationRequest({...packet,
+    request: {...packet.request, context_recovery: null}, context_recovery: {...retry, ...change}}).recovery_eligible;
+  assert.equal(eligible({}), true);
+  for (const change of [{stop_observed: true}, {later_equivalent_input_present: true}, {attachments_present: true},
+    {source_verified: false}, {native_observation: {...proof, only_original_user_item: false}},
+    {native_observation: {...proof, thread_id: "foreign"}}, {native_observation: {...proof, codex_error_info: "other"}},
+    {failed_turn: {...retry.failed_turn, delta_count: 1}}, {failed_turn: {...retry.failed_turn, message: "different"}}]) {
+    assert.equal(eligible(change), false);
+  }
   const plan = planBoundConversationRequest(packet);
   assert.equal(plan.recovery_eligible, true);
   assert.equal(plan.admitted_turn_id, "continued");

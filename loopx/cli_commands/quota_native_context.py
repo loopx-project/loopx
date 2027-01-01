@@ -473,6 +473,7 @@ def _handle_context_config(
 def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]) -> int:
     import sys
     from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+    from ..hosts.codex_capabilities import CODEX_APP_HOST_CAPABILITIES
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
         native_context_event_eligible, native_execution_preparation_request,
@@ -497,9 +498,11 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
             return 0
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         event = json.loads(raw) if len(raw) <= MAX_REQUEST_BYTES else None
+        delta_only = getattr(args, "delta_hook_only", False)
+        events = CODEX_APP_HOST_CAPABILITIES.hook_events if delta_only else CONTEXT_LIFECYCLE_HOOKS
         if (isinstance(event, dict) and native_context_event_eligible(event)
                 and isinstance(event.get("session_id"), str) and event["session_id"]
-                and event.get("hook_event_name") in CONTEXT_LIFECYCLE_HOOKS):
+                and event.get("hook_event_name") in events):
             directory = codex_context_directory(directory=args.codex_context_dir,
                 root=getattr(args, "codex_context_root", None), session=event.get("session_id"), create=True)
             if directory is None:
@@ -513,7 +516,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                 workspace = Path(event.get("cwd") or "")
                 # Reservation writes the session journal. A context reader
                 # must never mark an App claim as attempted.
-                if (scenario in CODEX_APP_PREPARATION_SCENARIOS and workspace.is_absolute()
+                if (not delta_only and scenario in CODEX_APP_PREPARATION_SCENARIOS and workspace.is_absolute()
                         and workspace.resolve() == Path.cwd().resolve()):
                     request = native_execution_preparation_request(directory, event)
                 if request is not None:
@@ -630,6 +633,10 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
         print_payload(fit_failure({"ok": False, "reason": reason}), args.format, render)
         return 1
 
+    if getattr(args, "delta_hook_only", False) and not (
+        args.quota_command == "context-hook" and getattr(args, "codex_app", False)
+    ):
+        return reject_input("--delta-hook-only requires quota context-hook --codex-app")
     if getattr(args, "prepared_claim_operation_id", None) is not None and args.quota_command != "context-project":
         return reject_input("--prepared-claim-operation-id requires quota context-project")
     if getattr(args, "scheduler_observation", False):

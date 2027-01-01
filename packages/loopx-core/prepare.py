@@ -164,6 +164,7 @@ CAPABILITY_ENTRY_MODULES = {
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),
+        Path("loopx/cli_commands/pr_review_registration.py"),
         Path("loopx/pr_review.py"),
         Path("loopx/pr_review_merge_readiness.py"),
         PR_REVIEW_DIRECTORY / "core.py",
@@ -284,6 +285,9 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     (output / "requires-standard.txt").write_text(
         "".join(f"{distribution}=={version}\n" for distribution in STANDARD_CAPABILITY_DISTRIBUTIONS),
         encoding="utf-8",
+    )
+    (output / "requires-runtime.txt").write_text(
+        f"loopx-node-runtime=={version}\n", encoding="utf-8",
     )
     return output
 

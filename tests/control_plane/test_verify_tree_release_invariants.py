@@ -1486,23 +1486,30 @@ def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) 
 
       const root = process.argv[1];
       const active = { englishPath: "checkpoint.md", chinesePath: "checkpoint.zh.md", lifecycle: "active" };
-      const pending = { ...active, englishPath: "./checkpoint.md", lifecycle: "pending_pr_reservation" };
+      const pending = {
+        englishPath: "././checkpoint.md", chinesePath: "docs/../checkpoint.zh.md",
+        lifecycle: "pending_pr_reservation",
+      };
       const base = LOOPX_VERIFY_TREE_PACK;
       const rfcPair = ["spec.md", "spec.zh.md"];
       for (const file of rfcPair) writeFileSync(join(root, file), "A B C");
       writeFileSync(join(root, "suite.py"), "");
-      const leaf = { ...base.systemInvariants[0].leafBindings[0], path: "suite.py" };
-      const check = (...bindings) => evaluateVerifyTreeDrift({
+      const leaf = {
+        runner: "pytest_release_invariant", path: "suite.py", lifecycle: "active",
+        writeBoundaryIsolated: true, summary: "Shared suite",
+      };
+      const evaluate = (bindings, leaves = []) => evaluateVerifyTreeDrift({
         repoRoot: root, checkRepoFilesystem: true,
         pack: {
           ...base, rootOutcome: { ...base.rootOutcome, domainIds: [] }, rfcPair,
           domains: [], journeys: [], benchmarks: [], subsystemBranches: [], externalPackBindings: [],
           systemInvariants: bindings.map((ledger, i) => ({
             ...base.systemInvariants[0], id: "ABC"[i], ledgerRefs: [ledger],
-            leafBindings: [{ ...leaf, id: `suite-${i}` }],
+            leafBindings: [{ ...leaf, ...leaves[i], id: `suite-${i}` }],
           })),
         },
       });
+      const check = (...bindings) => evaluate(bindings);
       const codes = (report) => report.findings.map(f => f.code).sort();
       for (const order of [[active, pending], [pending, active], [pending, active, pending]]) {
         assert.deepEqual(codes(check(...order)), ["LEDGER_MIRROR_MISMATCH", "MISSING_ACTIVE_FILE"]);
@@ -1514,6 +1521,12 @@ def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) 
       for (const order of [[active, pending], [pending, active]]) {
         const report = check(...order);
         assert.deepEqual(codes(report), ["LEDGER_MIRROR_MISMATCH"]);
+        assert.deepEqual(report.autoPromotedReservationPaths, []);
+      }
+      const reserved = { path: "././suite.py", lifecycle: "pending_pr_reservation" };
+      for (const order of [[leaf, reserved], [reserved, leaf]]) {
+        const report = evaluate([active, active], order);
+        assert.deepEqual(codes(report), ["CONFLICTING_LEAF_LIFECYCLE"]);
         assert.deepEqual(report.autoPromotedReservationPaths, []);
       }
       const missing = { ...active, chinesePath: "missing.zh.md" };
@@ -1752,7 +1765,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
       assert.equal(badManifest.ok, false);
       const ledger = {{ englishPath: "proof.md", chinesePath: "proof.zh.md", lifecycle: "active" }};
-      const mixed = [ledger, {{ ...ledger, lifecycle: "pending_pr_reservation" }}];
+      const mixed = [ledger, {{ ...ledger, englishPath: "././proof.md", lifecycle: "pending_pr_reservation" }}];
       const mixedTree = {{ ...tree, journeys: [{{ ...tree.journeys[0], ledgerRefs: mixed }}] }};
       const conflict = await runDomainPackOperator({{ ...input, tree: mixedTree }}, host);
       assert.equal(conflict.ok, false);

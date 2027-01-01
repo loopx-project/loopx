@@ -9,7 +9,7 @@ from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.capabilities.native_chat.model_settings_api import handle_managed_handoff
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from tests.capabilities.test_managed_delivery_worktree import _peer_checkout
+from tests.capabilities.test_managed_delivery_worktree import _peer_checkout, _progress_candidate
 from tests.capabilities.test_managed_turn_operator_inbox import _deliver, _worker_inbox
 from tests.control_plane.test_managed_turn_oar_agy import _FakeOarClient, _install_fake_cli
 from tests.test_native_steward_private import finish, steward as steward
@@ -122,6 +122,10 @@ def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypa
     result = finish(runtime, accepted)
     assert result["status"] == "completed" and result["response"]["native_loopx"]["effects"]["host_invoked"]
     resumed = store.load_session(sid)
+    from loopx.control_plane.turn_driver.session_recovery import _handoff_ledger_path
+    ledger = json.loads(_handoff_ledger_path(runtime.coordination_runtime_root,
+                        goal_id=saved["goal_id"], agent_id=agent).read_text())
+    assert ledger["active_executor"]["native_session_id"] == resumed["upstream_thread_id"]
     assert attempts == [saved["upstream_thread_id"], None]
     assert resumed["managed_agent_id"] == agent and resumed["upstream_context_history"] == saved["upstream_context_history"]
     assert resumed["upstream_thread_id"] != saved["upstream_thread_id"]
@@ -542,6 +546,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert post()[0] == 200
     assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
     assert check(operation, prior)
+    assert not check(operation, {**prior, "_managed_source_thread_id": "unrelated-predecessor"})
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"loopx_request": {**prior["loopx_request"], "host": "other"}}):
         assert not check(operation, {**prior, **change})
@@ -802,8 +807,9 @@ def test_same_harness_in_place_handoff_preserves_identity_and_triggers_core_cuto
         replacement_session(store, saved, {**same_binding, "upstream_thread_id": before["upstream_thread_id"]})
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
-    steward, tmp_path, monkeypatch
+    steward, tmp_path, monkeypatch, provider
 ):
     """Bloated managed agy-cli auto-rotation writes Core pending_cutover (replan_required=False) and injects 3-pillar orientation."""
     from loopx.capabilities.native_chat.managed_handoff import previous_context
@@ -814,7 +820,7 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
     )
 
     store, runtime, *_ = steward
-    sid, client, post, _service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
     store.append_message(sid, role="agent", text="Prior bloated thread answer.")
     assert post()[0] == 200
     before = store.load_session(sid)
@@ -884,12 +890,20 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
     assert "Delivered Phase 5C slice" in prompt
     assert str(store._session_dir(sid) / "messages.jsonl") in prompt
 
-    # First committed turn on the rotated thread automatically clears pending_cutover.
-    observe_turn_executor_activity(
-        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
-        host="oar", runtime_id="antigravity", native_session_id=after["upstream_thread_id"],
-        work_attempted=True, turn_committed=True,
-    )
+    # A replacement may itself exceed the size limit before its first commit.
+    next_log = brain_root / after["upstream_thread_id"] / transcript.relative_to(transcript.parents[2])
+    next_log.parent.mkdir(parents=True)
+    next_log.write_text("x" * 2048)
+    runtime.adapters.pop(sid).close_session()
+    resumed = runtime._ensure_adapter(after, work_dir=worktree, objective="Continue work")
+    assert resumed.upstream_thread_id == after["upstream_thread_id"]
+    client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps(dict(_progress_candidate(), result_kind="validated_completion"))]
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="resume-rotated")
+    assert created
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1, result.get("reason")
+    replay, created = service.submit(sid, agent_id=agent, operation_id="resume-rotated")
+    assert not created and replay["turn_id"] == accepted["turn_id"] and len(client.prompts) == 2
     assert render_executor_handoff_orientation(
         runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
     ) == ""
@@ -1062,6 +1076,11 @@ def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tm
     check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     assert check(op, prior)
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert not check(op, prior)
+    store.update_session(sid, upstream_thread_id=original)
+    assert check(op, prior)
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
         assert not check(op, {**prior, **change})
@@ -1098,8 +1117,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
-    for index, (status, stopped) in enumerate([
-        ("interrupted", True), ("failed", True), ("failed", False), ("interrupted", False),
+    for index, (status, stopped, launched) in enumerate([
+        ("interrupted", True, False), ("failed", True, True), ("failed", False, True),
+        ("failed", False, False), ("interrupted", False, False), ("failed", True, False),
     ]):
         op = "advancement." + str(index) * 40
         request = service._request(sid, agent, op, todo)
@@ -1108,8 +1128,10 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
         ).turn
         tid = turn["turn_id"]
+        public = store.session_snapshot(sid)["active_turn"]
+        assert public["turn_id"] == tid and "_managed_source_thread_id" not in public
         store.update_turn(sid, tid, status="starting")
-        if status == "failed":
+        if launched:
             store.update_turn(sid, tid, upstream_turn_id="original")
             store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
@@ -1121,7 +1143,8 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         store.update_session(sid, status="ready", active_turn_id=None)
         prior = store.turn_for_client(sid, "managed." + op)
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
-        assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
+        # A missing journal cannot refute an observed upstream start.
+        assert probe(op, op, prior) == (None if stopped or launched else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
         events = store.recovery_events(sid, tid)
         if stopped:
@@ -1138,8 +1161,23 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
             wrong = {**events[-1], "payload": {"error_code": "other"}}
             gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
             assert probe(op, op, prior) is None
-        prepared = {"planned_method": "thread/resume",
-                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        if launched:
+            assert probe(op, op, {**prior, "upstream_turn_id": None}) is None
+            continue
+        # A replacement thread under the same Session and executor cannot
+        # inherit an interrupted launch, even without a Codex resume record.
+        from loopx.chat.store import public_chat_turn
+
+        original = store.load_session(sid)["upstream_thread_id"]
+        store.update_session(sid, upstream_thread_id="another-thread")
+        assert probe(op, op, prior) is None
+        replacement = {"planned_method": "thread/resume", "source_thread_id": "another-thread"}
+        assert probe(op, op, {**prior, "native_context_preparation": replacement}) is None
+        store.update_session(sid, upstream_thread_id=original)
+        assert probe(op, op, prior) == op + ".precommit-retry"
+        assert prior["_managed_source_thread_id"] == original
+        assert "_managed_source_thread_id" not in public_chat_turn(prior)
+        prepared = {"planned_method": "thread/resume", "source_thread_id": original}
         resumed = {**prior, "native_context_preparation": prepared}
         assert probe(op, op, resumed) == op + ".precommit-retry"
         for source in (None, "", "unrelated"):
@@ -1198,6 +1236,11 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
         assert probe(slot, op, {**prior, "response": {"native_loopx": invalid}}) is None
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert probe(slot, op, prior) == slot + ".quota-retry.1"
+    original = prior["_managed_source_thread_id"]
+    store.update_session(sid, upstream_thread_id="other-receiver")
+    assert probe(slot, op, prior) is None
+    store.update_session(sid, upstream_thread_id=original)
     assert probe(slot, op, prior) == slot + ".quota-retry.1"
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None

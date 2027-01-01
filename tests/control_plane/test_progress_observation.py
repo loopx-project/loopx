@@ -43,6 +43,43 @@ def _run(
     return run
 
 
+def test_repeat_observation_uses_bound_execution_deltas_without_changing_review() -> None:
+    from loopx.control_plane.work_items.replan_history_codec import project_replan_history
+    from loopx.status import autonomous_replan_obligation_from_runs
+
+    def delivery(turn: str) -> dict:
+        row = _run("2026-12-01T00:00:00Z", _observation(work_item_id="todo_check"), turn_instance_id=turn)
+        row.update(classification="validated_progress", todo_id="todo_check", settlement_identity={
+            "todo_id": "todo_check", "agent_id": AGENT_ID, "turn_instance_id": turn,
+        })
+        return row
+
+    runs = [delivery("turn-b"), delivery("turn-a")]
+    original = project_replan_history(runs, agent_id=AGENT_ID)
+    before = autonomous_replan_obligation_from_runs(runs, agent_todos=None, agent_id=AGENT_ID)
+    assert original and original["kind"] == "typed_progress_repeat"
+    for row in runs:
+        row["progress_observation"]["execution_delta"] = {
+            "activity": "execution", "todo_revision": "rev1",
+            "artifact_before": "a" * 64, "artifact_after": "a" * 64,
+            "validation_before": "b" * 64, "validation_after": "b" * 64,
+            "unblocked_count": 0,
+        }
+    current = project_replan_history(runs, agent_id=AGENT_ID)
+    assert current
+    observation = current.pop("stall_observation")
+    assert current == original
+    assert observation["would_pause"] is True
+    assert observation["decision"]["todo_id"] == "todo_check"
+    assert observation["turn_ids"] == ["turn-a", "turn-b"]
+    after = autonomous_replan_obligation_from_runs(runs, agent_todos=None, agent_id=AGENT_ID)
+    assert before and after
+    assert after["triggers"][0].pop("stall_observation") == observation
+    assert after == before
+    runs[0]["progress_observation"]["execution_delta"]["validation_after"] = "unknown"
+    assert project_replan_history(runs, agent_id=AGENT_ID) == original
+
+
 def test_normalization_rejects_prose_in_semantic_identifiers() -> None:
     with pytest.raises(ValueError, match="opaque"):
         normalize_progress_observation(

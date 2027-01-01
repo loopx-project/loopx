@@ -1594,3 +1594,59 @@ def test_pending_monitor_confirmation_preserves_the_registered_source_fence(conf
     for root in defaults:
         assert list(root.iterdir()) == [root / "machine.json"]
         assert (root / "machine.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("scope_only", [False, True])
+def test_implicit_monitor_key_preserves_schedule_and_recovers_scope(confirmation, monkeypatch, interrupted, scope_only):
+    service, _, runtime, _ = confirmation
+    created = service.apply(_preview_scoped_monitor(service, "implicit-create"))["proposal"]
+    todo_id = created["receipt"]["resource_ids"]["todo_id"]
+    before = _snapshot(runtime)["todos"][0]
+    request = _scoped_monitor_edit_payload(todo_id, "implicit-edit")
+    params = request["normalized_parameters"]
+    for key in ("target_key", "cadence", "stop_condition"):
+        del params[key]
+    if scope_only:
+        params.pop("target", None)
+    else:
+        params["target"] = "Review service availability and recovery"
+    edit_id = service.preview(request)["proposal_id"]
+    if interrupted:
+        with monkeypatch.context() as faults:
+            def lose_write(*args, **kwargs):
+                raise OSError("lost after Todo commit")
+            faults.setattr(steward_monitor, "write_steward_monitor_scope_if", lose_write)
+            with pytest.raises(OSError, match="lost after Todo commit"):
+                service.apply(edit_id)
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"]
+    applied = service.apply(edit_id)["proposal"]
+    assert applied["status"] == "applied"
+    assert applied["receipt"]["signal_scope_status"] == "applied"
+    assert not steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"]
+    after, = _snapshot(runtime)["todos"]
+    for key in ("todo_id", "cadence", "next_due_at", "target_key"):
+        assert after[key] == before[key]
+    if scope_only:
+        assert after["text"] == before["text"]
+    else:
+        assert params["target"] in after["text"]
+
+
+@pytest.mark.parametrize("invalid", [None, {"todo_id": "other"}, {"task_class": "advancement_task"},
+                                     {"target_key": ""}])
+def test_implicit_monitor_key_rejects_unsafe_lookup_before_commit(confirmation, monkeypatch, invalid):
+    from loopx.chat import monitor_actions
+
+    service, _, runtime, _ = confirmation
+    created = service.apply(_preview_scoped_monitor(service, "invalid-create"))["proposal"]
+    todo_id = created["receipt"]["resource_ids"]["todo_id"]
+    before = _snapshot(runtime)
+    request = _scoped_monitor_edit_payload(todo_id, "invalid-edit")
+    del request["normalized_parameters"]["target_key"]
+    fake = None if invalid is None else dict(before["todos"][0], **invalid)
+    monkeypatch.setattr(monitor_actions, "list_goal_todos", lambda **kwargs: {"todo": fake})
+    with pytest.raises(ValueError, match="existing monitor target_key"):
+        service.preview(request)
+    assert _snapshot(runtime) == before
+    assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"]

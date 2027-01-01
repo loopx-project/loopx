@@ -78,17 +78,26 @@ def publish_accepted_conclusion(service, binding, request_id, artifacts):
 
 
 def operation_brief(service, row):
-    from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
+    from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle, observe_collaboration_goal
 
     identity = row["identity"]
-    with collaboration_goal_scope(service.registry, goal_id=service.goal_id, agents=(),
-            caller_goal_ref=service._caller_goal_ref()) as scope:
+
+    def inspect(scope):
         try:
             entry = _entry(service.root, service.goal_id, identity["binding"]["agent_id"], identity["request_id"], scope=scope)
         except OSError as exc:
             raise ValueError("delegation request brief unavailable for the captured Goal instance") from exc
         decide_collaboration_lifecycle(scope, operation="history_inspect", record=entry)
         return entry["brief"]
+
+    # Legacy history reads must not take the marker needed by an in-flight
+    # debit. Recheck the observed Goal on exit, including the caller binding.
+    with observe_collaboration_goal(service.registry, goal_id=service.goal_id, agents=(service.agent_id,)) as observed:
+        if not observed.exact:
+            return inspect(observed)
+    with collaboration_goal_scope(service.registry, goal_id=service.goal_id, agents=(),
+            caller_goal_ref=service._caller_goal_ref()) as scope:
+        return inspect(scope)
 
 
 class _ResultUseRead:
