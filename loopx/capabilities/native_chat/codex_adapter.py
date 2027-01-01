@@ -440,6 +440,15 @@ class NativeHistoryRestoration:
         elif self.session.get("answer_review") is True and not read_only_review:
             self.restore_working_context(stored, affinity=affinity)
 
+    @staticmethod
+    def manager_context_full(session: JsonMap) -> bool:
+        """Reserve one fifth of the native window for incoming work and its reply."""
+        usage = _as_dict(session.get("latest_context_usage"))
+        used, window = usage.get("context_tokens"), usage.get("context_window")
+        return session.get("last_error_code") == "context_window_exceeded" or (
+            _is_int(used) and _is_int(window) and window > 0 and used * 5 >= window * 4
+        )
+
     def manager_migration(self, *, refresh: bool) -> bool:
         from ...chat.codex_goal import UPSTREAM_MODE
         from ...chat.manager import MANAGER_CONTEXT_VERSION, is_manager_channel

@@ -763,6 +763,12 @@ def execute_steward_turn(
             report_context=report_context,
             steward_actions_state=steward_actions_state,
             deliver_model_input=deliver_model_input,
+            capture_snapshot=(
+                partial(retention.capture, runtime_root=runtime_root)
+                if steward_advancement and isinstance(adapter, CodexAppServerAdapter)
+                and not adapter.uses_oar_backend and adapter.session.runtime_profile == "trusted_owner"
+                and not adapter.session.read_only_review else None
+            ),
         )
         if task_validation is not None:
             prompt += ("\nFor interrupted or repair work, check this Todo's earlier receipts, workspace and delivery "
