@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -579,6 +580,53 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     resumed = json.loads(subprocess.check_output([*cmd, "--resume"]))
     assert first["schedule_complete"] and resumed["resumed_slot_count"] == 4
     assert resumed["abba_pairs"] == first["abba_pairs"]
+
+
+@pytest.mark.parametrize("count", [1, 63, 64, 65, 129])
+def test_history_digest_matches_whole_array_at_batch_boundaries(tmp_path: Path, count: int) -> None:
+    from benchmark.runtime import bench_ckpt
+
+    events = [
+        {"turn_id": "t", "seq": i, "data": {"z": ["雪", "a,b", i], "a": None}}
+        for i in range(count)
+    ]
+    raw = "\r\n\r\n".join(json.dumps(event, ensure_ascii=False) for event in events)
+    canonical = json.dumps(events, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    source = tmp_path / "history.jsonl"
+    source.write_text(raw, encoding="utf-8")
+    assert bench_ckpt._read_history(source, turn_id="t", seq=count - 1) == (count, digest)
+    source.write_text(raw + "\n\n{}\n", encoding="utf-8")
+    assert extract_visible_history_prefix(source, turn_id="t", seq=count - 1) == (events, digest)
+    with pytest.raises(ValueError, match="exactly the visible history"):
+        bench_ckpt._read_history(source, turn_id="t", seq=count - 1)
+
+
+def test_frozen_history_requires_separate_physical_records(tmp_path: Path) -> None:
+    from benchmark.runtime import bench_ckpt
+
+    source = tmp_path / "history.jsonl"
+    source.write_text('{"seq":0,"turn_id":"t"}\u2028{"seq":1,"turn_id":"t"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="exactly the visible history"):
+        bench_ckpt._read_history(source, turn_id="t", seq=1)
+
+
+def test_verification_reads_frozen_rollout_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "bundle"
+    packed = _pack_fixture(root, _build_fixture_run(tmp_path / "src"))
+    frozen = root / "components" / "native_session" / "rollout-prefix.jsonl"
+    original = Path.open
+    reads = []
+
+    def track(path, *args, **kwargs):
+        if path == frozen:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+    verified = verify_bench_ckpt(root, expected_sha256=packed["checkpoint_sha256"])
+    assert verified["visible_history_sha256"] == packed["visible_history_sha256"]
+    assert reads == [frozen]
 
 
 def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
