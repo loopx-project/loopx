@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,11 @@ _LARK_CREDENTIAL_ARGUMENTS = frozenset(
         "--user-access-token",
     }
 )
+
+
+def identity_probe_failed(identity: Mapping[str, Any]) -> bool:
+    """lark-cli can exit successfully with available=false after a failed online check."""
+    return identity.get("status") == "verify_failed"
 
 
 def default_subprocess_runner(

@@ -18,6 +18,7 @@ from ...control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from ..ts_runtime import invoke_ts_module_export
+from .cli_transport import identity_probe_failed
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _captured_events_for_ids,
@@ -360,7 +361,7 @@ def _bot_identity_verification(
                 publisher["bot_open_id"] = open_id
             observe_publisher(publisher)
         return BotIdentityVerification.VERIFIED
-    if str(identity.get("status") or "") == "verify_failed":
+    if identity_probe_failed(identity):
         return BotIdentityVerification.RETRYABLE_VERIFY_FAILED
     return BotIdentityVerification.REJECTED
 

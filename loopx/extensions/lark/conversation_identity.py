@@ -7,6 +7,7 @@ references. Tokens remain in lark-cli.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -14,7 +15,7 @@ from typing import Any
 
 from .goal_channel_transport import APP_ID_PATTERN, app_profile_ref, call, json_payload, lark_args
 from .identity_shapes import LARK_OPEN_ID_PATTERN as OPEN_ID_PATTERN
-from .cli_transport import CommandRunner
+from .cli_transport import CommandRunner, identity_probe_failed
 
 _TRANSIENT_IDENTITY_ERROR_RE = re.compile(
     r"(?:eof|timed?\s*out|deadline exceeded|connection reset|connection refused|"
@@ -30,7 +31,7 @@ _NON_TRANSIENT_ERROR_SUBTYPES = frozenset({"invalid_argument", "not_found", "una
 def _is_transient_identity_failure(
     result: Mapping[str, Any],
     payload: Mapping[str, Any],
-    bot: object,
+    identity: object,
 ) -> bool:
     """Return True only when a read-only `--verify` probe failed due to a transient transport error."""
     if result.get("timed_out") is True:
@@ -45,8 +46,13 @@ def _is_transient_identity_failure(
     if result.get("returncode") != 0:
         diag_parts.append(str(result.get("stdout") or ""))
         return bool(_TRANSIENT_IDENTITY_ERROR_RE.search("\n".join(diag_parts)))
-    if isinstance(bot, Mapping) and bot.get("available") is True and bot.get("verified") is not True:
-        diag_parts.append(str(bot.get("message") or ""))
+    if not isinstance(identity, Mapping) or identity.get("verified") is True:
+        return False
+    if identity_probe_failed(identity):
+        return True
+    # Older CLI versions reported transport errors on a configured identity.
+    if identity.get("available") is True:
+        diag_parts.append(str(identity.get("message") or ""))
         return bool(_TRANSIENT_IDENTITY_ERROR_RE.search("\n".join(diag_parts)))
     return False
 
@@ -96,28 +102,31 @@ def observe_lark_conversation_identity(*, profile: str, runner: CommandRunner,
             and bot.get("available") is True
             and bot.get("verified") is True
         )
-        if verified:
+        if verified and (audience == "group" or (
+            isinstance(owner, Mapping) and owner.get("available") is True and owner.get("verified") is True
+        )):
             break
-        if attempt < attempts and _is_transient_identity_failure(result, payload, bot):
+        # Re-read the complete pair. A previous successful App observation
+        # cannot authorize the owner returned by a later invocation.
+        transient = _is_transient_identity_failure(result, payload, owner if verified else bot)
+        if transient and attempt < attempts:
             if retry_delay_seconds > 0:
                 sleep(retry_delay_seconds * attempt)
             continue
+        if transient:
+            logging.getLogger(__name__).warning(
+                "Lark identity probe exhausted identity=%s attempts=%d", "owner" if verified else "bot", attempt)
+        if verified:
+            raise LarkOwnerIdentityUnavailable(
+                provider_ref=identity_ref(app_id), bot_app_id=app_id, bot_display_name=str(bot.get("appName") or ""),
+            )
         raise ValueError("the selected App identity could not be verified")
     provider_ref = identity_ref(app_id)
-    bot_display_name = str(bot.get("appName") or "")
     # A locally configured group grant belongs to this verified App. Its
     # principal never identifies a human or supplies private-owner authority.
     if audience == "group":
         operator_ref = identity_ref(provider_ref, "group")
-    elif not isinstance(owner, Mapping):
-        raise LarkOwnerIdentityUnavailable(
-            provider_ref=provider_ref, bot_app_id=app_id, bot_display_name=bot_display_name,
-        )
     else:
-        if not (owner.get("available") is True and owner.get("verified") is True):
-            raise LarkOwnerIdentityUnavailable(
-                provider_ref=provider_ref, bot_app_id=app_id, bot_display_name=bot_display_name,
-            )
         owner_id = str(owner.get("openId") or "")
         if not OPEN_ID_PATTERN.fullmatch(owner_id):
             raise ValueError("the selected App has no verified owner identity")
