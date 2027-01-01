@@ -26,6 +26,7 @@ from .goal_channel_contracts import (
     semantic_key,
     write_human_gate_auto_notify_marker,
 )
+from .goal_channel_message_delivery import delivery_send_failure
 from .identity_shapes import (
     LARK_APP_ID_PATTERN as APP_ID_PATTERN,
     LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
@@ -59,6 +60,15 @@ from .presentation.kanban import (
 
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _command_failed(result: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
+    """Check the command and API envelope before using a send or pin result."""
+    return (
+        result.get("returncode") != 0 or result.get("timed_out") is True
+        or result.get("spawn_failed") is True or response.get("ok", True) is not True
+        or response.get("code", 0) != 0
+    )
 
 
 def _default_goal_channel_automation(
@@ -653,15 +663,11 @@ def setup_lark_goal_channel(
                 ],
             ),
         )
-        control_message_id = (
-            find_first_string(
-                json_payload(send),
-                {"message_id"},
-                MESSAGE_ID_PATTERN,
-            )
-            or ""
-        )
-        if send.get("returncode") != 0 or not control_message_id:
+        response = json_payload(send)
+        control_message_id = find_first_string(response, {"message_id"}, MESSAGE_ID_PATTERN) or ""
+        if _command_failed(send, response) or not control_message_id:
+            failure = delivery_send_failure(send)
+            excluded = failure.external_write_performed is False
             return operation_packet(
                 ok=False,
                 goal_id=goal_id,
@@ -669,8 +675,9 @@ def setup_lark_goal_channel(
                 execute=True,
                 status="failed",
                 blocker="provider_api_failed",
-                public_summary="the Goal Control message could not be sent",
-                external_write_performed=bool(external_writes),
+                public_summary=str(failure),
+                external_write_performed=bool(external_writes) or not excluded,
+                details={"send_write_status": "not_performed" if excluded else "unknown"},
             )
         external_writes += 1
         # Record only the acknowledgement. A retry must verify this message
@@ -736,11 +743,7 @@ def setup_lark_goal_channel(
             ),
         )
         response = json_payload(pin)
-        if (
-            pin.get("returncode") != 0 or pin.get("timed_out") is True
-            or pin.get("spawn_failed") is True or response.get("ok", True) is not True
-            or response.get("code", 0) != 0
-        ):
+        if _command_failed(pin, response):
             # A failed command may have reached Lark. Only the launcher can
             # rule that out. Keep the aggregate flag conservative for attach.
             not_started = (

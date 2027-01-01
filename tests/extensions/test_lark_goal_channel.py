@@ -777,6 +777,63 @@ def test_setup_retry_reports_only_successful_board_writes(
 
 
 @pytest.mark.parametrize(
+    ("failure", "board_writes"),
+    [
+        ("spawn", False), ("reject", False), ("reject", True), ("timeout", False),
+        ("opaque", False), ("empty", False), ("api", False), ("code", False),
+        ("conflict", False),
+    ],
+)
+def test_setup_control_send_requires_acknowledgement(
+    tmp_path: Path, failure: str, board_writes: bool,
+) -> None:
+    binding, board = _write_kanban_config(tmp_path)
+    _write_binding(binding, board)
+    before = binding.read_bytes()
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def run(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if not board_writes and "+field-list" in args and "--help" not in args:
+            return _result({"ok": False})
+        if "+messages-send" not in args:
+            return result
+        if failure == "spawn":
+            return default_subprocess_runner([str(tmp_path / "absent"), *args[1:]], cwd, timeout)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 30)
+        if failure in {"reject", "conflict"}:
+            return {
+                "returncode": 1,
+                "stdout": result["stdout"] if failure == "conflict" else "",
+                "stderr": json.dumps({"ok": False, "identity": "bot", "error": {
+                    "type": "api", "code": 230001, "message": "private diagnostic",
+                }}),
+            }
+        if failure == "opaque":
+            return {"returncode": 1, "stderr": "private diagnostic"}
+        if failure == "empty":
+            return _result({"ok": True})
+        error = {"ok": False} if failure == "api" else {"code": 42}
+        return _result({**error, "data": {"message_id": CONTROL_MESSAGE_ID}})
+
+    packet = _setup_control(binding, run)
+    assert not packet["ok"] and not packet["readback_verified"]
+    assert packet["status"] == "failed" and packet["blocker"] == "provider_api_failed"
+    excluded = failure in {"spawn", "reject"}
+    assert packet["external_write_performed"] is (board_writes or not excluded)
+    assert packet["details"]["send_write_status"] == ("not_performed" if excluded else "unknown")
+    assert "private diagnostic" not in json.dumps(packet)
+    _assert_public_packet(packet)
+    assert binding.read_bytes() == before
+    assert not any("+messages-mget" in a or "pins" in a for a in calls)
+    assert _setup_control(binding, base)["ok"]
+    sends = [a for a in calls if "+messages-send" in a]
+    assert len(sends) == 2 and sends[0] == sends[1]
+
+
+@pytest.mark.parametrize(
     ("failure", "reuse", "board_writes"),
     [
         ("spawn", True, False), ("spawn", True, True), ("spawn", False, True),
