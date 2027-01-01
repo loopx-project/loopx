@@ -587,13 +587,13 @@ def connect_lark_goal_topic(
         membership_result = ensure_bot_chat_membership(
             runner=runner,
             cli_bin=effective_cli_bin,
-            membership_profile=profile,
             bot_profile=profile,
             chat_id=safe_chat_id,
             app_id=str(identity["app_id"]),
         )
     membership_added = membership_result.external_write_performed
-    if membership_result is BotChatMembershipResult.ADD_FAILED:
+    if membership_result in {BotChatMembershipResult.ADD_FAILED, BotChatMembershipResult.ADD_UNKNOWN}:
+        unknown = membership_result is BotChatMembershipResult.ADD_UNKNOWN
         return operation_packet(
             ok=False,
             goal_id=goal_id,
@@ -601,7 +601,9 @@ def connect_lark_goal_topic(
             execute=True,
             status="failed",
             blocker="provider_api_failed",
-            public_summary="the selected Lark App could not be added to the group",
+            public_summary="the selected Lark App invitation could not be confirmed",
+            external_write_performed=unknown,
+            details={"membership_write_status": "unknown" if unknown else "not_performed"},
         )
     if membership_result in {
         BotChatMembershipResult.ALREADY_UNVERIFIED,

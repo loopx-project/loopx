@@ -419,12 +419,12 @@ def setup_lark_goal_channel(
         membership_result = ensure_bot_chat_membership(
             runner=runner,
             cli_bin=effective_cli_bin,
-            membership_profile=None,
             bot_profile=effective_profile or None,
             chat_id=effective_chat_id,
             app_id=str(effective_app_id),
         )
-        if membership_result is BotChatMembershipResult.ADD_FAILED:
+        if membership_result in {BotChatMembershipResult.ADD_FAILED, BotChatMembershipResult.ADD_UNKNOWN}:
+            unknown = membership_result is BotChatMembershipResult.ADD_UNKNOWN
             return operation_packet(
                 ok=False,
                 goal_id=goal_id,
@@ -432,8 +432,9 @@ def setup_lark_goal_channel(
                 execute=True,
                 status="failed",
                 blocker="provider_api_failed",
-                public_summary="the Lark bot could not be added to the Goal Channel",
-                external_write_performed=bool(external_writes),
+                public_summary="the Lark bot invitation could not be confirmed",
+                external_write_performed=bool(external_writes) or unknown,
+                details={"membership_write_status": "unknown" if unknown else "not_performed"},
             )
         if membership_result.external_write_performed:
             external_writes += 1

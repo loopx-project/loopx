@@ -52,11 +52,13 @@ class BotChatMembershipResult(str, Enum):
     ALREADY_UNVERIFIED = "already_unverified"
     ADDED_VERIFIED = "added_verified"
     ADD_FAILED = "add_failed"
+    ADD_UNKNOWN = "add_unknown"
     ADDED_UNVERIFIED = "added_unverified"
 
     @property
     def external_write_performed(self) -> bool:
         return self in {
+            BotChatMembershipResult.ADD_UNKNOWN,
             BotChatMembershipResult.ADDED_VERIFIED,
             BotChatMembershipResult.ADDED_UNVERIFIED,
         }
@@ -286,64 +288,92 @@ def chat_verified(
     response = json_payload(result)
     # A successful get by ID need not echo the ID. Reject explicit disagreement.
     return (
-        bool(response) and not command_failed(result, response)
+        bool(response) and response.get("identity", identity) == identity and not command_failed(result, response)
         and all(value == chat_id for value in chat_response_ids(response))
     )
 
 
-def bot_membership_verified(
-    *,
-    runner: CommandRunner,
-    cli_bin: str,
-    profile: str | None,
-    chat_id: str,
-    app_id: str,
-) -> bool:
-    result = call(
-        runner,
-        lark_args(
-            cli_bin=cli_bin,
-            profile=profile,
+def _listed_bot(
+    *, runner: CommandRunner, cli_bin: str, profile: str | None, chat_id: str,
+    app_id: str, before_invite: bool = False,
+) -> bool | None:
+    """Only a complete bot list can establish absence for an invitation."""
+    def query(identity: str) -> Mapping[str, Any]:
+        return call(runner, lark_args(
+            cli_bin=cli_bin, profile=profile if identity == "bot" else None,
             tail=[
-                "im",
-                "+chat-members-list",
-                "--chat-id",
-                chat_id,
-                "--member-types",
-                "bot",
-                "--as",
-                "bot",
-                "--format",
-                "json",
+                "im", "+chat-members-list", "--chat-id", chat_id, "--member-types", "bot",
+                "--as", identity, "--page-all", "--format", "json",
             ],
-        ),
-    )
-    if result.get("returncode") == 0:
-        return contains_exact_field(json_payload(result), "app_id", app_id)
+        ))
 
-    # Some Lark tenants allow a bot to access its chats while denying the
-    # member-list endpoint. Accessing this exact chat with the selected bot
-    # profile still proves that the bot belongs to the chat; a bot outside the
-    # chat cannot resolve it through the bot identity.
-    return chat_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=profile,
-        identity="bot",
-        chat_id=chat_id,
-    )
+    identity = "bot"
+    result = query(identity)
+    if result.get("returncode") != 0:
+        # Some tenants deny enumeration even to a member. Check the selected bot.
+        if chat_verified(runner=runner, cli_bin=cli_bin, profile=profile, identity="bot", chat_id=chat_id):
+            return True
+        if not before_invite:
+            return None
+        # A bot outside the group cannot enumerate it. Check as the local
+        # inviting user with existing grants, only on invitation-capable paths.
+        identity = "user"
+        result = query(identity)
+    response = json_payload(result)
+    data = response.get("data", response)
+    if not isinstance(data, Mapping) or any(value != chat_id for value in chat_response_ids(response)):
+        return None
+    if response.get("identity", identity) != identity or any(
+        command_failed(result, record) for record in (response, data)
+    ):
+        return None
+    rows = data.get("bots", data.get("items"))
+    if not isinstance(rows, list):
+        return None
+    ids: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or command_failed(result, row):
+            return None
+        member = row.get("app_id")
+        if not isinstance(member, str) or not APP_ID_PATTERN.fullmatch(member):
+            return None
+        ids.add(member)
+    if app_id in ids:
+        return True
+    # The raw items shape can establish presence, but only the shortcut's
+    # bot bucket includes its own completeness information.
+    if "bots" not in data or "items" in data:
+        return None
+    total = data.get("bot_total", len(rows))
+    if type(total) is not int or total != len(ids) or len(ids) != len(rows):
+        return None
+    if any(
+        source.get("has_more", False) is not False or source.get("page_token")
+        or source.get("truncations", []) not in ([], None)
+        for source in (response, data)
+    ):
+        return None
+    return False
 
 
-def add_bot_to_chat(
+def bot_membership_verified(
+    *, runner: CommandRunner, cli_bin: str, profile: str | None, chat_id: str, app_id: str,
+) -> bool:
+    return _listed_bot(
+        runner=runner, cli_bin=cli_bin, profile=profile, chat_id=chat_id, app_id=app_id,
+    ) is True
+
+
+def _invite_bot(
     *,
     runner: CommandRunner,
     cli_bin: str,
     chat_id: str,
     app_id: str,
-) -> bool:
+) -> Mapping[str, Any]:
     """Ask the local user identity to add one exact App to one exact chat."""
 
-    result = call(
+    return call(
         runner,
         lark_args(
             cli_bin=cli_bin,
@@ -367,58 +397,50 @@ def add_bot_to_chat(
             ],
         ),
     )
-    return result.get("returncode") == 0
 
 
 def ensure_bot_chat_membership(
     *,
     runner: CommandRunner,
     cli_bin: str,
-    membership_profile: str | None,
     bot_profile: str | None,
     chat_id: str,
     app_id: str,
 ) -> BotChatMembershipResult:
     """Add one App when needed and verify the exact bot-to-chat relationship."""
 
-    already_member = bot_membership_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=membership_profile,
-        chat_id=chat_id,
-        app_id=app_id,
+    present = _listed_bot(
+        runner=runner, cli_bin=cli_bin, profile=bot_profile,
+        chat_id=chat_id, app_id=app_id, before_invite=True,
     )
-    if not already_member and not add_bot_to_chat(
-        runner=runner,
-        cli_bin=cli_bin,
-        chat_id=chat_id,
-        app_id=app_id,
+    if present is None:
+        return BotChatMembershipResult.ALREADY_UNVERIFIED
+    if not present:
+        invitation = _invite_bot(runner=runner, cli_bin=cli_bin, chat_id=chat_id, app_id=app_id)
+        response = json_payload(invitation)
+        if invitation.get("spawn_failed") is True and not invitation.get("timed_out") and not response:
+            return BotChatMembershipResult.ADD_FAILED
+        data = response.get("data", response)
+        if (
+            not response or not isinstance(data, Mapping)
+            or response.get("identity", "user") != "user"
+            or any(command_failed(invitation, record) for record in (response, data))
+            or any(value != chat_id for value in chat_response_ids(response))
+            or data.get("invalid_id_list") or data.get("not_existed_id_list") or data.get("pending_approval_id_list")
+        ):
+            return BotChatMembershipResult.ADD_UNKNOWN
+        if not bot_membership_verified(
+            runner=runner, cli_bin=cli_bin, profile=bot_profile, chat_id=chat_id, app_id=app_id,
+        ):
+            return BotChatMembershipResult.ADDED_UNVERIFIED
+    if not chat_verified(
+        runner=runner, cli_bin=cli_bin, profile=bot_profile, identity="bot", chat_id=chat_id,
     ):
-        return BotChatMembershipResult.ADD_FAILED
-    verified = bot_membership_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=membership_profile,
-        chat_id=chat_id,
-        app_id=app_id,
-    ) and chat_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=bot_profile,
-        identity="bot",
-        chat_id=chat_id,
-    )
-    if not verified:
         return (
-            BotChatMembershipResult.ALREADY_UNVERIFIED
-            if already_member
+            BotChatMembershipResult.ALREADY_UNVERIFIED if present
             else BotChatMembershipResult.ADDED_UNVERIFIED
         )
-    return (
-        BotChatMembershipResult.ALREADY_VERIFIED
-        if already_member
-        else BotChatMembershipResult.ADDED_VERIFIED
-    )
+    return BotChatMembershipResult.ALREADY_VERIFIED if present else BotChatMembershipResult.ADDED_VERIFIED
 
 
 def message_readback_verified(

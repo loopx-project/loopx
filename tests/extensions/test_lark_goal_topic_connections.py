@@ -120,7 +120,7 @@ def _runner(state: dict[str, Any]) -> CommandRunner:
         elif "chats" in args and "get" in args:
             payload = {"data": {"chat_id": CHAT_ID, "name": "Product group"}}
         elif "+chat-members-list" in args:
-            payload = {"data": {"chats": [{"app_id": APP_ID}]}}
+            payload = {"data": {"bots": [{"app_id": APP_ID}]}}
         elif "+messages-send" in args:
             goal_id = (
                 "goal-alpha"
@@ -1176,6 +1176,94 @@ def test_new_topic_checks_the_acknowledged_message_chat(tmp_path: Path, chat: st
         assert not (tmp_path / "goal-channel.json").exists()
 
 
+@pytest.mark.parametrize("response", [
+    {"ok": False, "data": {"bots": [{"app_id": APP_ID}]}},
+    {"data": {"bots": [{"app_id": APP_ID}], "chat_id": "oc_other"}},
+    {"data": {"bots": [{"inviter": {"app_id": APP_ID}}]}},
+    {"data": {"bots": [], "has_more": True}},
+    {"data": {"bots": [], "page_token": "next"}},
+    {"data": {"bots": [], "bot_total": 2}},
+    {"data": {"bots": [], "truncations": [{"member_type": "bot"}]}},
+    {"data": {"users": [{"app_id": APP_ID}]}},
+    {},
+])
+def test_inconclusive_membership_stops_before_invite_or_topic(
+    tmp_path: Path, response: dict[str, Any],
+) -> None:
+    state: dict[str, Any] = {}
+    base = _runner(state)
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        if "+chat-members-list" in args:
+            return {"returncode": 0, "stdout": json.dumps(response)}
+        if "chat.members" in args:
+            pytest.fail("unverified absence must not trigger an invitation")
+        return base(args, cwd, timeout)
+
+    result = _connect_default_product_group(tmp_path, runner)
+    assert result["blocker"] == "channel_membership_unverified"
+    assert not result["external_write_performed"]
+    assert not any("+messages-send" in args for args in state["calls"])
+    assert not (tmp_path / "goal-channel.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["lost", "contradiction"])
+def test_invite_receipt_uncertain_then_recheck_before_retry(tmp_path: Path, failure: str) -> None:
+    state: dict[str, Any] = {}
+    base = _runner(state)
+    invites = 0
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        nonlocal invites
+        if "+chat-members-list" in args:
+            bots = [{"app_id": APP_ID}] if invites else []
+            return {"returncode": 0, "stdout": json.dumps({"data": {"bots": bots}})}
+        if "chat.members" in args:
+            invites += 1
+            if failure == "lost":
+                return {"returncode": 1, "stdout": "", "timed_out": True}
+            return {"returncode": 0, "stdout": '{"ok":false}'}
+        return base(args, cwd, timeout)
+
+    first = _connect_default_product_group(tmp_path, runner)
+    assert not first["ok"] and first["external_write_performed"]
+    assert first["details"]["membership_write_status"] == "unknown"
+    assert not any("+messages-send" in args for args in state["calls"])
+    assert _connect_default_product_group(tmp_path, runner)["ok"]
+    assert invites == 1
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_inviting_user_must_confirm_absence_when_bot_cannot_read(
+    tmp_path: Path, complete: bool,
+) -> None:
+    state: dict[str, Any] = {}
+    base = _runner(state)
+    events: list[str] = []
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        if "+chat-members-list" in args:
+            assert "--page-all" in args
+            identity = args[args.index("--as") + 1]
+            events.append(identity)
+            if identity == "user":
+                assert "--profile" not in args
+                return {"returncode": 0, "stdout": json.dumps({"data": {"bots": [], "has_more": not complete}})}
+            assert args[args.index("--profile") + 1] == "mew"
+            if "invite" not in events:
+                return {"returncode": 1}
+        if "chats" in args and "get" in args and "invite" not in events:
+            return {"returncode": 1}
+        if "chat.members" in args:
+            events.append("invite")
+            return {"returncode": 0, "stdout": '{"ok":true}'}
+        return base(args, cwd, timeout)
+
+    result = _connect_default_product_group(tmp_path, runner)
+    assert result["ok"] is complete
+    assert events == ["bot", "user"] + (["invite", "bot"] if complete else [])
+
+
 def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
     tmp_path: Path,
 ) -> None:
@@ -1291,7 +1379,8 @@ def test_connect_adds_a_missing_bot_and_retry_does_not_add_it_twice(
     assert json.loads(add_call[add_call.index("--data") + 1]) == {"id_list": [APP_ID]}
 
 
-def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path) -> None:
+@pytest.mark.parametrize("not_started", [True, False])
+def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path, not_started: bool) -> None:
     state: dict[str, Any] = {}
     base_runner = _runner(state)
 
@@ -1305,14 +1394,15 @@ def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path) -> 
             }
         if "chat.members" in args and "create" in args:
             state.setdefault("calls", []).append(list(args))
-            return {"returncode": 1, "stdout": "", "stderr": "denied"}
+            return {"returncode": 1, "stdout": "", "stderr": "denied", "spawn_failed": not_started}
         return base_runner(args, cwd, timeout)
 
     result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is False
     assert result["blocker"] == "provider_api_failed"
-    assert result["external_write_performed"] is False
+    assert result["external_write_performed"] is (not not_started)
+    assert result["details"]["membership_write_status"] == ("not_performed" if not_started else "unknown")
     assert any("chat.members" in call and "create" in call for call in state["calls"])
     assert not any("+messages-send" in call for call in state["calls"])
 

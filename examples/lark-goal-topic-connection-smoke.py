@@ -127,7 +127,7 @@ def fake_lark_runner(state: dict[str, Any]):
         elif "chats" in args and "get" in args:
             payload = {"data": {"chat_id": CHAT_ID, "name": "Product group"}}
         elif "+chat-members-list" in args:
-            payload = {"data": {"chats": [{"app_id": APP_ID}]}}
+            payload = {"data": {"bots": [{"app_id": APP_ID}]}}
         elif "+messages-send" in args:
             text = args[args.index("--text") + 1]
             message_id = "om_topic_alpha" if "goal-alpha" in text else "om_topic_beta"
