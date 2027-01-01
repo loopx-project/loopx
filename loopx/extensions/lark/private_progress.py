@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from ...chat.store import TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .inbox_reply import update_lark_inbox_reply, verify_lark_inbox_reply
+from .manager_context import is_stream_disconnect_retry
 from .outbound import present_lark_conversation_text as _presentation_text
 from .private_web_projection import _same_fields
 
@@ -121,6 +122,10 @@ def project_progress(state: dict[str, Any], events: list[dict[str, Any]], *,
             step = payload.get("step")
             kind = step.get("kind") if isinstance(step, Mapping) else None
             method = str(payload.get("method") or "")
+            retry = payload.get("retry")
+            if method == "error" and isinstance(retry, Mapping) and is_stream_disconnect_retry(retry.get("codex_error_info")):
+                state["label"] = "响应中断，正在自动重试"
+                continue
             if method.startswith("item/reasoning/") and not (
                     owner_private and method == "item/reasoning/summaryTextDelta"
                     and isinstance(step, Mapping) and step.get("reasoning_summary") is True):
