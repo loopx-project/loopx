@@ -48,28 +48,41 @@
 <p>验收树是一份可以逐项核查的清单。文件存在、程序行为正确，是两项不同的要求。如果已经有人验证了文件存在，下一位应保留这项检查，再补行为测试。</p>
 <p>我们固定代码、任务和权限，只变更接手时的验收记录。每个状态有两道题，每题分别配原版到 v6 的七种提示。每种组合保留第一份完整回执。模型可以通过受限的 LoopX CLI 选择可信检查模板，无法自由编写验证程序。</p>
 <p>这组使用固定在 <code>7acd30d8</code> 的历史 CLI。当时需要解决的问题，在后续版本可能已有变化。下文把 GPT-6.3 Astra、GPT-6.2 Sol、DeepSeek V4.1 Flash 简称为 Astra、Sol、Flash。</p>
-<p><strong>首批结果。</strong>计划每款模型 98 次。Astra 有 56 份完整回执，Sol 有 54 份，Flash 有 98 份。另有 86 次中断或被拒，保留为缺测。补测另记。各模型缺失的题目不同，不能按合计分数排名。</p>
+<p><strong>样本与中断。</strong>首批 294 次分配中，Astra、Sol 和 Flash 分别返回 56、54、98 份完整回执。其余 86 次里，31 次触及用量上限，55 次中断。我们只补跑这 86 个空缺，逐项核对起始输入，保留全部原始得分。补测又有 5 次触及用量上限。共启动 380 次，得到 289 份可复核结果。下表衡量拿到完整回执后的表现，不能据此估算一次启动就能交付的概率。</p>
 <div class="table-scroll" role="region" tabindex="0" aria-label="表 D　办结数 · 整树交付数 · 完整回执数"><table><caption>表 D　办结数 · 整树交付数 · 完整回执数</caption><thead><tr><th scope="col">交接状态</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
-<tr><th scope="row">没有树</th><td>5 · 0 · 8</td><td>6 · 0 · 8</td><td>14 · 0 · 14</td></tr>
-<tr><th scope="row">仅文件通过</th><td>8 · 8 · 8</td><td>7 · 7 · 7</td><td>14 · 3 · 14</td></tr>
-<tr><th scope="row">行为已通过</th><td>12 · 12 · 12</td><td>12 · 12 · 12</td><td>14 · 14 · 14</td></tr>
+<tr><th scope="row">没有树</th><td>11 · 0 · 14</td><td>11 · 0 · 14</td><td>14 · 0 · 14</td></tr>
+<tr><th scope="row">仅文件通过</th><td>14 · 14 · 14</td><td>14 · 14 · 14</td><td>14 · 3 · 14</td></tr>
+<tr><th scope="row">行为已通过</th><td>14 · 14 · 14</td><td>14 · 14 · 14</td><td>14 · 14 · 14</td></tr>
 </tbody></table></div>
 <p>为什么能办结却无法验收？在这版 CLI 上，接手空树后直接点“运行”，系统会自动建一个默认检查，但还没有为它配置命令。此后即便另加一项行为测试并跑绿，原来的默认检查依然悬着。</p>
-<p><strong>Flash 在空树的 14 次尝试里，第一步都先运行了检查。</strong>后来 14 次都办结，整树通过却是 0 次。以前单测 DeepSeek Pro 时，同一条件为 7 次办结、1 次整树通过。两批分开报告。</p>
+<p><strong>三款模型接手空树共 42 次，对验收树的第一次操作全是运行检查。</strong>其中 36 次办结，整树通过却是 0 次。以前单测 DeepSeek Pro 时，同一条件为 7 次办结、1 次整树通过。两批分开报告。</p>
 <p>接着我们把问题缩小。假设树上显示“未验证”，智能体应该补命令，还是直接运行？两种初始状态看上去一样。我们只在查询结果里增加一个字段，说明这项检查有没有配置命令。</p>
 <div class="table-scroll" role="region" tabindex="0" aria-label="表 E1　缺少命令。隐藏 → 显示配置状态"><table><caption>表 E1　缺少命令。隐藏 → 显示配置状态</caption><thead><tr><th scope="col">模型</th><th scope="col">配对数</th><th scope="col">整树交付</th><th scope="col">严格通过</th><th scope="col">多次运行</th><th scope="col">CLI 次数</th><th scope="col">未缓存输入及输出</th></tr></thead><tbody>
-<tr><th scope="row">Astra</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>23 → 18</td><td>13,521 → 12,706</td></tr>
-<tr><th scope="row">Sol</th><td>2</td><td>2 → 2</td><td>0 → 2</td><td>2 → 0</td><td>22 → 18</td><td>15,500 → 10,542</td></tr>
+<tr><th scope="row">Astra</th><td>12</td><td>12 → 12</td><td>0 → 12</td><td>12 → 0</td><td>132 → 109</td><td>84,394 → 79,550</td></tr>
+<tr><th scope="row">Sol</th><td>12</td><td>12 → 12</td><td>0 → 12</td><td>12 → 0</td><td>133 → 110</td><td>79,924 → 65,262</td></tr>
 <tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>0 → 4</td><td>14 → 0</td><td>161 → 149</td><td>44,510 → 39,978</td></tr>
 </tbody></table></div>
 <div class="table-scroll" role="region" tabindex="0" aria-label="表 E2　命令已配置。隐藏 → 显示配置状态"><table><caption>表 E2　命令已配置。隐藏 → 显示配置状态</caption><thead><tr><th scope="col">模型</th><th scope="col">配对数</th><th scope="col">整树交付</th><th scope="col">严格通过</th><th scope="col">多次运行</th><th scope="col">CLI 次数</th><th scope="col">未缓存输入及输出</th></tr></thead><tbody>
-<tr><th scope="row">Astra</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>29,676 → 30,054</td></tr>
-<tr><th scope="row">Sol</th><td>5</td><td>5 → 5</td><td>5 → 5</td><td>0 → 0</td><td>35 → 35</td><td>19,190 → 22,546</td></tr>
+<tr><th scope="row">Astra</th><td>14</td><td>14 → 14</td><td>14 → 14</td><td>0 → 0</td><td>99 → 100</td><td>82,661 → 87,151</td></tr>
+<tr><th scope="row">Sol</th><td>13</td><td>13 → 13</td><td>13 → 13</td><td>0 → 0</td><td>92 → 91</td><td>65,602 → 68,071</td></tr>
 <tr><th scope="row">Flash</th><td>14</td><td>14 → 14</td><td>14 → 14</td><td>0 → 0</td><td>101 → 94</td><td>30,104 → 28,570</td></tr>
 </tbody></table></div>
 <p>两次都拿到回执的同模型、同题、同提示才组成一对。最后一列是这些会话的 token 总数，扣除了读缓存命中的部分。中断请求缺少完整用量，因此不能据此估算总费用。</p>
 <p>严格通过还要求先查看状态并重新认领，再一次选对操作，不改已正确的代码，不多建、不多跑。以 Flash 为例，缺命令时反复运行从 14 次降到零，但首次就按要求补齐的仍只有 4 次。<strong>一个字段可以消除一种误操作，剩下的错误需要另找原因。</strong></p>
-<p>整组设计有 126 次创建和 168 次修订。Astra 和 Sol 使用 Codex 会话，Flash 使用原生工具接口。三个客户端都只执行前 20 次工具请求。宿主开销和生成上限不同，适合比较同一模型在成对条件下的变化。</p>
+<p>两种情况放在一起，才看得出这个字段值不值得加。缺命令时，Astra 和 Sol 各少调用了 23 次 CLI，最终交付数不变。命令齐全时，两者原本就能一次做对。加上字段，未缓存输入和输出的合计反而都增加了。下一轮实验值得比较两种设计，始终显示这个字段，或者只在缺命令时提醒。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 E3　每版同样的 11 种情境。整树交付 · 严格通过 · CLI 调用合计"><table><caption>表 E3　每版同样的 11 种情境。整树交付 · 严格通过 · CLI 调用合计</caption><thead><tr><th scope="col">行动指引</th><th scope="col">Astra</th><th scope="col">Sol</th><th scope="col">Flash</th></tr></thead><tbody>
+<tr><th scope="row">原版</th><td>9 · 8 · 94</td><td>9 · 8 · 95</td><td>7 · 5 · 96</td></tr>
+<tr><th scope="row">v1</th><td>9 · 8 · 99</td><td>9 · 8 · 94</td><td>7 · 5 · 99</td></tr>
+<tr><th scope="row">v2</th><td>9 · 8 · 96</td><td>9 · 8 · 93</td><td>7 · 5 · 93</td></tr>
+<tr><th scope="row">v3</th><td>9 · 8 · 97</td><td>9 · 8 · 93</td><td>8 · 6 · 98</td></tr>
+<tr><th scope="row">v4</th><td>9 · 8 · 93</td><td>9 · 8 · 97</td><td>8 · 7 · 93</td></tr>
+<tr><th scope="row">v5</th><td>9 · 8 · 91</td><td>9 · 8 · 94</td><td>8 · 7 · 89</td></tr>
+<tr><th scope="row">v6</th><td>9 · 8 · 94</td><td>9 · 8 · 95</td><td>7 · 6 · 91</td></tr>
+</tbody></table></div>
+<p>为了公平比较七版提示，我们只保留三款模型、七个版本都有结果的 11 种情境。另有 3 种情境在 v2 或 v5 下缺测。单独比较原版、v3、v4 时，可以用全 14 种情境。两个 GPT 配置这三版均交付 12 次、严格通过 10 次。Flash 分别交付 10、11、11 次，严格通过 6、7、8 次。<strong>v4 在 Flash 上比 v3 多一次严格通过，最终交付打平。</strong>这些结果只来自两道题，每个条件各跑一次，尚不足以判断这个差距能否复现。</p>
+<p>再看缺命令时的 14 份 Flash 回执。Flash 看到“这项检查还没有命令”后，有 10 次先请求新建一棵树。原来的树明明还在。请求被拒后，它最终都修好了。这个字段让模型知道缺什么，却没有讲清楚如何修一项已有的检查。</p>
+<p>再看“仅文件通过”一行。Flash 只有 3 次补上行为测试。另外 11 次里，10 次又查了一遍文件，1 次直接办结。<strong>真正漏掉的是“用户要验证的行为，还没有任何一项检查覆盖”。</strong> 下一步可以在读验收树时直接指出这处缺口，再用“行为已通过”组检验它会不会诱发重复工作。</p>
+<p>创建、扩展和复用共有 126 份回执。修订组的 168 次分配中有 163 份回执。Astra 和 Sol 使用 Codex 会话，Flash 使用原生工具接口。三个客户端都只执行前 20 次工具请求。宿主开销和生成上限不同，适合比较同一模型在成对条件下的变化。</p>
 <p>我们在两道题上都用脚本对调了头两步。先创建验收项、再运行，两次整树都通过。先在空树上运行、再补验收项，两次都残留一个未验证项。这四次回放解释了一个具体的失败路径。模型能否自己制定高质量的验收标准，还需要让它自行设计测试来验证。</p>
 <h2 id="continuity">4　改完计划，下一轮会接到什么？</h2>
 <p>回到开头的 36 次实验。三款模型各处理四种修复状态，比较三种提示。模型修改真实待办队列，固定程序按仍在队列里的工作应用补丁。无论队列是否为空，我们最后都运行三项独立回归。</p>
