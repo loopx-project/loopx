@@ -286,27 +286,48 @@ def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
 
 @pytest.mark.parametrize("draining", [False, True])
 def test_connection_reaches_a_live_worker_before_the_next_tick(tmp_path, monkeypatch, draining):
+    from threading import Event
     from unittest.mock import Mock
 
     factory = Mock()
     old, fresh = Mock(), Mock()
-    factory.side_effect = [old, fresh]
+
+    starting, resume = Event(), Event()
+
+    def launch(*args):
+        if factory.call_count == 1:
+            return old
+        starting.set()
+        assert resume.wait(10)
+        return fresh
+
+    factory.side_effect = launch
     monkeypatch.setattr(chat_rollout, "_Generation", factory)
     listener = chat_rollout._Listener(tmp_path, [], tmp_path / "pin", {"release_id": "active"})
     old.process.poll.return_value = 1
     fresh.process.poll.return_value = None
     if draining:
-        listener.draining[Mock()] = {"unrelated"}
+        peer = Mock()
+        peer.command.return_value = {"owned": ["pending"], "wake": [], "busy": True}
+        listener.draining[peer] = {"pending"}
 
-    def connect():
+    def connect(path=b"readiness"):
         client, server = socket.socketpair()
         with client:
-            client.sendall(b"GET /api/chat/readiness HTTP/1.1\r\n\r\n")
+            client.sendall(b"GET /api/chat/" + path + b" HTTP/1.1\r\n\r\n")
             listener.route(server)
 
     # Several accepts may beat the supervisor's periodic liveness check.
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         futures = [pool.submit(connect) for _ in range(4)]
+        try:
+            assert starting.wait(5)
+            if draining:
+                pool.submit(connect, b"sessions/pending").result(timeout=3)
+                peer.dispatch.assert_called_once()
+            fresh.dispatch.assert_not_called()
+        finally:
+            resume.set()
         for future in futures:
             future.result()
     old.dispatch.assert_not_called()
