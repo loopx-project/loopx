@@ -25,7 +25,8 @@ import pytest
 
 
 @pytest.mark.parametrize("failure", [
-    "deferred", "lost-before", "lost-after", "lost-start", "lost-unbound", "lost-foreign", "lost-close",
+    "deferred", "lost-before", "lost-after", "lost-start", "lost-unbound", "lost-foreign",
+    "lost-close", "lost-reservation", "dropped-reservation", "missing-reservation",
     "full-at-close", "permission", "stop", "identity-space", "journal-space", "journal-busy",
     "append-before", "append-after", "append-close",
 ])
@@ -43,16 +44,30 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
     execute = effect_runtime.effect_runtime_result
     pressure, calls, write_failures = [], [], []
 
-    starts = []
+    starts, reservations = [], []
 
     def with_pressure(method, params, **kwargs):
         if method == "chat.store.transact" and params.get("turn_id") == first["turn_id"]:
             for field in ("changes", "progress"):
                 if (params.get(field) or {}).get("upstream_turn_id"):
                     starts.append(params["op"])
+        if (pressure and method == "chat.store.transact" and params["op"] == "turn.update"
+                and params["turn_id"] == first["turn_id"] and params["changes"].get("status") == "completing"):
+            reservations.append(params["changes"])
+            if failure == "dropped-reservation" and len(reservations) == 2:
+                assert reservations[0] == reservations[1]
+                execute(method, params, **kwargs)  # The retry committed, but its reply was lost.
+            if failure == "full-at-close":
+                raise OSError(errno.ENOSPC, "Synthetic storage failure")
+            if failure in {"lost-reservation", "dropped-reservation", "missing-reservation"}:
+                if failure == "lost-reservation":
+                    execute(method, params, **kwargs)
+                raise effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=10)
         if (pressure and method == "chat.store.transact" and params["op"] == "turn.checkpoint_progress"
                 and params["turn_id"] == first["turn_id"]):
             write_failures.append(params["force"])
+            if failure.endswith("-reservation"):
+                return execute(method, params, **kwargs) if params["force"] else {"deferred": True}
             if failure == "lost-close" and not params["force"]:
                 return {"deferred": True}
             if failure.startswith("lost-"):
@@ -114,7 +129,7 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
                     if failure == "stop":
                         store.begin_turn_interrupt(sid, first["turn_id"], expected_statuses={"running"})
                 finally:
-                    if failure not in {"full-at-close", "lost-close", "append-close"}:
+                    if not failure.endswith(("-close", "-reservation")):
                         pressure.clear()
             return {"message": "Full original answer." if len(calls) == 1 else "Separate answer."}
 
@@ -133,10 +148,14 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
         result = store.load_turn(sid, first["turn_id"])
         events = store.events_after(sid, first["turn_id"], None)
         assert write_failures
-        if failure in {"deferred", "lost-before", "lost-after", "lost-start", "journal-busy", "append-before", "append-after"}:
+        if failure.endswith("-reservation"):
+            assert len(reservations) == (1 if failure == "lost-reservation" else 2)
+        if failure in {"lost-close", "lost-reservation", "dropped-reservation", "deferred", "lost-before",
+                       "lost-after", "lost-start", "journal-busy", "append-before", "append-after"}:
             assert write_failures == ([True, False, False, False] if failure == "lost-start" else [False] * 3)
             assert starts == ["turn.checkpoint_progress"]
             assert result["upstream_turn_id"] == "native-1"
+            assert result["first_event_at"] is not None
             assert result["status"] == "completed"
             assert result["response"]["message"] == "Full original answer."
             assert result["error"] is None
@@ -154,8 +173,8 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
             assert result["status"] == "failed"
             assert result["response"] is None
             assert result["error_code"] == "runtime_error"
-            if failure in {"lost-unbound", "lost-foreign", "lost-close", "append-close"}:
-                assert write_failures[-1] == (failure != "append-close")
+            if failure in {"lost-unbound", "lost-foreign", "missing-reservation", "append-close"}:
+                assert write_failures[-1] == (failure in {"lost-unbound", "lost-foreign"})
                 assert "no verifiable response" in result["error"]
             else:
                 assert "Synthetic storage failure" in result["error"]

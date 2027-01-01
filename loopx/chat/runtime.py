@@ -191,6 +191,13 @@ class _TurnEventBuffer:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
 
+    def read_checkpoint(self, **expected: object) -> dict[str, object] | None:
+        turn = self.store.load_turn(self.session_id, self.turn_id)
+        if (turn and turn.get("session_id") == self.session_id and turn.get("turn_id") == self.turn_id
+                and all(k in turn and turn[k] == v for k, v in expected.items())):
+            return turn
+        return None
+
     def _checkpoint_locked(self, *, force: bool = False, start: dict[str, Any] | None = None) -> None:
         if not self.metadata_dirty:
             return
@@ -204,15 +211,9 @@ class _TurnEventBuffer:
             with self.store._session_dispatch_lock(self.session_id) if self.closed else nullcontext():
                 saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
         except EffectRuntimeResponseAmbiguous:
-            if force:
-                # Only the exact persisted start can stand in for its lost reply.
-                if not start or not start.get("upstream_turn_id"):
-                    raise
-                turn = self.store.load_turn(self.session_id, self.turn_id) or {}
-                if (turn.get("status") != "running" or turn.get("turn_id") != self.turn_id
-                        or turn.get("session_id") != self.session_id
-                        or any(turn.get(k) != v for k, v in progress.items())):
-                    raise
+            if force and (not start or not start.get("upstream_turn_id")
+                          or not self.read_checkpoint(status="running", **progress)):
+                raise
             # A missing progress acknowledgement cannot invalidate a host reply.
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
@@ -245,17 +246,22 @@ class _TurnEventBuffer:
             self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"},
                                     start=payload if kind == "turn.started" else None)
 
-    def close(self) -> None:
+    def close(self, *, completing: bool = False) -> dict[str, object]:
         with self.lock:
             if self.closed:
-                return
+                return {}
             self.closed = True
         self.steering_wakeup.set()
         self.stop_event.set()
         self.flush_thread.join(timeout=max(1.0, self.event_flush_interval_sec * 4))
         with self.lock:
             self.store.flush_events(self.session_id, self.turn_id)
+            # The answer reservation can carry the last snapshot under the
+            # same Turn lock. Other exits still need their own checkpoint.
+            if completing:
+                return dict(self.progress) if self.metadata_dirty else {}
             self._checkpoint_locked(force=True)
+            return {}
 
 
 class ChatRuntimeController(ChatSessionLifecycleMixin):
@@ -1447,7 +1453,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             response = manager_answer_readback(
                 response, channel=str(session.get("channel_id") or "")
             )
-            event_buffer.close()
+            progress = event_buffer.close(completing=True)
             if execution_ended():
                 return
             if git_baseline is not None:
@@ -1467,15 +1473,25 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 except Exception:  # noqa: BLE001 - git snapshot must fail open without breaking Turn completion.
                     pass
             completed = utc_now()
-            completed_turn = self.store.update_turn(
-                session_id,
-                turn_id,
-                expected_statuses={"starting", "running"},
-                status="completing",
-                response=response,
-                completed_at=completed,
-                last_activity_at=completed,
-            )
+            progress.update(status="completing", response=response, completed_at=completed, last_activity_at=completed)
+
+            # Retry only the same conditional write, never the host. A late
+            # first write can win the race, so confirm its answer on a miss.
+            for retry in (False, True):
+                try:
+                    completed_turn = self.store.update_turn(
+                        session_id, turn_id, expected_statuses={"starting", "running"}, **progress,
+                    )
+                except EffectRuntimeResponseAmbiguous:
+                    completed_turn = event_buffer.read_checkpoint(**progress)
+                    if completed_turn is not None:
+                        break
+                    if retry or not event_buffer.read_checkpoint(status="running", response=None) or execution_ended():
+                        raise
+                else:
+                    if retry and completed_turn is None:
+                        completed_turn = event_buffer.read_checkpoint(**progress)
+                    break
             if completed_turn is None:
                 return
             completion_reserved = True
