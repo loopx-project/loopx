@@ -47,7 +47,7 @@ def wheels():
 def _runtime_root(root, patch):
     # Installed interpreters use tempfile, including Doctor before task setup.
     # Never sweep a borrowed runtime directory or another module's locators.
-    for name in ("TMPDIR", "TEMP", "TMP", "LOOPX_EFFECT_RUNTIME_DIR"):
+    for name in ("TMPDIR", "TEMP", "TMP"):
         patch.setenv(name, str(root))
     patch.setattr(tempfile, "tempdir", str(root))
     try:
@@ -57,30 +57,28 @@ def _runtime_root(root, patch):
 
 
 @pytest.fixture(scope="module", autouse=True)
-def distribution_root(_isolated_worker_effect_runtime):
+def distribution_root(_isolated_worker_effect_runtime, wheels):
     # The session owns this temp directory and its shared Node compile cache.
     root = Path(tempfile.mkdtemp(prefix="split-"))
     with pytest.MonkeyPatch.context() as patch, _runtime_root(root, patch):
+        # Resolve the offline cache before each case replaces HOME.
+        cache = subprocess.check_output(["uv", "cache", "dir"], text=True, timeout=10)
+        patch.setenv("UV_CACHE_DIR", cache.strip())
+        # Give each install private inodes. Adding or removing a sibling hardlink
+        # changes ctime during Effect source hashing, even for read-only files.
+        patch.setenv("UV_LINK_MODE", "clone" if sys.platform == "darwin" else "copy")
         yield root
 
 
 # Share only immutable installations. Each task still owns its runtime and registry.
 @pytest.fixture(scope="module")
 def shared_core_python(distribution_root, wheels):
-    root = distribution_root / "shared-core"
-    try:
-        yield _install(root, wheels[0])
-    finally:
-        stop_disposable_effect_runtimes(root)
+    return _install(distribution_root / "shared-core", wheels[0])
 
 
 @pytest.fixture(scope="module")
 def shared_workspace_python(distribution_root, wheels):
-    root = distribution_root / "shared-workspace"
-    try:
-        yield _install(root, *wheels)
-    finally:
-        stop_disposable_effect_runtimes(root)
+    return _install(distribution_root / "shared-workspace", *wheels)
 
 
 @pytest.fixture
@@ -579,7 +577,14 @@ def _running_workspace(python, cwd, arguments, log_path, port, *, ready_path="/a
                     assert ready.get("readiness", ready)["state"] == "ready"
                     yield ready["runtime_identity"]
                     return
-            pytest.fail(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
+            raise AssertionError(f"Workspace did not become ready at {ready_path}")
+        except BaseException as exc:
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except OSError as error:
+                tail = str(error)
+            exc.add_note(f"{log_path.name} (process.poll()={process.poll()}):\n{tail}")
+            raise
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -760,6 +765,7 @@ from pathlib import Path
 from loopx.entrypoint import main
 core = m.distribution("loopx-core")
 owner = m.distribution("loopx-workspace")
+assert core.locate_file("loopx/control_plane/effect_runtime_server.ts").stat().st_nlink == 1
 assert owner.requires == [f"loopx-core=={core.version}"]
 assert u.find_spec("loopx.cli") is None
 with contextlib.redirect_stdout(io.StringIO()):
