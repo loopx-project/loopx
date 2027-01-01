@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -203,6 +204,101 @@ def stopped_wait_reason(
                 ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
         return None
     return stopped_result_reason(journal, receipt)
+
+
+def _is_terminal_managed_timeout_or_untyped(
+    controller: Any, store: Any, sid: str, turn: Mapping[str, Any],
+) -> bool:
+    if turn.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+        return True
+    nlx = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+    if isinstance(nlx, Mapping):
+        if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+            return True
+        if nlx.get("result_kind") == "wait":
+            # Older host-only results carry the explicit diagnostic inline.
+            if "receipt" not in nlx:
+                host = nlx.get("host_result")
+                return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
+            if turn.get("session_id") != sid:
+                return False
+            return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
+    return False
+
+
+def managed_thread_rotation(
+    controller: Any, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
+    *, stalled_turn: Mapping[str, Any] | None = None,
+) -> bool:
+    """Use the same evidence during scheduling and immediately before opening a replacement."""
+    from ...chat.store import TERMINAL_TURN_STATES
+    from ...control_plane.turn_driver.session_recovery import settled_executor_thread
+    from ...hosts.agy.host_runtime import agy_transcript, terminal_stream_error
+
+    if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
+        return False
+    info = agy_transcript(native_resume)
+    if not info:
+        return False
+    path, size, limit = info
+    if size >= limit and stalled_turn is None:
+        return True
+    timeout, errors = terminal_stream_error(path)
+    short = size < max(1, limit // 3)
+    if stalled_turn is not None and not errors:
+        return False
+    if short and not timeout and not errors:
+        return False
+    sid, store = str(session.get("session_id") or ""), controller.store
+    try:
+        if errors:
+            if (session.get("upstream_thread_id") != native_resume or session.get("session_mode") != "managed_runtime"
+                    or session.get("adapter_kind") != "oar_runtime"):
+                return False
+            stops = list(store.previous_reply_turns(sid, before_turn_id=session.get("active_turn_id"), limit=2))
+            if len(stops) != 2 or (stalled_turn is not None and stops[0]["turn_id"] != stalled_turn["turn_id"]):
+                return False
+            for i, stop in enumerate(stops):
+                if (stop.get("_managed_source_thread_id") != native_resume or stop["loopx_request"]["host"] != "oar"
+                        or stopped_wait_reason(controller, store, stop, stop["response"]["native_loopx"],
+                                               session=session) != "no_typed_host_result"):
+                    return False
+                start = datetime.fromisoformat(stop["created_at"].replace("Z", "+00:00"))
+                end = datetime.fromisoformat(stop["completed_at"].replace("Z", "+00:00"))
+                if not start <= errors[2 * i + 1] < errors[2 * i] <= end:
+                    return False
+            if (stops[0]["turn_id"] == stops[1]["turn_id"]
+                    or stops[0]["response"]["native_loopx"]["resume_turn_key"]
+                    == stops[1]["response"]["native_loopx"]["resume_turn_key"]):
+                return False
+            goal = session["goal_id"]
+            _, root = native_goal_source(controller, goal)
+            return settled_executor_thread(root, goal_id=goal, agent_id=session["managed_agent_id"], thread_id=native_resume)
+        # Older timeout failures may be error rows, not completed replies.
+        seen: set[str] = set()
+        required = 2 if short else 1
+        for row in reversed(store.messages(sid)):
+            tid = row.get("turn_id") if isinstance(row, Mapping) else None
+            if not isinstance(tid, str) or not tid or tid in seen:
+                continue
+            seen.add(tid)
+            if len(seen) > 16:
+                break
+            turn = store.load_turn(sid, tid)
+            if not isinstance(turn, Mapping):
+                break
+            if turn.get("status") not in TERMINAL_TURN_STATES:
+                continue
+            if (turn.get("origin") != "native_loopx"
+                    or turn.get("_managed_source_thread_id", native_resume) != native_resume
+                    or not _is_terminal_managed_timeout_or_untyped(controller, store, sid, turn)):
+                return False
+            required -= 1
+            if not required:
+                return True
+    except (KeyError, TypeError, OSError, RuntimeError, ValueError):
+        pass
+    return False
 
 
 def _matching_journal(

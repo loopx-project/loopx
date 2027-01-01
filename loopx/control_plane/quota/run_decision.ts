@@ -163,7 +163,11 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
 
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
 export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
-export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
+// A longer initial delay must not multiply the fallback ceiling. An
+// explicit provider reset or caller minimum is handled separately.
+function waitRecheckSeconds(attempt: number, initialSeconds = 60): number {
+  return Math.min(3600, initialSeconds * 2 ** Math.min(attempt - 1, 6));
+}
 
 export function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
   const failureKind = jsonObject(result.host_failure)?.kind;
@@ -179,10 +183,7 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
     return Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit));
   }
   const normalizedAttempt = Number.isSafeInteger(quotaAttempt) && quotaAttempt >= 1 ? quotaAttempt : 1;
-  return Math.min(
-    QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
-    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
-  );
+  return waitRecheckSeconds(normalizedAttempt, QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS);
 }
 
 /** Duration only. A failed work wake cannot grant admission or retry authority. */
@@ -195,10 +196,6 @@ export function quotaCooldownRequest(params: JsonObject): number | null {
   if (isQuotaExhaustedHostFailure(turn)) return quotaCooldownSeconds(turn, Number(failure.attempt));
   return hostFailureRetryCheck(failure, true)?.outcome === "passed"
     ? Number((failure.retry as JsonObject).backoff_seconds) : null;
-}
-
-function waitRecheckSeconds(attempt: number, unitSeconds = 60): number {
-  return unitSeconds * Math.min(60, 2 ** Math.min(attempt - 1, 6));
 }
 
 /** A stopped task can yield to planning or request a fresh check. Neither
@@ -216,6 +213,12 @@ export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: num
   if (incomplete > 4 && proof.incomplete_result !== "no_typed_host_result") return {};
   if (typeof now !== "number" || !Number.isSafeInteger(now)
       || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  // Only reconsider a bound, stopped attempt. Opening the receiver rechecks
+  // the same evidence and an outstanding handoff cannot request another one.
+  if (incomplete >= 2 && proof.incomplete_result === "no_typed_host_result" && proof.stalled_thread === true
+      && proof.automatic === true && proof.source === "oar" && proof.journal_host === proof.source
+      && proof.target === proof.source && Number.isFinite(Date.parse(proof.stop)) && now >= Date.parse(proof.stop))
+    return {recheck: true};
   const seconds = incomplete ? waitRecheckSeconds(incomplete - 1, 300) : waitRecheckSeconds(waits);
   const due = Date.parse(proof.stop) + seconds * 1000;
   if (!Number.isSafeInteger(due)) return {};

@@ -388,6 +388,15 @@ def observe_turn_executor_activity(
         pass
 
 
+def settled_executor_thread(runtime_root: Path, *, goal_id: str, agent_id: str, thread_id: str) -> bool:
+    """A replacement cannot request another recovery until its handoff commits."""
+    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=agent_id)
+    ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent_id)
+    active = ledger.get("active_executor")
+    return (ledger["pending_cutover"] is None and isinstance(active, Mapping)
+            and active.get("native_session_id") == thread_id)
+
+
 def pending_executor_handoff_replan_request(runtime_root: Path, *, goal_id: str, agent_id: str | None, unbound: bool) -> dict[str, str] | None:
     from ..work_items.replan_semantics_codec import project_replan_semantics
 

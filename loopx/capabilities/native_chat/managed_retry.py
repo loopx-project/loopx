@@ -1292,6 +1292,12 @@ def task_stop_observation(
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
+        if latest and proof.get("incomplete_result") == "no_typed_host_result" and session.get("agent_id") == "agy-cli":
+            from .managed_progress import managed_thread_rotation
+
+            proof["stalled_thread"] = managed_thread_rotation(
+                controller, session, "agy-cli", session.get("upstream_thread_id"), stalled_turn=turn,
+            )
         if needs_settlement_journal(execution) and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
         proof.update(_executor_window(session, turn, following), observed_at_ms=time.time_ns() // 1_000_000,
