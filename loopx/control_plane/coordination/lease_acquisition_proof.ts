@@ -56,7 +56,7 @@ export async function currentLeaseAcquisitionProof<S extends string>(store: Auth
     : `current authority rejects lease acquire replay: ${rejection}`, details);
   if (!current || !leaseIsActive(current, input.now) || current.owner !== input.owner ||
       current.idempotency_key !== input.idempotency_key || leaseEpoch(current) !== leaseEpoch(original) ||
-      leaseVersion(current) < leaseVersion(original)) {
+      current.bound_turn_instance_id !== original.bound_turn_instance_id || leaseVersion(current) < leaseVersion(original)) {
     return failed("idempotency_key_reuse", "acquire receipt belongs to a retired execution; use a new execution key", details);
   }
   if (!sameLeaseWorkspace(current.write_workspace, original.write_workspace)) return failed(
