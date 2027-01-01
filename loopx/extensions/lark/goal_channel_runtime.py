@@ -360,6 +360,9 @@ def doctor_lark_goal_channel(
             message_id=pinned_message_id,
             expected_text=f"LoopX Goal: {goal_id}",
             expected_goal_id=goal_id,
+            expected_chat_id=chat_id,
+            # A separate pin lookup below verifies this chat even on older CLIs.
+            allow_missing_chat_id=True,
         )
         and pin_readback_verified(
             runner=runner,

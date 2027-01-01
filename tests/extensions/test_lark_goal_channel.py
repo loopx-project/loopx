@@ -1910,7 +1910,19 @@ def _write_bound_kanban(tmp_path: Path) -> tuple[Path, Path]:
     return registry_path, binding_path
 
 
-def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("marker", "chat_id", "pinned", "verified"),
+    [
+        (GOAL_ID, CHAT_ID, False, False),
+        (GOAL_ID, CHAT_ID, True, True),
+        (GOAL_ID, None, True, True),
+        (GOAL_ID, "oc_other", True, False),
+        (GOAL_ID + "-other", CHAT_ID, True, False),
+    ],
+)
+def test_doctor_requires_live_control_message_and_pin(
+    tmp_path: Path, marker: str, chat_id: str | None, pinned: bool, verified: bool,
+) -> None:
     registry_path, binding_path = _write_bound_kanban(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1920,7 +1932,17 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         cwd: Path | None,
         timeout: float | None,
     ) -> dict[str, object]:
-        if "pins" in args and "list" in args:
+        if "+messages-mget" in args:
+            calls.append(args)
+            message = {
+                "message_id": CONTROL_MESSAGE_ID,
+                "body": {"content": f"LoopX Goal: {marker}\nObjective: demo"},
+            }
+            if chat_id is not None:
+                message["chat_id"] = chat_id
+            sibling = {**message, "message_id": "om_other", "chat_id": CHAT_ID}
+            return _result({"data": {"items": [message, sibling]}})
+        if "pins" in args and "list" in args and not pinned:
             calls.append(args)
             return _result({"ok": True, "data": {"items": []}})
         return base_runner(args, cwd, timeout)
@@ -1933,9 +1955,10 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         runner=runner,
     )
 
-    assert payload["ok"] is False
-    assert payload["blocker"] == "readback_mismatch"
-    assert payload["details"]["control_message_verified"] is False
+    assert payload["details"]["control_message_verified"] is verified
+    if not verified:
+        assert payload["ok"] is False
+        assert payload["blocker"] == "readback_mismatch"
     _assert_public_packet(payload)
 
 

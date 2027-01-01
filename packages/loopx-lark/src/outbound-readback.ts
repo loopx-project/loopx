@@ -331,6 +331,7 @@ export function larkGoalChannelReadbackMatches(options: {
   expectedText: string;
   expectedChatId: string | null;
   expectedGoalId: string | null;
+  allowMissingChatId?: boolean;
 }): boolean {
   const { payload, messageId, expectedText, expectedChatId, expectedGoalId } = options;
   const data = payload.data === undefined ? payload : asObj(payload.data);
@@ -344,10 +345,13 @@ export function larkGoalChannelReadbackMatches(options: {
   if (matches.length !== 1 || !message || !successfulResponse(message) ||
       (message.deleted !== undefined && message.deleted !== false)) return false;
 
-  // A send receipt can be checked against a CLI row that omits the chat.
-  // Reusing an existing topic root always requires positive chat evidence.
-  if (expectedChatId !== null && (expectedGoalId !== null || message.chat_id !== undefined) &&
-      message.chat_id !== expectedChatId) return false;
+  // A send receipt or an independent chat-scoped pin can cover an omitted
+  // chat. Neither can override a conflicting destination on the message.
+  if (expectedChatId !== null) {
+    if (message.chat_id === undefined) {
+      if (expectedGoalId !== null && options.allowMissingChatId !== true) return false;
+    } else if (message.chat_id !== expectedChatId) return false;
+  }
 
   // A literal text notice can itself be JSON. Compare the raw content
   // before decoding the provider's serialized text envelope.
