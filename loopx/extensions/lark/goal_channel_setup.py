@@ -706,7 +706,7 @@ def setup_lark_goal_channel(
             external_write_performed=bool(external_writes),
         )
 
-    def pinned() -> bool:
+    def pinned() -> bool | None:
         return pin_readback_verified(
             runner=runner,
             cli_bin=effective_cli_bin,
@@ -717,7 +717,7 @@ def setup_lark_goal_channel(
         )
 
     readback_verified = not execute or (not sending and pinned())
-    if not readback_verified:
+    if readback_verified is False:
         pin = call(
             runner,
             lark_args(
@@ -749,15 +749,15 @@ def setup_lark_goal_channel(
             )
         external_writes += 1
         readback_verified = pinned()
-    if execute and not readback_verified:
+    if not readback_verified:
         return operation_packet(
             ok=False,
             goal_id=goal_id,
             operation="setup",
             execute=True,
-            status="sent_unverified",
+            status="sent_unverified" if external_writes else "blocked",
             blocker="readback_mismatch",
-            public_summary="Goal Channel setup writes could not be read back",
+            public_summary="the Goal Control pin could not be verified in this channel",
             external_write_performed=bool(external_writes),
         )
 

@@ -641,6 +641,15 @@ def test_setup_execute_persists_private_binding_after_verified_pin(
     _assert_public_packet(payload)
 
 
+def _setup_control(binding: Path, runner: CommandRunner) -> dict[str, Any]:
+    return setup_lark_goal_channel(
+        registry=_registry(binding.parents[1]), registry_path=binding.with_name("registry.json"),
+        goal_id=GOAL_ID, binding_path=binding,
+        kanban_config_path=binding.with_name("lark-kanban.json"),
+        bot_app_id="cli_public_fixture", execute=True, runner=runner,
+    )
+
+
 @pytest.mark.parametrize("reuse", [False, True])
 def test_setup_rejects_a_control_message_in_another_chat(
     tmp_path: Path, reuse: bool,
@@ -648,14 +657,6 @@ def test_setup_rejects_a_control_message_in_another_chat(
     calls: list[list[str]] = []
     base = _fake_runner(calls)
     binding = tmp_path / ".loopx" / "goal-channel.json"
-
-    def setup(runner: CommandRunner) -> dict[str, Any]:
-        return setup_lark_goal_channel(
-            registry=_registry(tmp_path), registry_path=binding.with_name("registry.json"),
-            goal_id=GOAL_ID, binding_path=binding,
-            kanban_config_path=binding.with_name("lark-kanban.json"),
-            bot_app_id="cli_public_fixture", execute=True, runner=runner,
-        )
 
     def conflict(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
         result = base(args, cwd, timeout)
@@ -667,10 +668,10 @@ def test_setup_rejects_a_control_message_in_another_chat(
         return _result({"data": {"items": rows}})
 
     if reuse:
-        assert setup(base)["ok"]
+        assert _setup_control(binding, base)["ok"]
         before = _bindings(read_goal_channel_binding(binding))[GOAL_ID]["receipts"]
         calls.clear()
-    failed = setup(conflict)
+    failed = _setup_control(binding, conflict)
     assert not failed["ok"] and not failed["readback_verified"]
     assert failed["blocker"] == "readback_mismatch"
     assert not any("pins" in args and "create" in args for args in calls)
@@ -678,18 +679,65 @@ def test_setup_rejects_a_control_message_in_another_chat(
     stored = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
     if reuse:
         assert stored["receipts"] == before
-        assert setup(base)["ok"]
+        assert _setup_control(binding, base)["ok"]
         assert not any("+messages-send" in args for args in calls)
     else:
         assert not stored.get("enabled")
         (receipt,) = stored["receipts"].values()
         assert receipt["message_id"] == CONTROL_MESSAGE_ID
         assert receipt["verified_at"] is None
-        assert setup(base)["ok"]
+        assert _setup_control(binding, base)["ok"]
         assert sum("+messages-send" in args for args in calls) == 1
         recovered = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
         (verified,) = recovered["receipts"].values()
         assert verified["message_id"] == CONTROL_MESSAGE_ID and verified["verified_at"]
+
+
+@pytest.mark.parametrize(
+    ("response", "verified", "pages", "creates"),
+    [
+        (None, False, 1, 0),
+        ({"ok": False, "items": [{"message_id": CONTROL_MESSAGE_ID}]}, False, 1, 0),
+        ({"items": [{"metadata": {"message_id": CONTROL_MESSAGE_ID}}]}, False, 1, 0),
+        ({"items": [{"message_id": CONTROL_MESSAGE_ID, "chat_id": "oc_other"}]}, False, 1, 0),
+        ({"items": [], "has_more": True}, False, 1, 0),
+        ({"items": [], "page_token": "unknown"}, False, 1, 0),
+        ({"items": [], "has_more": True, "page_token": "long"}, False, 4, 0),
+        ({"items": [], "has_more": True, "page_token": "cycle"}, False, 2, 0),
+        ({"items": [], "has_more": True, "page_token": "next"}, True, 2, 0),
+        ({"items": [], "has_more": False}, True, 2, 1),
+    ],
+)
+def test_setup_retry_only_repins_after_confirmed_absence(
+    tmp_path: Path, response: dict[str, Any] | None, verified: bool, pages: int, creates: int,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    assert _setup_control(binding, base)["ok"]
+    before = binding.read_bytes()
+    calls.clear()
+
+    def retry(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "pins" in args and "list" in args:
+            if response is None:
+                raise subprocess.TimeoutExpired(args, 30)
+            if response.get("page_token") == "long":
+                return _result({**response, "page_token": str(len(calls))})
+            if "next" not in args and not any("pins" in a and "create" in a for a in calls):
+                return _result({"data": response})
+        return result
+
+    result = _setup_control(binding, retry)
+    assert not any("+messages-send" in a for a in calls)
+    assert sum("pins" in a and "create" in a for a in calls) == creates
+    assert sum("pins" in a and "list" in a for a in calls) == pages
+    assert result["ok"] is result["readback_verified"] is verified
+    if not verified:
+        assert result["blocker"] == "readback_mismatch"
+        assert not result["external_write_performed"]
+        assert binding.read_bytes() == before
 
 
 def test_setup_execute_defaults_human_gate_auto_notify_on(tmp_path: Path) -> None:

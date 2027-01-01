@@ -454,26 +454,48 @@ def pin_readback_verified(
     identity: str,
     chat_id: str,
     message_id: str,
-) -> bool:
-    result = call(
-        runner,
-        lark_args(
-            cli_bin=cli_bin,
-            profile=profile,
-            tail=[
-                "im",
-                "pins",
-                "list",
-                "--chat-id",
-                chat_id,
-                "--as",
-                identity,
-                "--format",
-                "json",
-            ],
-        ),
-    )
-    return bool(
-        result.get("returncode") == 0
-        and contains_exact_field(json_payload(result), "message_id", message_id)
-    )
+) -> bool | None:
+    """Return False only for confirmed absence. Unknown must not trigger a pin."""
+    seen: set[str] = set()
+    token = ""
+    # Bound CLI calls on long or unstable lists. A partial miss is inconclusive.
+    for _ in range(4):
+        tail = [
+            "im", "pins", "list", "--chat-id", chat_id, "--as", identity,
+            "--format", "json", "--page-size", "50",
+        ]
+        if token:
+            tail.extend(["--page-token", token])
+        result = call(runner, lark_args(cli_bin=cli_bin, profile=profile, tail=tail))
+        if result.get("returncode") != 0:
+            return None
+        payload = json_payload(result)
+        data = payload.get("data", payload)
+        if not isinstance(data, Mapping):
+            return None
+        rows = data.get("items")
+        if not isinstance(rows, list):
+            return None
+        for record in (payload, data, *rows):
+            if not isinstance(record, Mapping) or record.get("ok", True) is not True:
+                return None
+            if record.get("code", 0) != 0 or record.get("chat_id", chat_id) != chat_id:
+                return None
+        found = False
+        for row in rows:
+            pin_id = row.get("message_id")
+            if not isinstance(pin_id, str) or not MESSAGE_ID_PATTERN.fullmatch(pin_id):
+                return None
+            if pin_id == message_id:
+                found = True
+        if found:
+            return True
+        more = data.get("has_more", False)
+        cursor = data.get("page_token")
+        if more is False:
+            return None if cursor else False
+        if more is not True or not isinstance(cursor, str) or not cursor.strip() or cursor in seen:
+            return None
+        seen.add(cursor)
+        token = cursor
+    return None
