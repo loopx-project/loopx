@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,7 +50,7 @@ def test_state_filter_defaults_open_but_exact_targets_are_lifecycle_neutral() ->
     )
 
 
-def test_live_scan_omitted_state_queries_only_open(
+def test_live_scan_omitted_state_queries_open_and_bounded_recent_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
@@ -67,8 +68,150 @@ def test_live_scan_omitted_state_queries_only_open(
     )
 
     assert [item["state"] for item in scan["states"]] == ["open"]
-    assert len(calls) == 1
+    assert scan["overlap_peers"] == []
+    assert len(calls) == 2
     assert calls[0][calls[0].index("--state") + 1] == "open"
+    assert calls[1][calls[1].index("--state") + 1] == "closed"
+    search = calls[1][calls[1].index("--search") + 1]
+    updated, _, ordering = search.partition(" ")
+    assert updated.startswith("updated:>=")
+    assert len(updated.removeprefix("updated:>=")) == 10
+    assert ordering == "sort:updated-desc"
+
+
+def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    recent_at = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    paths = {
+        21: "docs/a.md", 22: "docs/b.md",
+        31: "loopx/control_plane/turn_driver/a.py",
+        32: "loopx/capabilities/pr_review_queue/b.py",
+        41: "loopx/control_plane/runtime/a.py",
+        42: "loopx/control_plane/runtime/b.py",
+        43: "loopx/control_plane/runtime/b.py",
+        51: "docs/closed.md",
+    }
+    rows = [
+        {
+            "number": number, "title": f"PR {number}", "state": "OPEN", "isDraft": False,
+            "changedFiles": 1, "headRefOid": "a" * 40, "baseRefOid": "c" * 40,
+            "updatedAt": "2026-08-12T00:00:00Z",
+        }
+        for number in paths if number not in (43, 51)
+    ]
+    closed_rows = [
+        {
+            "number": number, "title": f"PR {number}", "state": "MERGED", "isDraft": False,
+            "changedFiles": 1, "additions": 1, "deletions": 0,
+            "files": [{"path": paths[number], "additions": 1, "deletions": 0}],
+            "updatedAt": recent_at, "closedAt": recent_at, "mergedAt": recent_at,
+        }
+        for number in (43, 51)
+    ]
+    calls: list[list[str]] = []
+    patch = "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,1 @@\n+def candidate_helper(path):\n"
+
+    def fake_gh(args: list[str], *, cwd: Path | None = None) -> object:
+        del cwd
+        calls.append(args)
+        if args[:2] == ["pr", "list"]:
+            return rows if args[args.index("--state") + 1] == "open" else closed_rows
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            matched = next(number for number in (41, 42, 43)
+                           if f"/pulls/{number}/files" in args[3])
+            return [[{"filename": paths[matched], "additions": 1, "deletions": 0, "patch": patch}]]
+        raise AssertionError(args)
+
+    def fake_attach(row: dict[str, object], **_kwargs: object) -> bool:
+        row["files"] = [{"path": paths[int(row["number"])]}]
+        row["reviews"] = []
+        row["reviews_complete"] = True
+        return True
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", fake_gh)
+    monkeypatch.setattr(pr_review_module, "_attach_pr_review_details", fake_attach)
+    scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, wait_for_ci=False)
+    api_targets = sorted(
+        int(call[3].split("/pulls/", 1)[1].split("/files", 1)[0])
+        for call in calls if call[:3] == ["api", "--paginate", "--slurp"]
+    )
+    assert api_targets == [41, 42, 43]
+    by_number = {row["number"]: row for row in scan["pull_requests"]}
+    for number in (21, 22, 31, 32):
+        assert "changed_helpers" not in by_number[number]["files"][0]
+    for number in (41, 42):
+        assert by_number[number]["files"][0]["changed_helpers"] == ["candidate_helper"]
+    peers = {row["number"]: row for row in scan["overlap_peers"]}
+    assert set(peers) == {43, 51}
+    assert peers[43]["files"][0]["changed_helpers"] == ["candidate_helper"]
+    assert "changed_helpers" not in peers[51]["files"][0]
+
+
+def test_scan_fetches_helpers_once_when_graphql_files_are_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    path_a = "loopx/control_plane/runtime/a.py"
+    path_b = "loopx/control_plane/runtime/b.py"
+    rows = [
+        {"number": 41, "title": "PR 41", "state": "OPEN", "isDraft": False,
+         "changedFiles": 1, "additions": 1, "deletions": 0,
+         "headRefOid": "a" * 40, "baseRefOid": "c" * 40,
+         "updatedAt": now, "createdAt": now, "author": {"login": "agent"}},
+        {"number": 42, "title": "PR 42", "state": "OPEN", "isDraft": False,
+         "changedFiles": 2, "additions": 2, "deletions": 0,
+         "headRefOid": "b" * 40, "baseRefOid": "c" * 40,
+         "updatedAt": now, "createdAt": now, "author": {"login": "agent"}},
+    ]
+    detail_files = {41: [{"path": path_a, "additions": 1, "deletions": 0}],
+                    42: [{"path": path_b, "additions": 1, "deletions": 0}]}
+    rest_files = {
+        41: [[{"filename": path_a, "additions": 1, "deletions": 0,
+               "patch": "@@ -1 +1 @@\n context\n"}]],
+        42: [[{"filename": path_a, "additions": 1, "deletions": 0,
+               "patch": "@@ -1 +1 @@\n context\n"},
+              {"filename": path_b, "additions": 1, "deletions": 0,
+               "patch": "@@ -1 +1 @@\n context\n"}]],
+    }
+    calls: list[list[str]] = []
+    by_number = {row["number"]: row for row in rows}
+
+    def fake_gh(args: list[str], *, cwd: Path | None = None) -> object:
+        del cwd
+        calls.append(args)
+        if args[:2] == ["pr", "list"]:
+            return rows if args[args.index("--state") + 1] == "open" else []
+        if args[:2] == ["pr", "view"]:
+            number = int(args[2])
+            fields = set(args[args.index("--json") + 1].split(","))
+            row = by_number[number]
+            if "files" in fields:
+                return {key: row[key] for key in (
+                    "headRefOid", "baseRefOid", "createdAt")} | {
+                    "body": "", "files": detail_files[number],
+                    "reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "CLEAN",
+                    "mergeable": "MERGEABLE", "commits": [], "reviews": []}
+            return {key: row[key] for key in (
+                "headRefOid", "baseRefOid", "changedFiles", "additions", "deletions")}
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            number = int(args[3].split("/pulls/", 1)[1].split("/files", 1)[0])
+            return rest_files[number]
+        raise AssertionError(args)
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", fake_gh)
+    scan = pr_review_module.scan_github_pull_requests(
+        repo="owner/repo", limit=10, wait_for_ci=False)
+    api_counts: dict[int, int] = {}
+    for call in calls:
+        if call[:3] == ["api", "--paginate", "--slurp"]:
+            number = int(call[3].split("/pulls/", 1)[1].split("/files", 1)[0])
+            api_counts[number] = api_counts.get(number, 0) + 1
+    assert api_counts == {41: 1, 42: 1}
+    by_scan = {row["number"]: row for row in scan["pull_requests"]}
+    assert len(by_scan[42]["files"]) == 2
+    assert all("_changed_helpers_complete" not in row for row in scan["pull_requests"])
 
 
 def _rows() -> list[dict[str, object]]:
@@ -218,6 +361,7 @@ def test_pr_list_detail_reads_are_bounded_and_keep_queue_order(monkeypatch) -> N
         repository: str | None,
         cwd: Path | None = None,
         run_gh_json=None,
+        **_kwargs: object,
     ) -> bool:
         nonlocal active, peak
         with lock:

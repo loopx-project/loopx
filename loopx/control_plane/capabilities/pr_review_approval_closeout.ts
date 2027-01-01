@@ -674,6 +674,68 @@ const OVERLAP_OBSERVATION_STATUSES = new Set<OverlapObservationStatus>([
   "unobserved_target_query",
 ]);
 
+const CHANGE_WINDOW_PREFLIGHT_SCHEMA_VERSION = "pr_review_change_window_preflight_v0";
+const CHANGE_WINDOW_PREFLIGHT_MAX_PEERS = 10;
+type ChangeWindowPeerState = "OPEN" | "CLOSED" | "MERGED";
+type ChangeWindowPreflightReason = "file_overlap_with_open_pr" | "pending_base_overlap"
+  | "same_scope_duplicate_open_pr" | "file_overlap_with_recent_pr";
+type ChangeWindowPreflightPeer = {
+  number: number | null; title: string | null; peer_state: ChangeWindowPeerState;
+  overlapping_modules: string[]; overlapping_files: string[]; overlapping_symbols: string[];
+  pending_base_pr: boolean; pending_base_overlap: boolean;
+  same_scope_duplicate: boolean; within_recent_window: boolean;
+};
+
+type ParsedChangeWindowPreflight = { peers: ChangeWindowPreflightPeer[]; recentWindowHours: number | null };
+
+function parseChangeWindowPreflight(value: unknown): ParsedChangeWindowPreflight | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as JsonObject;
+  const hours = raw.recent_window_hours;
+  const stringList = (entry: unknown) =>
+    Array.isArray(entry) && entry.every(item => typeof item === "string" && item.trim() !== "");
+  if (raw.schema_version !== CHANGE_WINDOW_PREFLIGHT_SCHEMA_VERSION || raw.shadow !== true
+      || (raw.blocking !== undefined && raw.blocking !== false) || !Array.isArray(raw.peers)
+      || (hours !== undefined && (typeof hours !== "number" || !Number.isFinite(hours) || hours < 0))) return null;
+  const peers: ChangeWindowPreflightPeer[] = [];
+  for (const peer of raw.peers) {
+    if (!peer || typeof peer !== "object" || Array.isArray(peer)) return null;
+    const row = peer as JsonObject;
+    if (typeof row.number !== "number" || !Number.isSafeInteger(row.number) || row.number <= 0
+        || typeof row.title !== "string"
+        || (row.peer_state !== "OPEN" && row.peer_state !== "CLOSED" && row.peer_state !== "MERGED")
+        || !stringList(row.overlapping_modules) || !stringList(row.overlapping_files)
+        || !stringList(row.overlapping_symbols) || typeof row.pending_base_pr !== "boolean"
+        || typeof row.pending_base_overlap !== "boolean"
+        || typeof row.same_scope_duplicate !== "boolean" || typeof row.within_recent_window !== "boolean") return null;
+    peers.push({number: row.number, title: row.title.trim() || null, peer_state: row.peer_state,
+      overlapping_modules: (row.overlapping_modules as string[]).map(item => item.trim()),
+      overlapping_files: (row.overlapping_files as string[]).map(item => item.trim()),
+      overlapping_symbols: (row.overlapping_symbols as string[]).map(item => item.trim()),
+      pending_base_pr: row.pending_base_pr, pending_base_overlap: row.pending_base_overlap,
+      same_scope_duplicate: row.same_scope_duplicate, within_recent_window: row.within_recent_window});
+  }
+  return {peers, recentWindowHours: typeof hours === "number" ? hours : null};
+}
+
+function changeWindowPreflightReasons(peers: readonly ChangeWindowPreflightPeer[]): ChangeWindowPreflightReason[] {
+  const hasOverlap = (peer: ChangeWindowPreflightPeer) =>
+    peer.overlapping_files.length > 0
+    || (peer.peer_state === "OPEN" && peer.overlapping_modules.length > 0
+        && peer.overlapping_symbols.length > 0);
+  const openPeers = peers.filter(peer => peer.peer_state === "OPEN");
+  const reasons: ChangeWindowPreflightReason[] = [];
+  if (openPeers.some(hasOverlap)) reasons.push("file_overlap_with_open_pr");
+  if (openPeers.some(peer => peer.pending_base_pr && peer.pending_base_overlap)) {
+    reasons.push("pending_base_overlap");
+  }
+  if (openPeers.some(peer => peer.same_scope_duplicate)) reasons.push("same_scope_duplicate_open_pr");
+  if (peers.some(peer => peer.peer_state !== "OPEN" && peer.within_recent_window && hasOverlap(peer))) {
+    reasons.push("file_overlap_with_recent_pr");
+  }
+  return reasons;
+}
+
 /** Single TypeScript authority for PR review fast-lane vs redline slow-lane routing. */
 export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const request = requireJsonObject(value, "PR review risk-lane request");
@@ -693,7 +755,10 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     ? request.previous_paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
     : [];
   const allPaths = Array.from(new Set([...paths, ...previousPaths]));
-  const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
+  const overlaps = (Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [])
+    .filter(row => !row || typeof row !== "object" || Array.isArray(row)
+      || (row as JsonObject).peer_state === undefined
+      || (row as JsonObject).peer_state === "OPEN");
   const rawOverlapStatus = request.overlap_observation_status;
   const overlapObservationStatus: OverlapObservationStatus =
     typeof rawOverlapStatus === "string" && OVERLAP_OBSERVATION_STATUSES.has(rawOverlapStatus as OverlapObservationStatus)
@@ -701,6 +766,10 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
       : "observed";
   const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
   const antiEntropyReview = request.anti_entropy_review === true;
+  const preflight = parseChangeWindowPreflight(request.change_window_preflight);
+  const preflightPeers = preflight ? preflight.peers : [];
+  const preflightReasons = changeWindowPreflightReasons(preflightPeers);
+  const recentWindowHours = preflight ? preflight.recentWindowHours : null;
 
   const netAdditions = additions - deletions;
   const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
@@ -720,6 +789,8 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
 
   const advisoryReasons: string[] = [];
   if (inFlightCollision) advisoryReasons.push("in_flight_module_collision");
+  // Shadow-only in slice 1A: never changes risk_lane or the fast/slow thresholds.
+  for (const reason of preflightReasons) advisoryReasons.push(reason);
 
   const fastLaneEligible = reasons.length === 0;
   const riskLane = fastLaneEligible ? "fast_lane" : "slow_lane";
@@ -747,6 +818,19 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     del_add_ratio: delAddRatio,
     reasons,
     advisory_reasons: advisoryReasons,
+    ...(preflight
+      ? {
+        change_window_preflight: {
+          schema_version: CHANGE_WINDOW_PREFLIGHT_SCHEMA_VERSION,
+          shadow: true,
+          blocking: false,
+          reasons: preflightReasons,
+          peer_count: preflightPeers.length,
+          peers: preflightPeers.slice(0, CHANGE_WINDOW_PREFLIGHT_MAX_PEERS),
+          ...(recentWindowHours !== null ? {recent_window_hours: recentWindowHours} : {}),
+        },
+      }
+      : {}),
     ...(antiEntropyReview && riskLane === "slow_lane"
       ? { anti_entropy_review_checklist: antiEntropySemanticReviewChecklist(riskLane, true) }
       : {}),

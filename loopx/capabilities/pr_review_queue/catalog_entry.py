@@ -14,6 +14,7 @@ PR_REVIEW_MODULES = (
     "loopx.pr_review_merge_readiness",
     f"{__package__}.approval_closeout",
     f"{__package__}.architecture_assessment",
+    f"{__package__}.change_window_overlap",
     f"{__package__}.check_attempts",
     f"{__package__}.core",
     f"{__package__}.github_source",

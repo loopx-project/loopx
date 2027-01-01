@@ -426,6 +426,10 @@ def _fetch_complete_pr_files(
                 if additions < 0 or deletions < 0:
                     return None
                 row: dict[str, Any] = {"path": path, "additions": additions, "deletions": deletions}
+                if isinstance(item.get("patch"), str):
+                    from .change_window_overlap import helpers_from_patch_text
+                    if helpers := helpers_from_patch_text(item["patch"]):
+                        row["changed_helpers"] = helpers
                 if item.get("status") == "renamed":
                     row["status"] = "renamed"
                     if isinstance(item.get("previous_filename"), str) and item["previous_filename"]:
@@ -707,6 +711,77 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
     return True
 
 
+def _with_changed_helpers(
+    detail_files: list[Any], *, row: dict[str, Any], repository: str, number: str,
+    cwd: Path | None, run_gh_json: GitHubJsonRunner,
+) -> list[Any]:
+    if (not detail_files or row.get("isDraft") is True
+            or any(isinstance(item, dict) and item.get("changed_helpers") for item in detail_files)):
+        return detail_files
+    snapshot = row if all(key in row for key in (
+        "headRefOid", "baseRefOid", "changedFiles", "additions", "deletions")) else None
+    rest = _fetch_complete_pr_files(repository=repository, number=number, expected_count=len(detail_files),
+                                    cwd=cwd, run_gh_json=run_gh_json, snapshot=snapshot)
+    if not isinstance(rest, list):
+        return detail_files
+    row["_changed_helpers_complete"] = True
+    helpers = {item["path"]: item["changed_helpers"] for item in rest
+               if isinstance(item, dict) and item.get("changed_helpers")}
+    return [dict(item) | {"changed_helpers": helpers[item["path"]]}
+            if isinstance(item, dict) and helpers.get(item.get("path")) else item for item in detail_files]
+
+
+def attach_changed_window_helper_files(
+    row: dict[str, Any],
+    *,
+    repository: str | None,
+    cwd: Path | None = None,
+    run_gh_json: GitHubJsonRunner = run_gh_json,
+) -> bool:
+    """Attach helper names only for a caller-selected overlap candidate row."""
+    number = str(row.get("number") or "").strip()
+    files = row.get("files")
+    if not number or not repository or not isinstance(files, list) or not files:
+        return False
+    updated = _with_changed_helpers(
+        files, row=row, repository=repository, number=number, cwd=cwd,
+        run_gh_json=run_gh_json,
+    )
+    if updated is not files:
+        row["files"] = updated
+    return updated is not files or any(
+        isinstance(item, dict) and item.get("changed_helpers") for item in files
+    )
+
+
+def attach_changed_window_peer_files(
+    row: dict[str, Any],
+    *,
+    repository: str | None,
+    cwd: Path | None = None,
+    run_gh_json: GitHubJsonRunner = run_gh_json,
+) -> bool:
+    """Attach bounded file/helper facts for a recent closed/merged overlap peer."""
+    number = str(row.get("number") or "").strip()
+    if not number or not repository:
+        return False
+    if any(type(row.get(key)) is not int or row[key] < 0
+           for key in ("changedFiles", "additions", "deletions")):
+        return False
+    files = _fetch_complete_pr_files(
+        repository=repository,
+        number=number,
+        expected_count=row["changedFiles"],
+        cwd=cwd,
+        run_gh_json=run_gh_json,
+        snapshot=row,
+    )
+    if files is None:
+        return False
+    row["files"] = files
+    return True
+
+
 def attach_pr_review_details(
     row: dict[str, Any],
     *,
@@ -716,6 +791,7 @@ def attach_pr_review_details(
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
     complete_review_history: bool = False,
+    collect_changed_helpers: bool = False,
 ) -> bool:
     """Attach complete per-PR details after the lightweight list scan."""
 
@@ -770,6 +846,11 @@ def attach_pr_review_details(
         )
         if detail_files is None:
             return False
+        details["files"] = detail_files
+        row["_changed_helpers_complete"] = True
+    elif collect_changed_helpers:
+        detail_files = _with_changed_helpers(detail_files, row=row, repository=repository,
+                                             number=number, cwd=cwd, run_gh_json=run_gh_json)
         details["files"] = detail_files
     model_history_required = (
         model_review_coverage and row.get("state") == "OPEN" and row.get("isDraft") is not True
@@ -985,6 +1066,7 @@ def scan_github_pull_request_targets(
         if comparison is not None:
             row["merge_comparison"] = comparison
         row["repository"] = repository
+        row.pop("_changed_helpers_complete", None)
         pull_requests.append(row)
 
     if load_base_profiles:
@@ -1029,6 +1111,7 @@ def attach_pr_review_details_concurrently(
     run_gh_json: GitHubJsonRunner = run_gh_json,
     wait_for_ci: bool = True,
     model_review_coverage: bool = False,
+    collect_changed_helpers: bool = False,
 ) -> list[bool]:
     """Read per-PR details concurrently while preserving queue order."""
 
@@ -1044,6 +1127,7 @@ def attach_pr_review_details_concurrently(
             run_gh_json=run_gh_json,
             **({"wait_for_ci": False} if not wait_for_ci else {}),
             **({"model_review_coverage": True} if model_review_coverage else {}),
+            **({"collect_changed_helpers": True} if collect_changed_helpers else {}),
         )
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
