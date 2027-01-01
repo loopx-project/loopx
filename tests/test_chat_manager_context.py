@@ -1142,10 +1142,12 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
         channel_id="manager",
         manager_executor_allocation=allocation,
     )
-    assert starts[-1]["executor_model"] == {
+    expected_model = {
         "model": "gpt-session-model",
+        "model_source": "machine_configuration",
         "reasoning_effort": "max",
     }
+    assert starts[-1]["executor_model"] == expected_model
 
     restarted = runtime()
     monkeypatch.setattr(
@@ -1159,10 +1161,7 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
     )
     restarted._ensure_adapter(session, work_dir=tmp_path, objective="manager")
 
-    assert starts[-1]["executor_model"] == {
-        "model": "gpt-session-model",
-        "reasoning_effort": "max",
-    }
+    assert starts[-1]["executor_model"] == expected_model
 
 
 @pytest.mark.parametrize("previous_context_version", [None, 21])
