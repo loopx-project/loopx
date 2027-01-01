@@ -71,7 +71,16 @@ function createReceipt(input: CoordinationTodoCreateInput, requestSha: string) {
       operation_id: input.operation_id, goal_id: input.goal_id, todo_id: String(input.todo.todo_id),
       request_sha256: requestSha}, failure,
     decode(original) {
-      return decodeCoordinationTodoCreateReceipt(original, String(input.todo.todo_id));
+      const decoded = decodeCoordinationTodoCreateReceipt(original, String(input.todo.todo_id));
+      // The request hash binds intent. The receipt must also describe the
+      // original validator, even if a later update has replaced it.
+      const created = decoded.fields.todo;
+      if (created.completion_validation_required !== input.todo.completion_validation_required ||
+          created.completion_validation_sha256 !== input.todo.completion_validation_sha256 ||
+          created.completion_validation_revision !== input.todo.completion_validation_revision) {
+        throw new AuthorityStoreProtocolError("created Todo receipt validation binding mismatch");
+      }
+      return decoded;
     }});
 }
 
