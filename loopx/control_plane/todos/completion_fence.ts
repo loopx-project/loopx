@@ -64,7 +64,7 @@ export type TodoCompletionFenceResult =
       schema_version: typeof TODO_COMPLETION_FENCE_RESULT_SCHEMA;
       outcome: "replay";
       reason: "already_terminal";
-      status: "done" | "deferred";
+      status: "done";
       terminal_before_request: true;
       completion_continuation: TodoCompletionContinuation | null;
     });
@@ -200,112 +200,116 @@ export function decodeTodoCompletionFenceRequest(
   };
 }
 
+export interface TodoCompletionFenceObservation {
+  status: TodoStatus;
+  storedNoFollowup: boolean;
+  continuation: TodoCompletionContinuation | null;
+  hasSuccessor: boolean;
+  requestedNoFollowup: boolean;
+  turnKeyRelation: "req_null" | "same_non_null" | "diff_local_match" | "diff_other";
+  identitySource: "other" | "lifecycle_reentry";
+}
+
+const rejectionMessages = {
+  needs_closeout: "Todo lifecycle reentry requires terminal closeout (--no-follow-up)",
+  needs_done: "Todo lifecycle reentry requires an already completed Todo",
+  different_key: "todo is already completed under a different completion_turn_key",
+  has_successor: "todo terminal closeout cannot replace an existing successor",
+  missing_continuation: "completed todo is missing completion_continuation; repair the " +
+    "Todo with `loopx todo complete` without --no-follow-up before terminal closeout",
+  needs_active_goal: "todo terminal closeout recovery requires completion_continuation=active_goal",
+  contradictory: "durable completion_continuation contradicts no_followup",
+  needs_key: "todo terminal closeout requires the original completion_turn_key",
+};
+
+export type TodoCompletionFenceDecision =
+  | { kind: "continue"; reason: TodoCompletionFenceContinueReason }
+  | { kind: "replay"; reason: "already_terminal" }
+  | { kind: "reject"; code: keyof typeof rejectionMessages };
+
+export function classifyTodoCompletionFence(
+  observation: TodoCompletionFenceObservation,
+): TodoCompletionFenceDecision {
+  const {status, storedNoFollowup, continuation, hasSuccessor, requestedNoFollowup,
+    turnKeyRelation: key, identitySource} = observation;
+  const lifecycle = identitySource === "lifecycle_reentry";
+  if (lifecycle && !requestedNoFollowup) return {kind: "reject", code: "needs_closeout"};
+  if (status !== "done") {
+    return lifecycle ? {kind: "reject", code: "needs_done"} : {kind: "continue", reason: "not_terminal"};
+  }
+
+  const unscopedIdentityRepair = requestedNoFollowup && lifecycle && key === "diff_local_match";
+  if (key !== "req_null" && key !== "same_non_null" && !unscopedIdentityRepair) {
+    return {kind: "reject", code: "different_key"};
+  }
+  if (!requestedNoFollowup) {
+    return continuation === null
+      ? {kind: "continue", reason: "untyped_completion_repair"}
+      : {kind: "replay", reason: "already_terminal"};
+  }
+
+  // A stored flag alone cannot certify closeout or authorize an upgrade.
+  if (hasSuccessor) return {kind: "reject", code: "has_successor"};
+  if (continuation === null) return {kind: "reject", code: "missing_continuation"};
+  if (storedNoFollowup && continuation === "no_followup") {
+    return lifecycle && key === "req_null"
+      ? {kind: "reject", code: "needs_key"}
+      : {kind: "replay", reason: "already_terminal"};
+  }
+  if (continuation !== "active_goal") return {kind: "reject", code: "needs_active_goal"};
+  if (storedNoFollowup) return {kind: "reject", code: "contradictory"};
+  if (key === "req_null") return {kind: "reject", code: "needs_key"};
+  return {
+    kind: "continue",
+    reason: unscopedIdentityRepair ? "unscoped_completion_identity_repair"
+      : lifecycle ? "lifecycle_reentry_terminal_upgrade" : "same_turn_terminal_upgrade",
+  };
+}
+
+function turnKeyRelation(
+  request: TodoCompletionFenceRequest,
+): TodoCompletionFenceObservation["turnKeyRelation"] {
+  const key = request.requested_completion_turn_key;
+  if (key === null) return "req_null";
+  if (key === request.todo.completion_turn_key) return "same_non_null";
+  if (request.todo.completion_turn_key === null && request.goal_id !== null && request.todo_id !== null &&
+      key === localTodoCompletionIdentity(request.goal_id, request.todo_id)) return "diff_local_match";
+  return "diff_other";
+}
+
 export function evaluateTodoCompletionFence(
   value: unknown,
 ): TodoCompletionFenceResult {
   const request = decodeTodoCompletionFenceRequest(value);
-  const status = request.todo.status;
-  const continuation = todoCompletionContinuation(
-    request.todo.completion_continuation,
-  );
-  const done = status === "done";
-  const terminalBeforeRequest = done;
-  const requestedKey = request.requested_completion_turn_key;
-  const storedKey = request.todo.completion_turn_key;
-  const expectedLocalKey = request.goal_id !== null && request.todo_id !== null
-    ? localTodoCompletionIdentity(request.goal_id, request.todo_id)
-    : null;
-  const unscopedIdentityRepair = done && storedKey === null &&
-    request.requested_completion_identity_source === "lifecycle_reentry" &&
-    requestedKey !== null && requestedKey === expectedLocalKey;
-
-  if (
-    request.requested_completion_identity_source === "lifecycle_reentry" &&
-    !done
-  ) {
-    throw new EffectRuntimeRequestError("Todo lifecycle reentry requires an already completed Todo");
-  }
-
-  if (
-    done && requestedKey !== null && requestedKey !== storedKey &&
-    !unscopedIdentityRepair
-  ) {
-    throw new EffectRuntimeRequestError(
-      "todo is already completed under a different completion_turn_key",
-    );
-  }
-
-  const terminalUpgrade = done && request.requested_no_followup &&
-    normalizeTodoNoFollowup(request.todo.no_followup) !== true;
-  if (terminalUpgrade) {
-    if (request.todo.successor_todo_ids.length > 0) {
-      throw new EffectRuntimeRequestError(
-        "todo terminal closeout cannot replace an existing successor",
-      );
-    }
-    if (continuation === null) {
-      throw new EffectRuntimeRequestError(
-        "completed todo is missing completion_continuation; repair the " +
-          "Todo with `loopx todo complete` without --no-follow-up before terminal " +
-          "closeout",
-      );
-    }
-    if (continuation !== "active_goal") {
-      throw new EffectRuntimeRequestError(
-        "todo terminal closeout recovery requires " +
-          "completion_continuation=active_goal",
-      );
-    }
-    if (
-      requestedKey === null ||
-      (requestedKey !== storedKey && !unscopedIdentityRepair)
-    ) {
-      throw new EffectRuntimeRequestError(
-        "todo terminal closeout requires the original completion_turn_key",
-      );
-    }
-    return {
-      schema_version: TODO_COMPLETION_FENCE_RESULT_SCHEMA,
-      outcome: "continue",
-      reason: unscopedIdentityRepair
-        ? "unscoped_completion_identity_repair"
-        : request.requested_completion_identity_source === "lifecycle_reentry"
-        ? "lifecycle_reentry_terminal_upgrade"
-        : "same_turn_terminal_upgrade",
-      status,
-      terminal_before_request: true,
-      completion_continuation: continuation,
-    };
-  }
-
-  if (done && continuation === null) {
-    return {
-      schema_version: TODO_COMPLETION_FENCE_RESULT_SCHEMA,
-      outcome: "continue",
-      reason: "untyped_completion_repair",
-      status,
-      terminal_before_request: true,
-      completion_continuation: null,
-    };
-  }
-
-  if (terminalBeforeRequest) {
+  const {todo} = request;
+  const continuation = todoCompletionContinuation(todo.completion_continuation);
+  const decision = classifyTodoCompletionFence({
+    status: todo.status,
+    storedNoFollowup: todo.no_followup === true,
+    continuation,
+    hasSuccessor: todo.successor_todo_ids.length > 0,
+    requestedNoFollowup: request.requested_no_followup,
+    turnKeyRelation: turnKeyRelation(request),
+    identitySource: request.requested_completion_identity_source === "lifecycle_reentry"
+      ? "lifecycle_reentry" : "other",
+  });
+  if (decision.kind === "reject") throw new EffectRuntimeRequestError(rejectionMessages[decision.code]);
+  if (decision.kind === "replay") {
     return {
       schema_version: TODO_COMPLETION_FENCE_RESULT_SCHEMA,
       outcome: "replay",
-      reason: "already_terminal",
-      status,
+      reason: decision.reason,
+      status: "done",
       terminal_before_request: true,
       completion_continuation: continuation,
     };
   }
-
   return {
     schema_version: TODO_COMPLETION_FENCE_RESULT_SCHEMA,
     outcome: "continue",
-    reason: "not_terminal",
-    status,
-    terminal_before_request: false,
+    reason: decision.reason,
+    status: todo.status,
+    terminal_before_request: todo.status === "done",
     completion_continuation: continuation,
   };
 }
