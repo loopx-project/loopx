@@ -383,6 +383,7 @@ def test_unverified_send_survives_interrupt_and_retries_only_the_read(tmp_path: 
     assert mismatch["external_write_performed"] is False
     assert mismatch["status"] == "sent_unverified" and mismatch["pending_count"] == 1
     assert receipt()["verified_at"] is None
+
     def wrong_destination(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         result = transport(args, cwd, timeout)
         if "+messages-mget" in args:

@@ -359,6 +359,7 @@ def doctor_lark_goal_channel(
             identity="bot",
             message_id=pinned_message_id,
             expected_text=f"LoopX Goal: {goal_id}",
+            expected_goal_id=goal_id,
         )
         and pin_readback_verified(
             runner=runner,
