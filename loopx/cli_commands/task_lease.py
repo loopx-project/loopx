@@ -179,6 +179,7 @@ def handle_task_lease_command(
     runtime_root_arg: str | None,
     output_format: Callable[..., str],
     print_payload: PrintPayload,
+    bound_turn_instance_id: str | None = None,
 ) -> int | None:
     if args.command != "task-lease":
         return None
@@ -197,6 +198,7 @@ def handle_task_lease_command(
                 todo_id=args.todo_id,
                 idempotency_key=args.idempotency_key,
                 write_scopes=args.write_scopes,
+                **({"bound_turn_instance_id": bound_turn_instance_id} if bound_turn_instance_id is not None else {}),
                 **({"write_worktree": args.write_worktree} if args.write_worktree is not None else {}),
                 ttl_seconds=args.ttl_seconds,
                 expected_version=args.expected_version,

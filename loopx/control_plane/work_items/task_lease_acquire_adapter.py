@@ -111,6 +111,7 @@ def execute_native_task_lease_acquire(
     write_scopes: list[str] | None = None,
     expected_version: int | None = None,
     write_worktree: str | None = None,
+    bound_turn_instance_id: str | None = None,
 ) -> dict[str, Any]:
     """Transport one compact acquire request to the native TypeScript owner."""
 
@@ -134,6 +135,7 @@ def execute_native_task_lease_acquire(
                 "idempotency_key": idempotency_key,
                 "ttl_seconds": ttl_seconds,
                 "write_scopes": list(write_scopes or []),
+                **({"bound_turn_instance_id": bound_turn_instance_id} if bound_turn_instance_id is not None else {}),
                 **({"write_worktree": (
                     str(Path(write_worktree).expanduser().absolute())
                     if write_worktree else write_worktree

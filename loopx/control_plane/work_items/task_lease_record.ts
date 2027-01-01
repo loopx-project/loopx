@@ -14,6 +14,7 @@ export interface LeaseRecord extends JsonObject {
   todo_id?: unknown;
   owner?: unknown;
   idempotency_key?: unknown;
+  bound_turn_instance_id?: string;
   write_scopes?: unknown;
   write_repository?: unknown;
   acquire_ttl_seconds?: unknown;
@@ -23,6 +24,10 @@ export interface LeaseRecord extends JsonObject {
   acquired_at?: unknown;
   updated_at?: unknown;
   expires_at?: unknown;
+}
+
+export function isPreparationLeaseKey(key: unknown, boundTurn: unknown): boolean {
+  return boundTurn === undefined && typeof key === "string" && /^claim-[0-9a-f]{64}$/.test(key);
 }
 
 export class TaskLeaseAcquireError extends Error {

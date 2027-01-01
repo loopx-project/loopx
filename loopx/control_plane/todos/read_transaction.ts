@@ -526,8 +526,9 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
     }
   }
   const leases = await Promise.all(selected.map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
-      idempotency_key, version, lease_epoch, write_repository, write_workspace}) =>
+      idempotency_key, version, lease_epoch, write_repository, write_workspace, bound_turn_instance_id}) =>
       ({todo_id, schema_version, status, owner, expires_at, idempotency_key, version, lease_epoch,
+        ...(bound_turn_instance_id !== undefined ? {bound_turn_instance_id} : {}),
         ...(takeover ? {acquired_at, updated_at, write_repository} : {}),
         ...(status === "active" && write_workspace != null && observe !== undefined
           ? {workspace_matches: await matchesObservedLeaseWorkspace(write_workspace, observe)} : {})})));

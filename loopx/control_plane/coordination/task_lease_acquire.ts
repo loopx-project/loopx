@@ -20,6 +20,7 @@ import {normalizeGoalId, normalizeTodoId, normalizeOwner, normalizeIdempotencyKe
 export interface CanonicalTaskLeaseAcquireInput {
   goal_id: string; todo_id: string; owner: string; idempotency_key: string;
   expected_version: number | null; ttl_seconds: number | null;
+  bound_turn_instance_id?: string;
   write_workspace?: LeaseWorkspace | null;
   write_worktree?: string | null;
   write_scopes: readonly string[]; registered_agents: readonly string[]; now: Date;
@@ -54,6 +55,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
   const identity = {schema_version: "loopx_canonical_task_lease_acquire_receipt_v0",
     operation_id: leaseAcquireOperationId(input), goal_id: input.goal_id,
     request_sha256: canonicalAuthoritySha256({...identityFields, expected_version: input.expected_version,
+      ...(input.bound_turn_instance_id ? {bound_turn_instance_id: input.bound_turn_instance_id} : {}),
       ...(input.write_workspace ? {write_workspace: input.write_workspace} : {}),
       ttl_seconds: input.ttl_seconds, write_scopes: [...input.write_scopes].sort()})};
   const receipt = new CoordinationCommandReceipt({result_schema: schema, identity, failure: failed,
@@ -65,7 +67,8 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
         throw new AuthorityStoreProtocolError("acquire receipt contains an invalid write scope");
       }
       const scopes = comparisonWriteScopes(retainedScopes).sort();
-      if (!sameLeaseWorkspace(lease.write_workspace, input.write_workspace) || JSON.stringify(scopes) !== JSON.stringify(comparisonWriteScopes(input.write_scopes).sort()) ||
+      if (lease.bound_turn_instance_id !== input.bound_turn_instance_id
+          || !sameLeaseWorkspace(lease.write_workspace, input.write_workspace) || JSON.stringify(scopes) !== JSON.stringify(comparisonWriteScopes(input.write_scopes).sort()) ||
           (lease.acquire_ttl_seconds != null && lease.acquire_ttl_seconds !== input.ttl_seconds) ||
           (payload.changed && input.expected_version !== null && leaseVersion(lease) !== input.expected_version + 1)) {
         throw new AuthorityStoreProtocolError("acquire receipt does not match its original parameters");
@@ -176,8 +179,12 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
     if (dependency !== null) return failed(dependency.code, dependency.reason,
       {resume_condition: dependency.condition, ...diagnostics(dependency.code)});
     const changed = decision.outcome === "apply";
-    const lease = changed ? materializeTaskLeaseAcquire(input, input, decision, input.now) : facts.current;
+    const lease = changed ? {...materializeTaskLeaseAcquire(input, input, decision, input.now),
+      ...(input.bound_turn_instance_id ? {bound_turn_instance_id: input.bound_turn_instance_id} : {})} : facts.current;
     if (!lease) throw new AuthorityStoreProtocolError("accepted acquire lacks a lease");
+    if (lease.bound_turn_instance_id !== input.bound_turn_instance_id) {
+      return failed("idempotency_key_reuse", "an existing lease cannot change its Turn binding");
+    }
     const commit = changed ? prepareCoordinationProjectionCommit({goal_id: input.goal_id,
       operation_id: identity.operation_id, expected_provider_revision: head.provider_revision, projection: head.head,
       mutations: [{kind: "lease_upsert", lease}]}) : {operation_id: identity.operation_id,

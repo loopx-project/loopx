@@ -3,7 +3,7 @@ import {HANDOFF_MODES} from "../coordination/handoff_mode_vocabulary.ts";
 import {HANDOFF_MODE_RETIRED_REASON, retiredHandoffModeRejection} from "../coordination/handoff_mode_policy.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {canonicalTaskLease} from "../coordination/task_lease_state.ts";
-import {leaseEpoch, leaseIsActive, LEASE_WORKSPACE_DIVERGENCE} from "./task_lease_record.ts";
+import {isPreparationLeaseKey, leaseEpoch, leaseIsActive, LEASE_WORKSPACE_DIVERGENCE} from "./task_lease_record.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
   jsonObject,
@@ -42,6 +42,7 @@ function leaseFact(value: unknown, label: string): JsonObject {
   }
   return {status, active, ...(owner === null ? {} : {owner}),
     ...(proof === undefined ? {} : {lease_proof: proof, lease_epoch: leaseEpoch(lease)}),
+    ...(lease.bound_turn_instance_id === undefined ? {} : {bound_turn_instance_id: requireNonEmptyString(lease.bound_turn_instance_id, `${label}.bound_turn_instance_id`)}),
     ...(lease.workspace_matches === undefined ? {}
       : {workspace_matches: requireBoolean(lease.workspace_matches, `${label}.workspace_matches`)})};
 }
@@ -64,7 +65,7 @@ export function executionHolds(snapshot: JsonObject, offered: JsonObject[], acto
     if (!ids.has(todo)) continue;
     const lease = canonicalTaskLease(row, goal, todo);
     if (!leaseIsActive(lease, at)) continue;
-    if (lease.owner === actor && /^claim-[0-9a-f]{64}$/.test(String(lease.idempotency_key))) continue;
+    if (lease.owner === actor && isPreparationLeaseKey(lease.idempotency_key, lease.bound_turn_instance_id)) continue;
     held.push(todo);
   }
   return held;
@@ -193,13 +194,17 @@ export function projectExecutionPreparation(value: unknown): JsonObject {
     }
     // A preparatory claim is transferable. A different running Turn retains
     // its execution lease even if both wake-ups have the same Agent identity.
-    if (request.unbound_turn_instance_id !== undefined) {
+    // Explicit Todo selection can use a manually acquired key. It cannot
+    // borrow another Turn's execution lease, even on a fresh read.
+    const explicit = request.explicit_selection === undefined ? false
+      : requireBoolean(request.explicit_selection, "explicit_selection");
+    if (request.unbound_turn_instance_id !== undefined && (!explicit || active[0].bound_turn_instance_id !== undefined)) {
       // An unbound preview has no execution identity to match. Omission still
       // preserves ordinary lease inspection and bound recovery.
       const turn = request.unbound_turn_instance_id === null
         ? null : requireNonEmptyString(request.unbound_turn_instance_id, "unbound_turn_instance_id");
-      const key = jsonObject(active[0].lease_proof)?.idempotency_key;
-      if ((turn === null || key !== turn) && !(typeof key === "string" && /^claim-[0-9a-f]{64}$/.test(key))) {
+      const key = active[0].bound_turn_instance_id ?? jsonObject(active[0].lease_proof)?.idempotency_key;
+      if ((turn === null || key !== turn) && !isPreparationLeaseKey(key, active[0].bound_turn_instance_id)) {
         return {...base, state: "blocked_by_conflict", delivery_allowed: false,
           reason_code: "todo_lease_conflict",
           reason: "Another execution holds this task lease. Wait for release or expiry before starting new work."};

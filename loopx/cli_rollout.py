@@ -103,6 +103,7 @@ def append_cli_rollout_event(
     goal_id = str(payload.get("goal_id") or "").strip()
     if not goal_id:
         return payload
+    from .file_lock import LockAcquireTimeoutError
     from .rollout_event_log import RolloutAppendPreconditionChanged
 
     try:
@@ -152,6 +153,10 @@ def append_cli_rollout_event(
     except RolloutAppendPreconditionChanged:
         raise
     except Exception as exc:
+        # Heartbeat publication is an admission gate. Its caller handles lock
+        # contention separately from missing readback and diagnostic failures.
+        if event_kind == "quota_should_run" and idempotency_fields and isinstance(exc, LockAcquireTimeoutError):
+            raise
         payload["rollout_event_log_error"] = {
             "recorded": False,
             "error_type": type(exc).__name__,

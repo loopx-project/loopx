@@ -711,6 +711,149 @@ def hard_lease_todo_cli(tmp_path, provider):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_heartbeat_leaves_lease_writer_free_until_rollout_commit(hard_lease_todo_cli, monkeypatch):
+    from contextlib import contextmanager
+
+    from loopx import rollout_event_log
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+    from loopx.file_lock import LockAcquireTimeoutError, exclusive_mutation_file_lock
+
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    journal = rollout_event_log_path(runtime, cli.GOAL_ID)
+    writer = shadow_maintenance_lock_target(runtime, cli.GOAL_ID)
+    original_lock = rollout_event_log.exclusive_cross_runtime_file_lock
+    original_append = rollout_event_log._append_rollout_event_line
+    observed = []
+
+    def writer_available():
+        try:
+            with exclusive_mutation_file_lock(writer, timeout_seconds=0):
+                return True
+        except LockAcquireTimeoutError:
+            return False
+
+    @contextmanager
+    def contend(path, **kwargs):
+        if path == journal and kwargs.get("operation") == "append_rollout_event_once":
+            # A steward holding the journal needs the canonical writer to transfer its claim.
+            with original_lock(path, operation="steward_adopt_claim_lease"):
+                observed.append(("adoption", writer_available()))
+        with original_lock(path, **kwargs) as acquired:
+            yield acquired
+
+    def append(path, payload):
+        if path == journal and payload["event_kind"] == "quota_should_run":
+            observed.append(("commit", writer_available()))
+        original_append(path, payload)
+
+    monkeypatch.setattr(rollout_event_log, "exclusive_cross_runtime_file_lock", contend)
+    monkeypatch.setattr(rollout_event_log, "_append_rollout_event_line", append)
+    code, ready = _guard(project, runtime, registry)
+    assert code == 0 and ready["normal_delivery_allowed"], ready
+    assert observed == [("adoption", True), ("commit", False)]
+    assert writer_available()
+    code, replay = _guard(project, runtime, registry)
+    assert code == 0 and replay["heartbeat_receipt"]["status"] == "replayed", replay
+    assert [row["run_id"] for row in iter_rollout_events(journal)
+            if row["event_kind"] == "quota_should_run"] == [cli.TURN_ID]
+    assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+# A competing guard with no lease requires a claim before append. Only
+# a pre-existing claim allows the transfer race at the append boundary.
+@pytest.mark.parametrize(("preclaim", "during_append", "retry"), [
+    (False, False, False), (False, False, True), (True, False, False), (True, True, False),
+])
+def test_explicit_todo_cannot_borrow_native_turn_before_admission(hard_lease_todo_cli, monkeypatch, during_append, preclaim, retry):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from loopx.cli_commands import quota_should_run
+    from loopx.managed_runtime.task_lease import task_execution_lease
+
+    project, runtime, registry, run = hard_lease_todo_cli
+    if preclaim:
+        code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+        assert code == 0 and claim["execution_managed"], claim
+    controller = SimpleNamespace(registry_path=registry, coordination_runtime_root=runtime)
+    request = {"actor": {"goal_id": cli.GOAL_ID, "agent_id": cli.AGENT_ID},
+               "todo_id": cli.TODO_ID, "turn_instance_id": cli.TURN_ID}
+    append = quota_should_run._append_quota_heartbeat_receipt
+    with ExitStack() as stack:
+        def adopt():
+            return stack.enter_context(task_execution_lease(controller, request, "native-host", admission_retry=retry))
+
+        lease = None if during_append else adopt()
+
+        def before_append(payload, args, **kwargs):
+            nonlocal lease
+            if lease is None and payload.get("normal_delivery_allowed"):
+                lease = adopt()
+            return append(payload, args, **kwargs)
+
+        monkeypatch.setattr(quota_should_run, "_append_quota_heartbeat_receipt", before_append)
+        code, refused = _guard(project, runtime, registry, turn_id="competing-turn")
+        assert lease is not None and lease["lease_epoch"] == (2 if preclaim else 1)
+        assert lease["bound_turn_instance_id"] == cli.TURN_ID
+        assert code != 0 and refused["should_run"] is False, refused
+        assert refused["heartbeat_receipt"]["status"] == "not_committed"
+        assert "lease_proof" not in json.dumps(refused)
+        assert cli._spend_run_count(runtime) == 0
+
+        code, ready = _guard(project, runtime, registry)
+        assert code == 0 and ready["normal_delivery_allowed"], ready
+        proof = ready["execution_preparation"]["lease_proof"]
+        key = cli.TURN_ID + (".admission-retry.native-host" if retry else "")
+        assert proof == {"idempotency_key": key, "expected_version": lease["version"]}
+        code, result = _refresh(project, runtime, registry, "--task-lease-idempotency-key", key,
+                                "--task-lease-expected-version", str(lease["version"]))
+        assert code == 0 and result["appended"], result
+        code, spent = _execute(result["settlement_owed"]["command"], project, runtime, registry)
+        assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    code, inspected = run("task-lease", "inspect")
+    assert code == 0 and not inspected["active"], inspected
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_busy_lease_writer_refuses_heartbeat_then_allows_same_turn(hard_lease_todo_cli, monkeypatch):
+    from contextlib import contextmanager
+
+    from loopx import rollout_event_log
+    from loopx.control_plane.coordination.shadow_management import shadow_maintenance_lock_target
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    journal = rollout_event_log_path(runtime, cli.GOAL_ID)
+    original_lock = rollout_event_log.exclusive_cross_runtime_file_lock
+
+    @contextmanager
+    def hold_writer(path, **kwargs):
+        with original_lock(path, **kwargs) as acquired:
+            if path == journal and kwargs.get("operation") == "append_rollout_event_once":
+                with exclusive_mutation_file_lock(shadow_maintenance_lock_target(runtime, cli.GOAL_ID), timeout_seconds=0):
+                    yield acquired
+            else:
+                yield acquired
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rollout_event_log, "exclusive_cross_runtime_file_lock", hold_writer)
+        code, failed = _guard(project, runtime, registry)
+    assert code != 0 and failed["should_run"] is False, failed
+    assert failed["heartbeat_receipt"]["status"] == "write_failed"
+    assert failed["lock_timeout"]["waiter"]["operation"] == "heartbeat-prepared-lease-commit"
+    assert not any(row["event_kind"] == "quota_should_run" for row in iter_rollout_events(journal))
+    code, ready = _guard(project, runtime, registry)
+    assert code == 0 and ready["heartbeat_receipt"]["status"] == "committed", ready
+    assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_heartbeat_rechecks_lease_retired_before_receipt_append(hard_lease_todo_cli, monkeypatch):
     from contextlib import redirect_stderr, redirect_stdout
     from io import StringIO
