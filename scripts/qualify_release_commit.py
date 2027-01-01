@@ -777,7 +777,6 @@ def run_preflight(
     runtime_stopper: Any,
     keep_failed_namespaces: bool = True,
 ) -> dict[str, Any]:
-    summary = output_dir / "preflight-summary.json"
     published = output_dir / "preflight.xml"
     changed = git_changed_paths_since(repo_root, git_ref)
     selected = select_preflight_tests(changed, repo_root=repo_root)
@@ -789,7 +788,6 @@ def run_preflight(
         "wall_seconds": 0.0,
     }
     if not selected:
-        summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return receipt
     with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
@@ -823,7 +821,6 @@ def run_preflight(
                 exit_code = 1
         receipt["wall_seconds"] = time.perf_counter() - start
         receipt["exit_code"] = exit_code
-    summary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 
@@ -1240,6 +1237,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             if _require_clean_source(repo_root) != source:
                 raise RuntimeError("candidate source changed during preflight")
             check_branch()
+        write_bytes_atomic(
+            output_dir / "preflight-summary.json", (json.dumps(preflight, indent=2) + "\n").encode()
+        )
         if preflight["exit_code"] != 0 or not full_run:
             print(json.dumps({"source": source, "preflight": preflight, "diagnostic_only": True}, indent=2))
             return int(preflight["exit_code"])

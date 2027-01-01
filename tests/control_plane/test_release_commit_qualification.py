@@ -1106,6 +1106,23 @@ def test_release_cannot_drop_a_collected_failure_before_splitting(
         assert receipt["status"] == "failed" and receipt["summary"]["passed_count"] == 1
 
 
+def test_preflight_rechecks_candidate_before_publishing_success(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_ok(): pass\n"})
+    (repo / "tests/test_sample.py").write_text(
+        "from pathlib import Path\n"
+        "def test_ok(): Path('dirty.txt').touch()\n", encoding="utf-8"
+    )
+    _git(repo, "commit", "-am", "change")
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="clean candidate"):
+        main(["--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^"])
+    assert (out / "preflight.xml").is_file()
+    assert not (out / "preflight-summary.json").exists()
+    assert not (out / "receipt-pytest.json").exists()
+
+
 @pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
 def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
     repo = _clean_release_repo(tmp_path, {
