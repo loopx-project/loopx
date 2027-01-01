@@ -213,6 +213,12 @@ export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: num
   if (incomplete > 4 && proof.incomplete_result !== "no_typed_host_result") return {};
   if (typeof now !== "number" || !Number.isSafeInteger(now)
       || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  // Only reconsider a bound, stopped attempt. Opening the receiver rechecks
+  // the same evidence and an outstanding handoff cannot request another one.
+  if (incomplete >= 2 && proof.incomplete_result === "no_typed_host_result" && proof.stalled_thread === true
+      && proof.automatic === true && proof.source === "oar" && proof.journal_host === proof.source
+      && proof.target === proof.source && Number.isFinite(Date.parse(proof.stop)) && now >= Date.parse(proof.stop))
+    return {recheck: true};
   const seconds = incomplete ? waitRecheckSeconds(incomplete - 1, 300) : waitRecheckSeconds(waits);
   const due = Date.parse(proof.stop) + seconds * 1000;
   if (!Number.isSafeInteger(due)) return {};

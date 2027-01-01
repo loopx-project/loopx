@@ -966,7 +966,7 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     reviews = []
 
     def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False,
-            failure="no_typed_host_result"):
+            failure="no_typed_host_result", stalled=False, target="oar"):
         waits, rechecked, executions, proofs = [], [], [], {}
         lineage = {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}
         effects = dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)
@@ -993,6 +993,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
                 delivered_live_steer=steer and i == count - 1,
                 stop=stopped, observed_at_ms=end_ms + elapsed,
             )
+            if stalled:
+                proofs[key].update(stalled_thread=True, source="oar", journal_host="oar", target=target)
         turns = {
             f"managed.advancement.{'a' * 40}" + (f".progress.{i}" if i else ""): {
                 "turn_id": f"t{i}",
@@ -1040,6 +1042,12 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         return op, rechecked, waits
 
+    # A proven transport stall can nominate a fresh check, even late in a
+    # streak. A changed executor or a malformed answer keeps its own stop.
+    for n in (2, 7):
+        assert run(n, 0, stalled=True)[1] == ["todo_a"]
+    assert run(2, 0, stalled=True, target="codex")[0] is None
+    assert run(2, 0, stalled=True, failure="unsupported_host_result_kind")[0] is None
     # Missing answers start at five minutes, but share the one-hour fallback
     # ceiling with ordinary waits. The deadline only permits a fresh check.
     for count, minutes in enumerate((5, 10, 20, 40, 60, 60, 60, 60), start=2):
