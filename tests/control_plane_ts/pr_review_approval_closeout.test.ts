@@ -1371,6 +1371,15 @@ test("shared-queue risk-lane invariants: overlap-only stays fast_lane with obser
     assert.equal(out.escalation_target, target, name);
     assert.ok((out.reasons as string[]).includes(reason), name);
   }
+  const head = "b".repeat(40);
+  const review = {state: "COMMENTED", commit_id: "a".repeat(40), body: "Review-Escalation: gpt",
+    user: {login: "router"}, author_association: "MEMBER"};
+  const route = (row: unknown) => classifyPrReviewRiskLane({...base, head, reviews: [row]}).explicit_escalation;
+  assert.equal(route(review), "gpt");
+  assert.equal(route({...review, user: null}), null);
+  assert.equal(route({...review, author_association: "NONE"}), null);
+  assert.equal(route({...review, state: "APPROVED"}), null);
+  assert.equal(route({...review, state: "CHANGES_REQUESTED", commit_id: head}), "gpt");
   assert.equal(parseReviewEscalationMarker([
     "> Review-Escalation: gpt",
     "```markdown\nReview-Escalation: maintainer\n```",

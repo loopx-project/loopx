@@ -1580,7 +1580,7 @@ The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
 the checklist text and risk-lane routing: hard redlines (`exceeds_fast_lane_*`,
 `touches_redline_surface`, `architecture_bloat_pure_additive`) and verified
-current-head `Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
+`Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
 while module overlaps (`in_flight_module_collision`) remain advisory signals
 (`advisory_reasons`, `in_flight_overlaps`, `[P1 In-Flight Overlap]`) with
 explicit `overlap_observation_status` (`observed`, `incomplete_queue`, or
@@ -1695,7 +1695,9 @@ a push. Request a fresh audit from the assigned lane. Unassigned reviewers
 and post-merge audits retain their existing scope.
 
 Hard redlines go directly to the slow queue. For a risk discovered during
-review, one trusted PR conversation comment containing a standalone
+review, one trusted PR conversation comment or submitted `COMMENTED` review
+containing a standalone
 `Review-Escalation: gpt` line keeps the PR in that queue across pushes while
-the marker remains. It never counts as a verdict. Formal review evidence stays
-bound to the reviewed commit. Recheck the new head after every push.
+the marker remains. The marker carries only the routing decision. Dismissed
+or pending reviews and old approvals or change requests cannot transfer it.
+Recheck each new head. Verdicts and validation stay bound to the reviewed commit.

@@ -1128,61 +1128,6 @@ def _compute_open_pr_module_overlaps(
     return overlaps
 
 
-_TRUSTED_ESCALATION_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
-
-
-def _collect_verified_escalation_texts(
-    pr: Mapping[str, object],
-    *,
-    head_oid: str,
-    author_login: str,
-    reviewer_login: str | None,
-    owner_logins: Sequence[str] = (),
-) -> list[str]:
-    texts: list[str] = [str(pr.get("body") or "")]
-    trusted_logins = {
-        login.strip().casefold()
-        for login in (author_login, reviewer_login or "", *owner_logins)
-        if login and login.strip()
-    }
-    expected_head = head_oid.strip().casefold()
-
-    def _actor_authorized(entry: Mapping[str, object]) -> bool:
-        assoc = str(entry.get("authorAssociation") or entry.get("author_association") or "").strip().upper()
-        raw_author = entry.get("author") or entry.get("user")
-        actor_login = str(
-            raw_author.get("login") if isinstance(raw_author, Mapping) else raw_author or ""
-        ).strip().casefold()
-        if assoc in _TRUSTED_ESCALATION_ASSOCIATIONS:
-            return True
-        if actor_login and actor_login in trusted_logins:
-            return True
-        return not assoc and not actor_login
-
-    for rev in _as_list(pr.get("reviews")):
-        if not isinstance(rev, Mapping) or not isinstance(rev.get("body"), str):
-            continue
-        rev_state = str(rev.get("state") or "").strip().upper()
-        if rev_state in {"DISMISSED", "PENDING"}:
-            continue
-        rev_commit = str(
-            _as_dict(rev.get("commit")).get("oid") or rev.get("commit_id") or ""
-        ).strip().casefold()
-        if expected_head and rev_commit and rev_commit != expected_head:
-            continue
-        if not _actor_authorized(rev):
-            continue
-        texts.append(str(rev["body"]))
-
-    for cmt in _as_list(pr.get("comments")):
-        if not isinstance(cmt, Mapping) or not isinstance(cmt.get("body"), str):
-            continue
-        if not (cmt.get("author") or cmt.get("user")) or not _actor_authorized(cmt):
-            continue
-        texts.append(str(cmt["body"]))
-    return texts
-
-
 def _normalize_pr(
     pr: dict[str, Any],
     *,
@@ -1257,14 +1202,6 @@ def _normalize_pr(
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
     from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
-    head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
-    escalation_texts = _collect_verified_escalation_texts(
-        pr,
-        head_oid=head_oid_raw,
-        author_login=author,
-        reviewer_login=reviewer_login,
-        owner_logins=owner_logins,
-    )
     overlap_rows = [dict(row) for row in in_flight_overlaps]
     previous_paths = [
         str(entry.get("previous_path") or entry.get("previous_filename") or "")
@@ -1279,7 +1216,11 @@ def _normalize_pr(
         "previous_paths": previous_paths,
         "in_flight_overlaps": overlap_rows,
         "overlap_observation_status": overlap_observation_status,
-        "escalation_texts": escalation_texts,
+        "escalation_texts": [pr.get("body")],
+        "head": pr.get("headRefOid") or pr.get("head_oid"),
+        "routing_logins": [author, reviewer_login, *owner_logins],
+        "reviews": pr.get("reviews"),
+        "comments": pr.get("comments"),
         "anti_entropy_review": anti_entropy_review,
     })
     outside_lane = (raw_state == "OPEN" and open_risk_lane is not None
