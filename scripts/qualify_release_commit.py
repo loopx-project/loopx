@@ -111,7 +111,7 @@ def _is_direct_test_path(rel_path: str) -> bool:
     name = Path(rel_path).name
     if not name.endswith(".py") or not (name.startswith("test_") or name.endswith("_test.py")):
         return False
-    return rel_path.startswith(("tests/", "benchmark/", "packages/", "scripts/"))
+    return rel_path.startswith(("tests/", "benchmark/", "packages/", "scripts/", "loopx/", "examples/"))
 
 
 def _load_pytest_norecursedirs(repo_root: Path) -> tuple[str, ...]:

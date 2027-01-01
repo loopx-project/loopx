@@ -1241,6 +1241,10 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
         ".venv/lib/test_hidden.py",
         "tests/.local/test_private.py",
         "tests/pkg.egg/test_egg.py",
+        "loopx/capabilities/sample/tests/test_entry.py",
+        "loopx/capabilities/sample/build/tests/test_copy.py",
+        "examples/sample/tests/client_test.py",
+        "examples/sample/tests/client.py",
         "build/test_build.py",
         "node_modules/pkg/test_node.py",
         "tests/test_core.py",
@@ -1253,6 +1257,8 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
     selected = runner["select_preflight_tests"](candidates, repo_root=repo)
     assert selected == [
         "packages/loopx-sample-turn-other/tests/test_other.py",
+        "loopx/capabilities/sample/tests/test_entry.py",
+        "examples/sample/tests/client_test.py",
         "tests/test_core.py",
     ]
 
