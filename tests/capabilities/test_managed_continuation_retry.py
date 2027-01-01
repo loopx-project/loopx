@@ -791,6 +791,24 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         assert denied_u["retry_allowed"] is False
 
 
+def test_only_cross_host_selection_needs_absence_evidence(tmp_path, monkeypatch):
+    request = {"actor": {"goal_id": "g"}, "host": "oar", "advancement_choices": {}}
+    prior = {"loopx_request": request, "_automatic_continuation": True, "delta_count": 0}
+    failure = {"resume_turn_key": "key", "journal_observation": {"scope": "original_turn", "status": "unavailable"}}
+    controller = SimpleNamespace(store=object())
+    lookup = Mock(return_value="unknown")
+    monkeypatch.setattr(managed_retry, "native_goal_source", lambda *_: (None, tmp_path))
+    monkeypatch.setattr(managed_retry, "_settled_selection_events", lambda *a, **kw: True)
+    monkeypatch.setattr(managed_retry, "_attempt_journal", lookup)
+    same = {"agent_id": "agy-cli", "executor_endpoint_id": "agy-cli", "adapter_kind": "oar_runtime"}
+    proof = managed_retry._selection_observation(controller, same, prior, failure)
+    lookup.assert_not_called()
+    assert proof["source"] == proof["target"] == "oar" and "journal" not in proof
+    proof = managed_retry._selection_observation(controller, {"agent_id": "codex"}, prior, failure)
+    lookup.assert_called_once_with(tmp_path, request, prior, "key")
+    assert proof["journal"] == "unknown" and proof["target"] == "codex-app-server"
+
+
 def test_stale_selection_requires_unbound_offer_and_exact_trace_for_delayed_retry():
     admit, slot, _, session, goal, request, prior, native = _unbound_choice_fixture(
         suffix=".precommit-retry", error_code="quota_canonical_source_changed", local_hook_write=False,
