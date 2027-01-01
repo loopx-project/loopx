@@ -11,7 +11,7 @@ import {productionScaleLeaseAcquisitionFixture} from "./production_scale_coordin
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
 import {evaluateCanonicalTaskLeaseProof} from "../../loopx/control_plane/coordination/task_lease_proof.ts";
 import {prepareCoordinationProjectionCommit} from "../../loopx/control_plane/coordination/coordination_projection.ts";
-import {continuationExecutionAuthority} from "../../loopx/control_plane/coordination/continuation_adoption.ts";
+import {continuationRead} from "../../loopx/control_plane/coordination/continuation_adoption.ts";
 import {updateGoalObjective} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {goalObjectiveWorkDigest, readGoalObjective} from "../../loopx/control_plane/goals/goal_objective.ts";
 
@@ -208,9 +208,9 @@ export function registerLeaseAcquisitionConformance(provider: string, factory: A
     const currentRequest = {...request, now: new Date()};
     const first = await acquire(store, currentRequest);
     assert.equal(first.status, "applied");
-    const execution = (head: JsonObject) => continuationExecutionAuthority(head, {goal_id: request.goal_id,
-      todo_id: request.todo_id, agent_id: request.owner, registered_agents: request.registered_agents,
-      proof: {idempotency_key: request.idempotency_key, expected_version: 1}});
+    const execution = (head: JsonObject) => continuationRead(head, {goal_id: request.goal_id,
+      agent_id: request.owner, registered_agents: request.registered_agents,
+      proof: {idempotency_key: request.idempotency_key, expected_version: 1}}).execution(request.todo_id);
     const before = await loaded(store);
     assert.equal(execution(before.head).allowed, true);
     const todo = (before.head.todos as JsonObject[]).find(row => row.todo_id === request.todo_id)!;
