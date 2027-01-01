@@ -1049,8 +1049,7 @@ def test_exact_commission_stop_keeps_other_app_running_and_replay_keeps_target(s
     assert transport.core.actions.load(preview["proposal_id"])["receipt"]["resource_ids"] == resources
 
 
-@pytest.mark.parametrize(("tokens", "idle"), [(79, True), (80, True), (90, False)])
-def test_busy_steward_rolls_history_before_the_next_input(steward, tokens, idle, monkeypatch):
+def test_high_usage_alone_keeps_native_compaction_in_charge(steward, monkeypatch):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.chat.context_usage import build_context_usage, record_context_usage
 
@@ -1064,18 +1063,14 @@ def test_busy_steward_rolls_history_before_the_next_input(steward, tokens, idle,
         return row["session_id"]
 
     sid = ask("remember-this")
-    record_context_usage(store, sid, build_context_usage(context_tokens=tokens, context_window=100))
-    monkeypatch.setattr(CodexAppServerAdapter, "answer_review_replaceable", lambda self: idle)
+    record_context_usage(store, sid, build_context_usage(context_tokens=99, context_window=100))
+    monkeypatch.setattr(CodexAppServerAdapter, "answer_review_replaceable", lambda self: True)
     fake = Path(runtime.codex_bin)
     fake.write_text(fake.read_text().replace('"durable-thread"', '"fresh-thread"'))
     assert ask("next-input") == sid
     session = store.load_session(sid)
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert sum(r["method"] == "turn/start" for r in calls) == 2
-    if tokens < 80 or not idle:
-        assert session["upstream_thread_id"] == "durable-thread"
-    else:
-        assert session["upstream_thread_id"] == "fresh-thread"
-        assert "durable-thread" in json.dumps(session["upstream_context_history"])
-        assert "remember-this" in json.dumps([r for r in calls if r["method"] == "thread/inject_items"])
-        assert not session.get("latest_context_usage")
+    assert session["upstream_thread_id"] == "durable-thread"
+    assert sum(r["method"] == "thread/start" for r in calls) == 1
+    assert not any(r["method"] == "thread/inject_items" for r in calls)
