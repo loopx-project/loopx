@@ -120,6 +120,12 @@ or release behavior, read the bilingual
 Before adding or consolidating a public smoke, use the bilingual
 [good smoke guide](docs/development/good-smokes.md) to define its durable
 invariant, independent oracle, cadence, and public-safe fixture boundary.
+Keep the smallest reproducible public example and its decisive failure case
+in an existing suite. Link the passing check in the PR. You can contribute
+without mounting private packs. Maintainers can extend combinations in L2
+and report held-out L3 results through opaque attestations.
+See [VerifyTree distribution](tests/verify_tree/README.md#3-tier-distribution)
+before moving coverage.
 
 ### Prerequisites and one-time setup
 

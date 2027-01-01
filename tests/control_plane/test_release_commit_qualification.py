@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -690,7 +691,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
 
-    def with_partition(row, indices, collection="a" * 64, **changes):
+    def with_partition(
+        row: dict[str, object], indices: Iterable[int], collection: str = "a" * 64, **changes: object,
+    ) -> dict[str, object]:
         passed, skipped = (8, 2) if row["group"] == 1 else (4, 1)
         cases = [("sample", "a", False)] * passed + [("sample", "b", True)] * skipped
         part = {
@@ -768,6 +771,28 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     counts, ok = runner._reduce_shards(tmp_path, [first, other])
     assert ok
     assert counts == {"passed_count": 12, "failed_count": 0, "skipped_count": 3}
+    # A nested failure must survive removal of the optional testsuites wrapper.
+    # Keep the parent's totals and partition intact and bind the digests to the changed XML.
+    parent = ET.parse(xml_two).getroot()
+    child = ET.SubElement(parent, "testsuite", tests="1", failures="1", errors="0", skipped="0")
+    ET.SubElement(ET.SubElement(child, "testcase", name="nested"), "failure")
+    wrapper = ET.Element("testsuites")
+    wrapper.append(parent)
+    for root in (wrapper, parent):
+        ET.ElementTree(root).write(xml_two)
+        changed = {**second, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
+        summary_path.write_text(json.dumps(with_partition(changed, range(10, 15))))
+        assert runner._reusable_shard(
+            summary_path, xml_two, expected_source=expected, group=2, groups=12,
+            selection_fingerprint=selection_fp,
+        ) is None
+        report = runner._junit_report(xml_two)
+        assert report and report.counts == {"passed_count": 4, "failed_count": 1, "skipped_count": 1}
+
+    del child.attrib["failures"]
+    ET.ElementTree(parent).write(xml_two)
+    assert runner._junit_report(xml_two) is None
+
     xml_two.write_bytes(xml_path.read_bytes())
     assert not runner._reduce_shards(tmp_path, [first, other])[1]
     xml_two.unlink()
@@ -861,14 +886,20 @@ def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
 def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     from scripts.qualify_release_commit import main
 
-    repo = _clean_release_repo(tmp_path, {
-        f"test_{i}.py": f"def test_{i}(): pass\n" for i in range(8)
-    })
+    cases = {f"test_{i}.py": f"def test_{i}(): pass\n" for i in range(8)}
+    # The producer still passes when its helper breaks a different shard.
+    cases["test_1.py"] += "def value(): return 1\n"
+    cases["test_4.py"] += "from test_1 import value as shared\n"
+    cases["test_7.py"] = "def test_7():\n    from test_4 import shared\n    assert shared() == 1\n"
+    cases["conftest.py"] = "def shared_input():\n    import test_3\n    return test_3\n"
+    repo = _clean_release_repo(tmp_path, cases)
     out = tmp_path / "results"
-    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "4"]
-    def run():
-        assert main(args) == 0
-        return json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+    args = ["--repo-root", str(repo), "--output-dir", str(out)]
+    summary = out / "pytest-shards-process-summary.json"
+
+    def run(expected_exit=0, layout=("--shards", "4")):
+        assert main([*args, *layout]) == expected_exit
+        return json.loads(summary.read_bytes())["shards"]
 
     before = run()
     old = collect_release_source_identity(repo)
@@ -880,7 +911,30 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     assert all(row["resumed"] for row in run())
     (repo / "tests/test_0.py").write_text("def test_0(): assert False\n", encoding="utf-8")
     _git(repo, "commit", "-am", "regression")
-    assert main(args) == 1
+    run(expected_exit=1)
+    (repo / "tests/test_0.py").write_text(cases["test_0.py"], encoding="utf-8")
+    (repo / "tests/test_1.py").write_text(cases["test_1.py"].replace("return 1", "return 2"))
+    _git(repo, "commit", "-am", "fix local failure but break a shared helper")
+    prior = {p: p.read_bytes() for p in (out / "pytest-shard-4-process-summary.json", out / "pytest-shard-4.xml")}
+    failed = run(expected_exit=1)
+    assert {n for row in failed if row["resumed"] for n in row["partition"]["completed"]} == {2, 3}
+    assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["failed_count"] == 1
+    # Model an interrupted wave. A stale first selection and a current third
+    # shard must not make the old fourth shard's indirect import safe to reuse.
+    for path, data in prior.items():
+        path.write_bytes(data)
+    first = out / "pytest-shard-1-process-summary.json"
+    stale = json.loads(first.read_bytes())
+    stale["selection_fingerprint"] = "sha256:" + "0" * 64
+    first.write_text(json.dumps(stale))
+    summary.unlink()
+    retry = run(expected_exit=1, layout=("--max-workers", "1"))
+    assert [row["resumed"] for row in retry] == [False, True, True, False]
+    assert retry[-1]["counts"]["failed_count"] == 1
+    (repo / "tests/test_1.py").write_text(cases["test_1.py"], encoding="utf-8")
+    (repo / "tests/test_3.py").write_text("def test_3(): assert True\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change a conftest input")
+    assert not any(row["resumed"] for row in run())
     (repo / "tests/test_0.py").write_text("def test_renamed(): pass\n", encoding="utf-8")
     _git(repo, "commit", "-am", "changed collection")
     assert not any(row["resumed"] for row in run())
@@ -1499,7 +1553,13 @@ def test_release_resume_preserves_partition_when_throttling_workers(
 
     assert run("--max-workers", "2") == [False, False]
     summary.unlink()
-    (out / "pytest-shard-1-process-summary.json").write_text("{")
+    first = out / "pytest-shard-1-process-summary.json"
+    stale = json.loads(first.read_bytes())
+    stale["selection_fingerprint"] = "sha256:" + "0" * 64
+    first.write_text(json.dumps(stale))
+    # The second shard still identifies the layout. Only the stale shard reruns.
+    assert run("--max-workers", "1") == [False, True]
+    first.write_text("{")
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
     assert run("--shards", "1") == [False]

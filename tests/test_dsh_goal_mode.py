@@ -579,6 +579,18 @@ def test_build_result_fails_closed_without_a_typed_candidate() -> None:
     assert result["classification"] == "no_typed_host_result"
 
 
+@pytest.mark.parametrize("key", [TURN_KEY, "sha256:" + "1" * 64, None, [], {}])
+def test_explicit_turn_key_cannot_rebind_a_wait(key):
+    request = _signed_request()
+    result = turn_host_adapter.build_result(request, {
+        "turn_key": key, "result_kind": "wait", "classification": "observation",
+        "next_action": "Wait for the original observation.",
+        "vision_unchanged_reason": "The original objective still applies.",
+    })
+    verdict = validate_loopx_turn_host_result(_turn_plan(request), result)
+    assert verdict["ok"] is (key == TURN_KEY), verdict["errors"]
+
+
 def test_build_result_rejects_unsupported_result_kinds() -> None:
     request = _signed_request()
     result = turn_host_adapter.build_result(

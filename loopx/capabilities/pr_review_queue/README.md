@@ -837,9 +837,14 @@ compatibility needs may legitimately remain separate. Ordinary docs retain their
 review path; both smoke/example-only PRs and mixed production/policy PRs touching tests
 execute `durable_smoke_value` coverage, reuse, and batch holding-cost review (with
 `repeat_offender_escalation` scoped only to `smoke_or_example_only` batch farming).
-This is a reviewer-executed contract projected by the packet, not an automatic
-repository search or a semantic validator of published prose. Tests establish
-packet applicability and verdict policy, not guaranteed model compliance.
+For those reviews, cite one or more unique
+`durable_smoke_value.repository_local_case_ids` from `validation_matrix.items`.
+Each cited ID must match exactly one required, passed row with a command.
+The checker verifies these references. Reviewers must confirm the command
+works in the reviewed repository and catches the claimed regression.
+[Public L0/L1 coverage](../../../docs/development/good-smokes.md) must
+remain reproducible without a private mount. Keep optional L2/L3 receipts in
+`validation_matrix.private_verify_tree_receipts` and held-out details private.
 
 When `--state all` is used, the command must preserve both lifecycle groups.
 The `--limit` value is applied per group so a busy open queue cannot consume the
@@ -1575,7 +1580,7 @@ The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
 the checklist text and risk-lane routing: hard redlines (`exceeds_fast_lane_*`,
 `touches_redline_surface`, `architecture_bloat_pure_additive`) and verified
-current-head `Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
+`Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
 while module overlaps (`in_flight_module_collision`) remain advisory signals
 (`advisory_reasons`, `in_flight_overlaps`, `[P1 In-Flight Overlap]`) with
 explicit `overlap_observation_status` (`observed`, `incomplete_queue`, or
@@ -1684,10 +1689,15 @@ loopx configure-goal --goal-id example \
 Unassigned reviewers see both lanes. Use `--clear-pr-review-agent-lanes` to
 restore that behavior for everyone. The assignment applies before queue limits
 and autonomous selection, including open rows in an all-state scan.
-Direct exact-head inspections and post-merge audits stay independent.
+A named commit outside the assigned open lane stays visible for inspection.
+It carries no review plan and does not enter the review sequence, even after
+a push. Request a fresh audit from the assigned lane. Unassigned reviewers
+and post-merge audits retain their existing scope.
 
 Hard redlines go directly to the slow queue. For a risk discovered during
-review, one trusted PR conversation comment containing a standalone
+review, one trusted PR conversation comment or submitted `COMMENTED` review
+containing a standalone
 `Review-Escalation: gpt` line keeps the PR in that queue across pushes while
-the marker remains. It never counts as a verdict. Formal review evidence stays
-bound to the reviewed commit. Recheck the new head after every push.
+the marker remains. The marker carries only the routing decision. Dismissed
+or pending reviews and old approvals or change requests cannot transfer it.
+Recheck each new head. Verdicts and validation stay bound to the reviewed commit.

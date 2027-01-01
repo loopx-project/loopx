@@ -94,27 +94,65 @@ def normalize_github_repo_slug(value: Any) -> str | None:
     return None
 
 
+_QUALIFIED_PR = re.compile(
+    rf"(?<![\w./:@=?&%-])(?:https://github\.com/({_REPO_SLUG_RE.pattern})/pull/|({_REPO_SLUG_RE.pattern})#)"
+    r"([1-9][0-9]*)(?![\w-])", re.ASCII | re.IGNORECASE,
+)
+
+
+def _reply_repository(reply: Mapping[str, Any], number: str) -> str | None:
+    """Qualify a proposed PR from the source, without deriving an operation or grant."""
+    parent, source = reply.get("parent"), reply.get("source_text")
+    if not isinstance(source, str):
+        return None
+
+    def references(text: str) -> set[tuple[str, str]]:
+        return {((url or slug).casefold(), n) for url, slug, n in _QUALIFIED_PR.findall(text)}
+
+    # Prefer the operator's qualified target. Count collisions before checking
+    # grants so an inaccessible namesake cannot silently redirect a merge.
+    candidates = references(source)
+    if not candidates:
+        if (not isinstance(parent, Mapping) or parent.get("complete") is not True
+                or not isinstance(parent.get("content"), str)):
+            return None
+        candidates = references(parent["content"])
+        numbers = re.findall(r"(?<![0-9])[1-9][0-9]*(?![0-9])", source)
+        if numbers and number not in numbers:
+            raise ValueError("提议的 PR 编号与当前消息不符，请核对当前目标。")
+        if not numbers and len({n for _, n in candidates}) > 1:
+            raise ValueError("引用包含多个 PR，请指定要合并的编号。")
+    matches = {repo for repo, n in candidates if n == number}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def parse_github_pr_target(
-    target: Any, *, default_repository: str | None = None
+    target: Any, *, default_repository: str | None = None,
+    reply: Mapping[str, Any] | None = None,
 ) -> tuple[str, int]:
-    """Resolve an explicit PR URL or `<owner>/<repo>#<number>` target."""
+    """Resolve a proposed target. A model-supplied slug cannot repair missing reply evidence."""
     if not isinstance(target, str):
         raise ValueError("protected merge target must be a string")
     raw = target.strip()
-    url_match = _GITHUB_URL_TARGET_RE.fullmatch(raw)
-    if url_match and _REPO_SLUG_RE.fullmatch(url_match.group(1)):
-        return url_match.group(1), int(url_match.group(2))
-    repo_match = _REPO_NUM_TARGET_RE.fullmatch(raw)
-    if repo_match and _REPO_SLUG_RE.fullmatch(repo_match.group(1)):
-        return repo_match.group(1), int(repo_match.group(2))
-    bare_match = _BARE_NUM_TARGET_RE.fullmatch(raw)
-    if bare_match:
-        if default_repository and _REPO_SLUG_RE.fullmatch(default_repository):
-            return default_repository, int(bare_match.group(1))
-        raise ValueError(f"无法仅凭 PR #{bare_match.group(1)} 确定仓库，请提供 owner/repo#编号 或完整 PR 链接。")
-    raise ValueError(
-        "protected merge target must be an explicit GitHub PR URL or <owner>/<repo>#<number>"
-    )
+    qualified = _GITHUB_URL_TARGET_RE.fullmatch(raw) or _REPO_NUM_TARGET_RE.fullmatch(raw)
+    bare = _BARE_NUM_TARGET_RE.fullmatch(raw)
+    repository: str | None
+    if qualified and _REPO_SLUG_RE.fullmatch(qualified.group(1)):
+        repository, number = qualified.groups()
+    elif bare:
+        repository, number = default_repository, bare.group(1)
+    else:
+        raise ValueError(
+            "protected merge target must be an explicit GitHub PR URL or <owner>/<repo>#<number>"
+        )
+    if reply is not None:
+        resolved = _reply_repository(reply, number)
+        if qualified and resolved and resolved != qualified.group(1).casefold():
+            raise ValueError(f"提议的仓库与 PR #{number} 的来源不符，请核对仓库名。")
+        repository = resolved
+    if repository and _REPO_SLUG_RE.fullmatch(repository):
+        return repository, int(number)
+    raise ValueError(f"无法仅凭 PR #{number} 确定仓库，请补充仓库名 owner/repo。")
 
 
 def _git_origin_slug(repo_path: Path) -> str | None:
@@ -205,6 +243,22 @@ def repository_slugs_for_goals(
     return slugs
 
 
+def steward_repositories(
+    registry_path: Path,
+    steward_context: Mapping[str, Any],
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, str]:
+    """One scoped inventory per decision, preserving GitHub display spelling."""
+    goal_ids = steward_context.get("goal_ids") or []
+    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
+        return {}
+    allowed = repository_slugs_for_goals(
+        registry_path, [str(gid) for gid in goal_ids if gid], runtime_root=runtime_root
+    )
+    return {slug.casefold(): slug for slug in sorted(allowed)}
+
+
 def is_steward_repository_authorized(
     registry_path: Path,
     steward_context: Mapping[str, Any],
@@ -215,13 +269,9 @@ def is_steward_repository_authorized(
     """Return True when `repository` belongs to an authorized Goal in `steward_context`."""
     if not _REPO_SLUG_RE.fullmatch(repository):
         return False
-    goal_ids = steward_context.get("goal_ids") or []
-    if not isinstance(goal_ids, Sequence) or isinstance(goal_ids, (str, bytes)):
-        return False
-    allowed = repository_slugs_for_goals(
-        registry_path, [str(gid) for gid in goal_ids], runtime_root=runtime_root
+    return repository.casefold() in steward_repositories(
+        registry_path, steward_context, runtime_root=runtime_root
     )
-    return repository.casefold() in {slug.casefold() for slug in allowed}
 
 
 def _summarize_checks(rollup: Any, *, truncated: bool = False) -> dict[str, Any]:
@@ -495,7 +545,7 @@ def _summarize_request_changes_stall(
     row: Mapping[str, Any],
     *,
     raw_reviews: Sequence[Mapping[str, Any]],
-    latest_record_by_actor: Mapping[tuple[str, str], tuple[str, dict[str, Any]]],
+    latest_record_by_actor: Mapping[tuple[str, str, int | None], tuple[str, dict[str, Any]]],
     head_oid: str,
     pr_author: str,
 ) -> tuple[str | None, str | None, bool, bool]:
@@ -615,29 +665,51 @@ def summarize_github_pr_signal(row: Mapping[str, Any], *, for_merge: bool = Fals
         timed_reviews.sort(key=lambda entry: (entry[0], entry[1]["id"] or ""))
         exact_reviews = [review for _, review in timed_reviews]
 
-    latest_by_actor: dict[tuple[str, str], str | None] = {}
-    latest_record_by_actor: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    actionable_reviews = [_actor_actionable_verdict(record) for record in exact_reviews]
+    declared_author_reviews = [
+        (index, {
+            "state": record["state"],
+            "verdict": actionable_reviews[index],
+            "is_author": True,
+            "declaration": record["reviewer_declaration"],
+        })
+        for index, record in enumerate(exact_reviews)
+        if record["author_is_pr_author"] and record["reviewer_declaration"]
+        and actionable_reviews[index] is not None
+    ]
+    dispositions = {}
+    if len(declared_author_reviews) > 1:
+        projected = effect_runtime_result(
+            "capabilities.pr_review.author_comment_dispositions",
+            {"reviews": [review for _, review in declared_author_reviews]},
+        )
+        dispositions = dict(zip(
+            (index for index, _ in declared_author_reviews), projected["dispositions"], strict=True
+        ))
+
+    latest_record_by_actor: dict[tuple[str, str, int | None], tuple[str, dict[str, Any]]] = {}
     formal_verdict_by_login: dict[str, str] = {}
     inconsistent_verdict = False
-    for record in exact_reviews:
-        actionable = _actor_actionable_verdict(record)
+    for index, (record, actionable) in enumerate(zip(exact_reviews, actionable_reviews, strict=True)):
         if actionable is None:
             continue
         login_key = (record["author_login"] or "").casefold()
+        disposition = dispositions.get(index)
+        if disposition == "dismiss_record_only":
+            continue
         actor_key = (
             login_key,
             (record["reviewer_declaration"] or "").casefold(),
+            index if disposition == "preserve_objection" else None,
         )
         state = str(record.get("state") or "").upper()
         is_non_author = record.get("author_is_pr_author") is not True
         if actionable == "DISMISSED":
-            latest_by_actor.pop(actor_key, None)
             latest_record_by_actor.pop(actor_key, None)
             if is_non_author and login_key:
                 formal_verdict_by_login.pop(login_key, None)
         elif actionable == "CONFLICT":
             inconsistent_verdict = True
-            latest_by_actor[actor_key] = "REQUEST_CHANGES"
             latest_record_by_actor[actor_key] = ("REQUEST_CHANGES", record)
             if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
                 formal_verdict_by_login[login_key] = "REQUEST_CHANGES"
@@ -655,7 +727,6 @@ def summarize_github_pr_signal(row: Mapping[str, Any], *, for_merge: bool = Fals
                 continue
             if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
                 formal_verdict_by_login[login_key] = actionable
-            latest_by_actor[actor_key] = actionable
             latest_record_by_actor[actor_key] = (actionable, record)
 
     latest_rc_review_id, stalled_since, author_replied_after_rc, comments_coverage_incomplete = (
@@ -668,7 +739,7 @@ def summarize_github_pr_signal(row: Mapping[str, Any], *, for_merge: bool = Fals
         )
     )
 
-    verdicts = {val for val in latest_by_actor.values() if val}
+    verdicts = {verdict for verdict, _ in latest_record_by_actor.values()}
     review_decision = str(row.get("reviewDecision") or "").strip().upper()
     has_conflict = (
         inconsistent_verdict
@@ -1484,7 +1555,10 @@ def inspect_github_pull_request(
         if completed.returncode != 0:
             return None
         row = json.loads(completed.stdout or "{}")
-        if not isinstance(row, dict) or not row.get("number"):
+        # A renamed repository may redirect gh. Do not transfer a grant to its new target.
+        expected = f"https://github.com/{repo_slug}/pull/{pr_number}"
+        if (not isinstance(row, dict) or type(row.get("number")) is not int
+                or row["number"] != pr_number or str(row.get("url")).casefold() != expected.casefold()):
             return None
         _enrich_review_urls(row, repo_slug, pr_number, runner=runner)
         return summarize_github_pr_signal(row, for_merge=row.get("state") == "OPEN")

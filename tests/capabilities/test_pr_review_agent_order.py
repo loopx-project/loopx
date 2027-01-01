@@ -13,6 +13,7 @@ from loopx.configure_goal import configure_goal
 from loopx.capabilities.configuration_inspection import project_goal_configuration
 from loopx.capabilities.pr_review_queue.goal_configuration import apply_change, resolve_configuration
 from loopx.capabilities.pr_review_queue.core import build_pull_request_review_queue_observation
+from loopx.capabilities.pr_review_queue.result_check import check_review_result
 from loopx.pr_review import build_pr_review_packet
 
 
@@ -382,7 +383,8 @@ def test_pr_review_packet_projects_goal_agent_profile_role_and_agy_thread_bindin
     assert "conflicts" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("channel", ["comments", "reviews"])
+def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, monkeypatch, channel):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"common_runtime_root": str(tmp_path / "runtime"), "goals": [
@@ -393,9 +395,16 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
     capsys.readouterr()
     fixture = tmp_path / "prs.json"
     rows = _queue()[:3]
-    rows[0]["comments"] = [{"author": {"login": "reviewer"}, "body": "Review-Escalation: gpt\nHead: " + "c" * 40}]
-    rows[1]["comments"] = [{"author": {"login": "stranger"}, "authorAssociation": "NONE",
-                           "body": "Review-Escalation: gpt"}]
+    marker = {"author": {"login": "reviewer"}, "body": "Head: " + "c" * 40 + "\nReview-Escalation: gpt — investigate"}
+    review = dict(marker, state="COMMENTED", commit={"oid": "c" * 40})
+    rows[0][channel] = [review if channel == "reviews" else marker]
+    outsider = {"author": {"login": "stranger"}, "authorAssociation": "NONE"}
+    rows[1]["comments"] = [marker | outsider]
+    rows[1]["reviews"] = [
+        review | outsider, dict(review, author=None), dict(review, state="DISMISSED"),
+        dict(review, state="PENDING"), dict(review, state="APPROVED"), dict(review, state="CHANGES_REQUESTED"),
+        dict(review, body="> Review-Escalation: gpt"),
+    ]
     rows[2]["changedFiles"] = 77
 
     def scan(agent, *extra):
@@ -413,8 +422,26 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
         assert packet["pull_requests"][0]["head_oid"] == head
         assert packet["autonomous_review"]["candidate"]["number"] == 1
         assert packet["autonomous_review"]["risk_lane"] == "slow_lane"
-    assert _sequence(scan("a", "--target-exact-head", "1@" + "b" * 40)) == [1]
+        target = ("--target-exact-head", "1@" + head)
+        other = ("--target-exact-head", "2@" + rows[1]["headRefOid"])
+        for agent, own, foreign in (("a", 2, 1), ("b", 1, 2)):
+            mixed = scan(agent, *target, *other)
+            assert _sequence(mixed) == [own]
+            visible = {row["number"]: row for row in mixed["pull_requests"]}
+            assert visible[own]["review_plan"]
+            inspected = visible[foreign]
+            assert inspected["review_action_kind"] is inspected["review_plan"] is None
+            assert not inspected["evidence_commands"]
+            assert inspected["risk_lane"]["risk_lane"] in inspected["review_goal"]
+            with pytest.raises(ValueError, match="inventory-only exact head") as error:
+                check_review_result(mixed, {"target_exact_head": f"{foreign}@{inspected['head_oid']}"})
+            assert "fresh-audit" not in str(error.value)
+        assert not _sequence(scan("a", *target, "--state", "open"))
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "first",
+                 "--agent-id", "a", *target, "--fresh-audit-exact-head", target[1]]) == 1
+    assert "outside the assigned review lane" in json.loads(capsys.readouterr().out)["error"]
     rows[0]["state"] = "MERGED"
+    assert _sequence(scan("a", *target)) == [1]
     assert 1 in [row["number"] for row in scan("a", "--state", "all")["pull_requests"]]
     rows[0]["state"] = "OPEN"
     assert main([*configure, "--pr-review-agent-lane", "unknown=slow_lane"]) == 1
@@ -423,3 +450,4 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
     assert main([*configure, "--clear-pr-review-agent-lanes"]) == 0
     capsys.readouterr()
     assert _sequence(scan("a")) == [1, 2, 3]
+    assert _sequence(scan("a", *target)) == [1]

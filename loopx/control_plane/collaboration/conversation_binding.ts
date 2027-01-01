@@ -1007,7 +1007,16 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
     oldThreads.push(sessionIdentity(current.upstream_thread_id, "original native thread"));
   }
   const currentHostFailure = current.manager_context_version === version && failed.error_code === "host_gate";
-  const nativeThreads = currentHostFailure
+  // A full working thread need not be on a legacy prompt version. Only
+  // the original, unexecuted request may move to a fresh native context.
+  const overflow = failed.error_code === "context_window_exceeded";
+  const currentOverflow = overflow && current.manager_context_version === version;
+  if (currentOverflow && (current.agent_id !== "codex" || current.status !== "ready"
+      || !isNonEmptyStr(current.upstream_thread_id) || current.active_turn_id != null || !matchesOriginalTurn(failed, row)
+      || recovery.stop_observed !== false || recovery.later_equivalent_input_present !== false
+      || recovery.attachments_present !== false)) return NO_RECOVERY;
+  const nativeThreads = currentOverflow ? [sessionIdentity(current.upstream_thread_id, "full native thread")]
+    : currentHostFailure
     ? [sessionIdentity(current.upstream_thread_id, "current native thread"), ...oldThreads] : oldThreads;
   if (!nativeThreads.length) return NO_RECOVERY;
   const candidate = {...NO_RECOVERY, recovery_candidate: true, client_turn_id: client,
@@ -1017,6 +1026,8 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
   if (!nativeThreads.includes(String(observed.thread_id)) || observed.turn_id !== failed.upstream_turn_id
       || observed.only_original_user_item !== true || recovery.source_verified !== true) return candidate;
   const info = observed.codex_error_info;
+  if (currentOverflow) return {...candidate, recovery_eligible:
+    observed.thread_id === current.upstream_thread_id && info === "contextWindowExceeded"};
   let transient = (oldThreads.includes(String(observed.thread_id))
     && ["contextWindowExceeded", "serverOverloaded", "internalServerError"].includes(String(info)))
     || (currentHostFailure && observed.thread_id === current.upstream_thread_id && info === "other");

@@ -686,3 +686,43 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
     assert.deepEqual(shared.stage("acceptance", String(row.outcome_ref)).outcome, outcome);
   }
 });
+
+test("a captured worker sees the current objective even when the Todo stayed the same", () => {
+  const revision = {objective: "Check only the replacement build", objective_source: "canonical_revision",
+    objective_revision: 2, objective_digest: "a".repeat(64), objective_missing: false};
+  const project = (goal = revision, scope = {}, readable = true, controls = {}) => {
+    const horizon = {goal_id: "fixture-thin-goal", agent_id: "worker-a", selected_todo_id: "todo_primary_01",
+      core_goal: {...goal, acceptance_contract: {evidence: "history".repeat(2000)}, read_action: "read source"},
+      work_items: [{text: "supporting detail"}], ...scope};
+    const decision = makeHeavyDecision("old source", "unchanged", [], {planning_horizon: horizon, ...controls});
+    const before = structuredClone(decision);
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "1".repeat(64),
+        source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash},
+      original_context_readable: readable, include_model_context: true});
+    assert.deepEqual(decision, before);
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    if (readable) {
+      const digests = result.model_context_section_digests as Record<string, string>;
+      assert.equal(digests["/planning_horizon"], canonicalHash(decision.planning_horizon).slice(7, 23));
+    }
+    return {goal: view.planning_horizon, original: decision.planning_horizon, todo: view.selected_todo};
+  };
+  const now = project();
+  const old = {...revision, objective: "Check both builds", objective_revision: 1, objective_digest: "b".repeat(64)};
+  const prior = project(old);
+  assert.deepEqual(now.todo, prior.todo);
+  for (const [actual, expected] of [[now.goal, revision], [prior.goal, old]]) {
+    assert.deepEqual(actual, {core_goal: expected, offloaded: true, pointer: "/planning_horizon"});
+  }
+  const fallback = project(revision, {}, false);
+  assert.deepEqual(fallback.goal, fallback.original);
+  for (const scope of [{goal_id: "other"}, {agent_id: "other"}, {selected_todo_id: "other"}]) {
+    assert.equal(project(revision, scope).goal, undefined);
+  }
+  assert.equal(project({...revision, objective: "目标".repeat(190)}).goal, undefined);
+  assert.equal(project({...revision, objective_missing: true}).goal, undefined);
+  assert.equal(project(revision, {agent_id: ""}, true, {agent_identity: {agent_id: ""}}).goal, undefined);
+  assert.equal(project(revision, {core_goal: {...revision, objective_source: {history: "private"}}}).goal, undefined);
+  assert.equal(project(revision, {}, true, {normal_delivery_allowed: false}).goal, undefined);
+});

@@ -322,6 +322,37 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   return readState({...head, goal_outcomes: serializeGoalOutcomes(state)}, goalId)!;
 }
 
+function currentOutcomeLifetime(head: JsonObject, goalId: string, state: OutcomeState): boolean {
+  const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
+  return lifecycle === null ? state.goal_ref === null
+    : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
+}
+
+/** Only explicit replacement carries planning coverage. Keep the old work as
+ * history. Executable bindings and evidence remain scoped to their original IDs. */
+export function linkReplacementWork(head: JsonObject, goalId: string, actor: string,
+  predecessorId: string, successors: readonly string[]) {
+  const state = readState(head, goalId);
+  if (!state || !currentOutcomeLifetime(head, goalId, state)) return null;
+  const sources = state.outcomes.filter(o => o.todo_ids.includes(predecessorId));
+  if (sources.length !== 1 || sources[0].owner_agent_id !== actor) return null;
+  const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const previous = work.get(predecessorId);
+  if (previous?.role !== "agent" || !isAdvancementClass(previous.task_class) ||
+      (previous.claimed_by && previous.claimed_by !== actor)) return null;
+  const linked = new Set(state.outcomes.flatMap(o => o.todo_ids));
+  const todo_ids = successors.filter(id => {
+    const item = work.get(id);
+    return !linked.has(id) && item?.role === "agent" && isAdvancementClass(item.task_class)
+      && item.archive_state === "active" && item.status !== "done" && !item.done
+      && (!item.claimed_by || item.claimed_by === actor);
+  });
+  if (!todo_ids.length) return null;
+  const refinement = {outcome_id: sources[0].id, todo_ids};
+  const next = refineGoalOutcome(head, goalId, state.goal_ref, actor, refinement);
+  return {goal_outcomes: serializeGoalOutcomes(next), refinement};
+}
+
 /** Only the trusted owner adapter can transfer explicitly selected orphaned outcomes.
  * Source and destination registration are current host observations. All rows share
  * one provider CAS. Refinement, independent verification and work ownership stay separate. */
@@ -396,6 +427,16 @@ function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, Jso
   });
 }
 
+// A check run's timestamp and operation ID change on every retry. Only
+// include evidence for this criterion and any intervening verified recovery.
+function checkpointResult(result: JsonObject, regressions: JsonObject | undefined): JsonObject {
+  const id = String(result.criterion_id);
+  const oracle = result.oracle_evidence as JsonObject | undefined;
+  return {...result,
+    ...(regressions && Object.hasOwn(regressions, id) ? {regression_ref: regressions[id]} : {}),
+    ...(oracle ? {oracle_evidence: Object.fromEntries(Object.entries(oracle).filter(([key]) => key !== "checked_at"))} : {})};
+}
+
 // Only waiting work binds its evidence and reason to the scope ACK. Evidence
 // is opaque here; the review decides whether the new information changes work.
 function waitEvidence(todo: JsonObject): JsonObject {
@@ -433,9 +474,7 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
  * description alone is not evidence; work coverage and freshness also matter. */
 export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
   const state = readState(head, goalId); if (!state) return null;
-  const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
-  const current = lifecycle === null ? state.goal_ref === null
-    : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
+  const current = currentOutcomeLifetime(head, goalId, state);
   // A receipt replay may lack a roster, and a later Goal lifetime has a different
   // roster. Neither observation can establish that an outcome owner is missing.
   const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
@@ -602,6 +641,19 @@ export function outcomeContextNavigation(head: JsonObject, goalId: string, agent
       "Goal intent, required criteria, permissions, stops and verification obligations still apply."};
 }
 
+/** Public full readback only. An accepted requirement here came from a
+ * configured check. It cannot attest real usage or a user's decision.
+ * Never join on criterion id again: outcome scope and coverage are already
+ * resolved in observeOutcomeRequirements, including partially failed runs. */
+export function withOutcomeCheckEvidence(contract: JsonObject): JsonObject {
+  const declaration = contract.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true || !contract.verification) return contract;
+  const outcomes = (declaration.outcomes as Outcome[]).map(outcome => ({...outcome,
+    requirements: outcome.requirements.map(row => row.status === "accepted"
+      ? {...row, verification_layer: "formal_verified"} : row)}));
+  return {...contract, outcome_requirements: {...declaration, outcomes}};
+}
+
 /** Re-use after the host observes oracle freshness; raw stored evidence cannot
  * become a current passing result without those observations. No state writes. */
 export function observeOutcomeRequirements(declaration: JsonObject, acceptance: JsonObject,
@@ -613,7 +665,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
   const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[]})[]).map(o => ({...o,
-    requirements: o.requirements.map(r => {
+    requirements: o.requirements.map(({verification_layer: _previousLayer, ...r}) => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
       const covered = goalScope || o.todo_ids.length > 0 && o.todo_ids.every(key => tasks.some(t => t.todo_id === key && t.state === "ready" && (t.criterion_ids as string[]).includes(r.id)));
@@ -622,13 +674,15 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       const ownResult = (receipt?.results as JsonObject[] | undefined)?.find(result => result.criterion_id === r.id);
       const passed = acceptance.status === "accepted" || acceptance.status === "failed" && receipt?.todo_id === null
         && receipt.contract_revision === acceptance.revision && receipt.contract_digest === acceptance.digest && ownResult?.passed === true;
+      // A passing result still needs fresh evidence. Its sibling's failure
+      // cannot turn a missing or stale observation into a failed check.
       const checked = current && criterion && covered && passed && (!oracle || oracle.state === "current");
       const review = o.review?.items.find(item => item.id === r.id) ?? r.agent_review as (ReviewItem & {basis_current?: boolean}) | undefined;
       const reviewCurrent = current && ((review as (ReviewItem & {basis_current?: boolean}) | undefined)?.basis_current ?? o.review_basis_current ?? false);
       const configured = criteria.some(c => c.id === r.id);
       return {...r, ...(review ? {agent_review: {...review, basis_current: reviewCurrent, independently_verified: false}} : {}),
         planning_satisfied: !!checked || (!configured && reviewCurrent && review?.conclusion === "met"),
-        status: checked ? "accepted" : current && criterion && covered && acceptance.status !== "accepted" ? acceptance.status : "unverified"};
+        status: checked ? "accepted" : current && criterion && covered && !passed ? acceptance.status : "unverified"};
     }),
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
@@ -641,6 +695,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     const criteria = criteriaForOutcome(outcome.id)
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
+    const regressions = receipt?.regression_refs as JsonObject | undefined;
     const basis = {outcome_id: outcome.id, basis_digest: outcome.basis_digest ?? null, work: outcome.work,
       requirements: outcome.requirements.map(({id, status, planning_satisfied, agent_review}) => ({id, status, planning_satisfied,
         ...(agent_review ? {agent_review: {conclusion: agent_review.conclusion,
@@ -648,8 +703,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       checks: criteria.length ? {revision: acceptance.revision ?? null, digest: acceptance.digest ?? null, status: acceptance.status ?? null,
         criteria, verification: receipt ? {contract_revision: receipt.contract_revision ?? null, contract_digest: receipt.contract_digest ?? null,
           todo_id: receipt.todo_id ?? null, results: (receipt.results as JsonObject[] ?? []).filter(result => criteria.some(c => c.id === result.criterion_id))
-            .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
-              Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
+            .map(result => checkpointResult(result, regressions))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
     return [{outcome, unmet, basis, waitingOnLinkedWork}];
   }) : [];

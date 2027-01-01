@@ -1768,8 +1768,13 @@ The test-only exception covers modifications to existing regular
 or the release tooling require fresh checks. Keep external inputs, private pack
 revision and environment fixed. Rerun any check with newer failures or shared
 test dependencies. With matching worker inputs, pytest recollects once to check
-which partitions include modified tests. A changed collection invalidates the
-old partitions. Check the original source on each shard in the process summary.
+which partitions include modified tests. It also follows literal module names
+through tracked Python files, so a helper change reruns shards that reference
+it directly or through another test. A mention in a comment can trigger extra
+work. A reference outside the collection (such as a shared `conftest.py`), a
+failed reference scan or a changed collection prevents reuse from that ancestor.
+Use `--no-resume` for dependencies hidden behind computed names or external
+inputs. Check the original source on each shard in the process summary.
 The reducer does not execute tests, call a provider,
 move refs, create tags, or publish a release.
 

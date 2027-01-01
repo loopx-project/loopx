@@ -38,6 +38,8 @@ def _review(*, area="product_runtime", areas=None):
                 for field in requirement.get("fields", [])
             },
         )
+        if key == "durable_smoke_value":
+            row["repository_local_case_ids"] = ["changed_invariant_positive"]
         if (
             key == "durable_smoke_value"
             and plan["applicability"].get("repeat_offender_escalation_required") is True
@@ -1737,7 +1739,6 @@ def test_mixed_production_and_test_pr_requires_durable_test_value_without_repeat
         existing_coverage_scan="Checked nearby tests/capabilities/ suites; no negative writeback case existed.",
         duplication_verdict="unique_regression_guard",
         same_author_batch_scan="Single security fix PR; no sibling batch inflation.",
-        real_product_or_repo_value_verdict="Guards irreversible writeback invariant at low runtime cost.",
         verdict="durable_value",
     )
     assert check_review_result(packet, result)["ok"]
@@ -1778,6 +1779,36 @@ def test_mixed_pr_blocking_test_value_verdict_blocks_approve_and_allows_request_
         "English verdict: APPROVE", "English verdict: REQUEST_CHANGES"
     )
     assert check_review_result(packet, result)["ok"]
+
+
+@pytest.mark.parametrize("areas", [{"test_or_example": 1}, {"product_runtime": 1, "test_or_example": 1}])
+def test_smoke_value_reuses_decisive_repository_checks(areas):
+    packet, result = _review(areas=areas)
+    smoke = result["evidence"]["durable_smoke_value"]
+    matrix = result["evidence"]["validation_matrix"]
+    local = "focused_boundary"
+    case = dict(matrix["items"][0], case_id=local, command_or_check="pytest tests/test_boundary.py")
+    matrix["items"].append(case)
+    smoke["repository_local_case_ids"] = [local]
+    assert check_review_result(packet, result)["ok"]
+
+    def rejected():
+        checked = check_review_result(packet, result)
+        assert not checked["approval_consistent"]
+        assert any(b.startswith("durable_smoke_value:") for b in checked["approval_blockers"])
+
+    for invalid in ([], local, [None], [{}], [local, local], [local, "missing"]):
+        smoke["repository_local_case_ids"] = invalid
+        rejected()
+    smoke["repository_local_case_ids"] = [local]
+    for change in ({"required": False}, {"command_or_check": " "}, {"status": "pending"}):
+        matrix["items"][-1] = {**case, **change}
+        rejected()
+    matrix["items"].append(case)  # Passing duplicate cannot disambiguate the pending row.
+    rejected()
+    matrix["items"] = matrix["items"][:-2]
+    matrix["private_verify_tree_receipts"] = []
+    rejected()
 
 
 def test_smoke_only_pr_retains_repeat_offender_escalation_and_pure_non_test_prs_stay_unaffected():

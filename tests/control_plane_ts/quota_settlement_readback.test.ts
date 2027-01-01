@@ -2033,17 +2033,18 @@ test("does not pair a spend run when effect identities conflict either way", asy
 });
 
 test("pairs a native spend row only when both persisted effect identities agree", async t => {
-  const runtimeRoot = await fixture({ spend: "native" });
-  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const root = await fixture({ spend: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const index = join(root, "goals", goalId, "runs", "index.jsonl");
+  // The fixture already issued the debit and its receipt. Upgrade that row in place.
+  const debit = requireJsonObject(JSON.parse(await readFile(index, "utf8")), "fixture debit");
+  const ref = `${identity.effect_id}#quota_spend`;
+  const native = { ...debit, effect_ref: ref, quota_spend_commit: { effect_id: ref } };
+  await writeFile(index, `${JSON.stringify(native)}\n`);
 
-  const result = await readQuotaSettlement(request(runtimeRoot));
-
+  const result = await readQuotaSettlement(request(root));
   assert.equal((result.spend as any).payload.ok, true);
-  assert.equal((result.spend_run as any).effect_ref, `${identity.effect_id}#quota_spend`);
-  assert.equal(
-    (result.spend_run as any).quota_spend_commit.effect_id,
-    `${identity.effect_id}#quota_spend`,
-  );
+  assert.deepEqual(result.spend_run, native);
 });
 
 test("a native debit and a legacy debit for the same Turn cannot confirm settlement", async t => {
@@ -3057,7 +3058,7 @@ test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after ap
     assert.equal(second.runsByTurn, first.runsByTurn);
     assert.equal(second.runsByEffectRef, first.runsByEffectRef);
     assert.equal(second.runPositions, first.runPositions);
-    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)));
+    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`)));
 
     await appendFile(
       runsPath,
@@ -3124,14 +3125,14 @@ test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn
     assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
 
     const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
-    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), [mutableEvent]);
 
     mutableEvent.run_id = "turn-settlement-mutated";
     const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
     assert.notEqual(second.eventsByTurn, first.eventsByTurn);
-    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
+    assert.equal(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), undefined);
     assert.deepEqual(
-      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
+      second.eventsByTurn.get(`${goalId}^@${agentId}^@turn-settlement-mutated`),
       [mutableEvent],
     );
 

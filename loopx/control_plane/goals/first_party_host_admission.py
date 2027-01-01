@@ -22,7 +22,6 @@ from ..agents.work_mode import agent_work_mode_for_goal
 from ..coordination.shadow_management import runtime_artifact_lock_target
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
-    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
     effect_runtime_request_scope,
@@ -563,7 +562,10 @@ class FirstPartyHostGoalAdmission:
                     ),
                 ), _legacy_source_registry(registry, goal_id, path)
 
-        primary, source = capture(requested_registry, "first_party_host_launch_capture")
+        # The standalone debit owns this read, even before its preview.
+        # Report the same waiter as publication so exact receipt recovery applies.
+        operation = "quota_spend_commit" if standalone_spend else "first_party_host_launch_capture"
+        primary, source = capture(requested_registry, operation)
         # The spend route already resolved the ledger's policy. A distinct
         # recovery ledger must not silently switch back to the source.
         if source is None or standalone_spend:
@@ -795,30 +797,14 @@ class FirstPartyHostGoalAdmission:
             self.require_running_snapshot(registry)
 
     @contextmanager
-    def source_journal_admission(
-        self,
-        *,
-        runtime_root: Path,
-    ) -> Iterator[dict[str, Any] | None]:
-        """Hand one journal mutation to the TS owner under the source guard."""
-
+    def journal_source_guard(self) -> Iterator[dict[str, Any]]:
+        """Issue a fresh handoff under the caller's runtime artifact lock."""
         if not self.source_profile:
-            yield None
-            return
-        target = guard_path(self.registry_path, self.goal_id)
+            raise RuntimeError("source journal admission was not produced")
         with exclusive_cross_runtime_file_lock(
-            runtime_artifact_lock_target(
-                runtime_root.expanduser().resolve(),
-                self.goal_id,
-            ),
-            operation="first_party_host_journal_runtime_artifact_guard",
-            timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            guard_path(self.registry_path, self.goal_id), operation="first_party_host_journal_commit",
         ):
-            with exclusive_cross_runtime_file_lock(
-                target,
-                operation="first_party_host_journal_commit",
-            ):
-                yield self.source_journal_admission_locked()
+            yield self.source_journal_admission_locked()
 
     def source_journal_admission_locked(self) -> dict[str, Any]:
         """Build a TS handoff while the caller holds this Goal's source guard."""

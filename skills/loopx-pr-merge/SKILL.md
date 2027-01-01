@@ -17,18 +17,25 @@ authority, and with what recorded validation.
 
 ## Interpret The Requested Merge Route
 
-For **loopx-project/loopx main**, use the normal merge route only, including
-for named self-merges and batches. This takes precedence over the generic
-bypass guidance below. For each PR, sync with `git rebase upstream/main`,
-preserve DCO trailers and repeat review and validation on any new head.
-From a trusted, up-to-date checkout with the reviewed objects fetched, run
-`node scripts/merge-reviewed-pr.mjs NUMBER@HEAD_OID` with `--goal-id GOAL`
-when Goal-managed. Append `--execute` only with confirmed merge authority
-and completed validation. It rechecks the live target, linear signed-off
-history, scope (at most 10 files and 500 net added lines), independent
-approval and readiness before a head-pinned `--merge`. Stop on any failure.
-Never substitute a saved batch plan, direct GitHub write, squash, admin
-bypass or an author comment for this route.
+For **loopx-project/loopx main**, run the trusted entry point
+`node scripts/merge-reviewed-pr.mjs NUMBER@HEAD_OID`. Pass `--goal-id GOAL`
+and the matching `--registry PATH` for Goal-managed work. The default route
+requires independent formal approval. Never infer delegation from `--execute`.
+
+With explicit user authorization for self-merge, pass
+`--self-merge-authorization yes` on both preview and execution. A validated
+author-owned COMMENTED approval on the exact head then suffices. Unresolved
+objections still require fresh review from the affected reviewer. Add
+`--admin` only when authorized to bypass GitHub review policy, including
+a direct maintainer request to self-merge a named PR. The tool uses admin
+only when readiness requires it. For a behind branch, rebase and review
+again or validate the current clean merge and pass its verified Git tree
+OID via `--validated-merge-tree OID` with the authorized admin route.
+
+Append `--execute` only after validation and confirmation of scope. Each
+invocation checks live state, linear signed-off history, scope (at most 10
+files and 500 net added lines), review evidence, threads and readiness.
+Stop on failure and verify any uncertain write before retrying.
 
 For other repositories, qualify each named PR under its own policy. A direct
 maintainer request to self-merge (`自合并`) may select admin bypass only
@@ -49,7 +56,7 @@ A protected Steward request keeps its confirmation flow across handoffs.
 
 Explicit self-merge takes precedence over default reviewer assignment.
 Within that scope, review the exact head yourself and publish the evidence.
-Independent approval requirements and unresolved objections still apply.
+A separate requirement imposed by the user and unresolved objections still apply.
 Correct stale reviewer assumptions in the next plan. Honor narrower
 owner instructions, revocations and enforced host restrictions.
 
@@ -100,8 +107,8 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
 4. Record the readiness result immediately before merge: run `loopx --format
    json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID --self-merge-authorization VALUE`.
    Normal merge requires `ready=true` and `admin_bypass_required=false`.
-   If the packet requires bypass, resolve the repository hold for a normal
-   merge. A valid review body alone never establishes readiness.
+   If the packet requires bypass, use the authorized route above or resolve
+   the hold before normal merge. A valid review body alone never establishes readiness.
    `CHANGES_REQUESTED` and `DISMISSED` require fresh exact-head approval
    from the affected reviewer. Where permitted, explicit maintainer
    authorization may override a policy hold only if

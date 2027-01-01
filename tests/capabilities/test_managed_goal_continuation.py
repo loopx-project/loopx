@@ -1944,7 +1944,8 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
     """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
     import pytest
-    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat import project_context, steward_commands
+    from loopx.control_plane.work_items import task_lease
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
 
     host = object.__new__(StewardTurnHost)
@@ -1961,10 +1962,12 @@ def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_
         "status": "active",
     }
 
+    monkeypatch.setattr(project_context, "native_goal_source", lambda *_: (None, None))
+
     def _patch_native(observed_lease, todo_status):
+        monkeypatch.setattr(task_lease, "inspect_task_lease", lambda **_: {"ok": True, "lease": observed_lease})
+
         def _fake(_ctl, argv, **_kw):
-            if argv[:2] == ["task-lease", "inspect"]:
-                return {"ok": True, "lease": observed_lease}
             if argv[:2] == ["todo", "list"]:
                 return {"ok": True, "todo": {"todo_id": "todo_1", "status": todo_status}}
             raise AssertionError(f"unexpected command: {argv}")

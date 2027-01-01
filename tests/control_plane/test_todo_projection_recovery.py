@@ -210,6 +210,10 @@ def test_public_rebuild_missing_preview_execute_and_replay(canonical_display):
     assert preview["narrative_preserved"] is False
     assert preview["recovery_scope"] == "todo_sections_only"
     assert not state.exists()
+    code, conflict = _run(registry, revision, "--execute", "--dry-run")
+    assert code == 1 and conflict["ok"] is False, conflict
+    assert "--dry-run" in conflict["error"] and "--execute" in conflict["error"]
+    assert not state.exists() and _read(runtime) == before
     code, delivered = _run(registry, revision, "--execute")
     assert code == 0, delivered
     assert delivered["status"] == "delivered"

@@ -106,7 +106,7 @@ export class TurnEventBuffer {
           : 0,
     };
     this.timer = setInterval(() => {
-      void this.flush().catch(() => {});
+      void this.flush(true).catch(() => {});
     }, this.eventFlushIntervalMs);
     this.timer.unref?.();
   }
@@ -144,7 +144,7 @@ export class TurnEventBuffer {
       kind === "turn.started" ? payload.upstream_turn_id ?? null : undefined);
   }
 
-  flush(): Promise<number> {
+  flush(deferIfBusy = false): Promise<number> {
     let flushedCount = 0;
     const next = this.flushChain.then(async () => {
       while (this.pending.length > 0) {
@@ -154,7 +154,7 @@ export class TurnEventBuffer {
           _append_id: appendId,
         }));
         try {
-          const res = await appendEventsBatch({ ...this.target, events: wire });
+          const res = await appendEventsBatch({ ...this.target, events: wire, defer_if_busy: deferIfBusy });
           const committed = Array.isArray(res.events) ? res.events : [];
           const byId = new Map<string, JsonObject>();
           for (const row of committed) {
@@ -191,7 +191,15 @@ export class TurnEventBuffer {
       ...this.target, force,
       progress: upstreamTurnId === undefined ? this.progress : { ...this.progress, upstream_turn_id: upstreamTurnId },
     });
-    if (deferred) await this.flush();
+    if (deferred) {
+      try {
+        await this.flush(!force);
+      } catch (error) {
+        // flush() restored the batch with its append IDs. The timer and
+        // mandatory close still own delivery if the journal was busy too.
+        if (force || !(error instanceof EffectRuntimeLockTimeoutError)) throw error;
+      }
+    }
     this.metadataDirty = deferred === true;
     this.lastCheckpointAtMs = now;
   }

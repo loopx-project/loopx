@@ -215,6 +215,19 @@ Missing, other-Goal and self links fail before mutation. Exact replay recovers
 the original receipt; changed intent is rejected. A fresh terminal operation
 cannot append a new successor to an already retired Todo.
 
+When a registered Agent supersedes its advancement Todo, the same commit
+also links eligible replacements to its single current outcome. This applies
+to existing IDs supplied on that command and to generated successors. A
+replacement must be active, unfinished Agent advancement work, unclaimed or
+claimed by that Agent, with no existing outcome link. Preview and commit
+report added links in `outcome_work_link`. The original ID remains in the
+history. A rejected refinement rolls back the replacement.
+
+Use `goal-acceptance refine` for ambiguous or separately created work.
+An ordinary follow-up, completion, or a previously recorded scheduling edge
+alone does not authorize this change. Owner-configured checks stay bound to
+their original work. A replacement inherits no approval or passing evidence.
+
 Compared with `todo update --successor-todo-id` followed by `todo supersede`,
 the direct path removes the intermediate canonical mutation and CLI round trip.
 It does not promise a provider-wide latency improvement. The old prelinked and
