@@ -1323,6 +1323,12 @@ from pathlib import Path
 def test_tool():
     tools = (Path(folder) / 'release-test-tool' for folder in os.get_exec_path())
     assert next(tool for tool in tools if tool.is_file()).read_text() == 'ok'
+    folder = Path(__file__).parents[2] / 'good'
+    if (folder / 'temporary').exists():
+        tool = folder / ('uv.exe' if os.name == 'nt' else 'uv')
+        (folder / 'temporary').replace(tool)
+        assert tool.read_bytes() == b'first'
+        (folder / 'restored').replace(tool)
 """,
     })
     good, bad = tmp_path / "good", tmp_path / "bad"
@@ -1344,6 +1350,18 @@ def test_tool():
     tool.chmod(0o755)
     assert run(out, good, bad) == 0
     tool.write_bytes(b"other")
+    assert run(out, good, bad) == 0
+    assert not json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"][0]["resumed"]
+    # The same tool bytes can return before the coordinator checks the wave.
+    # Preserve the original modification time, too.
+    for name, value in (("temporary", b"first"), ("restored", b"other")):
+        replacement = good / name
+        replacement.write_bytes(value)
+        replacement.chmod(0o755)
+        os.utime(replacement, ns=(tool.stat().st_atime_ns, tool.stat().st_mtime_ns))
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(out, good, bad, "--no-resume")
+    assert tool.read_bytes() == b"other" and not (out / "receipt-pytest.json").exists()
     assert run(out, good, bad) == 0
     assert not json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"][0]["resumed"]
     retry = shutil.copytree(out, tmp_path / "retry")

@@ -39,19 +39,30 @@ def _pack_environment(home: Path) -> dict[str, str]:
     return env
 
 
-def _file_digest(path: Path) -> str:
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _file_digest(path: Path, *, executable: bool = False) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if not executable:
+            return digest
+        # A temporary launcher can disappear before the coordinator verifies
+        # a worker. Bind the directory entry and the opened target locally.
+        return release_payload_digest((
+            digest, _file_identity(path.lstat()), _file_identity(os.fstat(stream.fileno())),
+        ))
 
 
 def release_toolchain(tool_path: str, files: list[Path]) -> str:
     """Fingerprint the actual interpreter, installed distributions and external release tools."""
     tools = [sys.executable, *(shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))]
-    inputs = [Path(t) for t in tools if t] + files
     return release_payload_digest({
         "python": sys.version, "platform": sys.platform,
         "packages": sorted((d.name, d.version) for d in metadata.distributions()),
-        "files": [(str(f), _file_digest(f)) for f in inputs],
+        "tools": [(t, _file_digest(Path(t), executable=True)) for t in tools if t],
+        "files": [(str(f), _file_digest(f)) for f in files],
     })
 
 
