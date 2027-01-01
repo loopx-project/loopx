@@ -5,6 +5,7 @@
  * scheduling and execution retain their owners; a prepared identity never
  * advertises a running monitor or enabled host.
  */
+import {queuedAutomaticBinding} from "../turn_driver/chat_turn_acceptance.ts";
 import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import {isDeepStrictEqual} from "node:util";
@@ -1071,10 +1072,12 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     }
   }
   const creation = jsonObject(request.creation_request);
-  const queuedCreation = turn !== null && creation !== null && turn.status === "queued"
+  const queued = turn !== null && turn.status === "queued"
     && turn.started_at === null && turn.upstream_turn_id === null && turn.delta_count === 0
     && !Object.hasOwn(turn, "_acceptance")
-    && turn.client_turn_id === `managed.${creation.operation_id}`;
+    && (creation !== null ? turn.client_turn_id === `managed.${creation.operation_id}`
+      : typeof params.resume_queued_turn_id === "string" && params.resume_queued_turn_id === turn.turn_id
+        && queuedAutomaticBinding(session, turn, request));
   const activeInboxMention = turn !== null
     && session.continue_goal === true
     && !restoring
@@ -1095,7 +1098,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     && turn.client_turn_id.startsWith("inbox.")
     && BARE_SHA256_PATTERN.test(turn.client_turn_id.slice("inbox.".length));
   if (turn ? (!activeInboxMention && (turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
-      || !(["starting", "running"].includes(String(turn.status)) || queuedCreation) || turn.origin !== "native_loopx"
+      || !(["starting", "running"].includes(String(turn.status)) || queued) || turn.origin !== "native_loopx"
       || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");

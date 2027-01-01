@@ -8,6 +8,7 @@ import {
   mayContinueChatTurn,
   mayRecoverChatTurn,
   planChatTurnAcceptance,
+  queuedAutomaticBinding,
 } from "../../loopx/control_plane/turn_driver/chat_turn_acceptance.ts";
 
 test("recovery requires a dead managed executor and the same nonterminal claim", () => {
@@ -504,6 +505,22 @@ test("explicit recovery dispatches only the original unstarted member input with
   if (resumed.kind === "accepted") assert.ok(Object.values(resumed.writes).every(value => value === false));
   assert.equal(planChatTurnAcceptance({...queued, queued_resume: carrier}).kind, "rejected");
   assert.equal(planChatTurnAcceptance({...watch, queued_resume: proof}).kind, "rejected");
+  const automatic = {...proof, automatic_binding: true, continue_goal: true};
+  const automaticRequest = {operation: "native_turn", work_kind: "native_turn", turn_instance_id: "managed-session.replan.1", validation_command: null};
+  const binding = {continue_goal: true, upstream_thread_id: "original"};
+  const claim = {_automatic_continuation: true, _managed_source_thread_id: "original", client_turn_id: "managed.replan.1"};
+  assert.ok(queuedAutomaticBinding(binding, claim, automaticRequest));
+  for (const change of [{_managed_source_thread_id: "other"}, {_automatic_continuation: false}, {client_turn_id: "managed.other"}]) {
+    assert.equal(queuedAutomaticBinding(binding, {...claim, ...change}, automaticRequest), false);
+  }
+  const digest = jsonDigest(automaticRequest);
+  const enrolled = {...watch, request: {...watch.request, loopx_request_sha256: digest},
+    matching_turn: {...watch.matching_turn, loopx_request_sha256: digest}};
+  assert.equal(planChatTurnAcceptance({...enrolled, queued_resume: automatic}).kind, "accepted");
+  for (const change of [{continue_goal: false}, {automatic_binding: false}, {managed_member: false},
+    {execution: {...execution, upstream_turn_id: true}}, {message_count: 2}]) {
+    assert.equal(planChatTurnAcceptance({...enrolled, queued_resume: {...automatic, ...change}}).kind, "rejected");
+  }
   for (const change of [{background_watch: false}, {managed_member: true}, {event_count: 2}, {queued_count: 2},
     {client_count: 2}, {execution: {...execution, first_event_at: true}}]) {
     assert.equal(planChatTurnAcceptance({...watch, queued_resume: {...carrier, ...change}}).kind, "rejected");

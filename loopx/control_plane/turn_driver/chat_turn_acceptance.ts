@@ -747,6 +747,18 @@ function planSettledReplay(
   });
 }
 
+/** A queued automatic Turn can be rechecked only on its original receiver.
+ * This proves the binding, not admission or absence of execution. */
+export function queuedAutomaticBinding(session: JsonObject, turn: JsonObject, request: JsonObject): boolean {
+  return session.continue_goal === true && turn._automatic_continuation === true
+    && typeof session.upstream_thread_id === "string" && session.upstream_thread_id.length > 0
+    && turn._managed_source_thread_id === session.upstream_thread_id
+    && request.operation === "native_turn" && request.work_kind === "native_turn"
+    && request.validation_command === null && request.creation_request === undefined
+    && typeof turn.client_turn_id === "string" && turn.client_turn_id.startsWith("managed.")
+    && request.turn_instance_id === `managed-session.${turn.client_turn_id.slice("managed.".length)}`;
+}
+
 /** An explicit retry may only dispatch a settled, unstarted input.
  * Keep ordinary admission and replay semantics independent of this operation. */
 function resumeQueuedTurn(facts: AcceptanceFacts, value: unknown): ChatTurnAcceptancePlan {
@@ -758,16 +770,17 @@ function resumeQueuedTurn(facts: AcceptanceFacts, value: unknown): ChatTurnAccep
     && proof.managed_member === true && proof.last_error_code === "resume_failed";
   // A background carrier can retain the previous observation's error. Only
   // the current Turn's exact journal and identity prove it never started.
-  const watch = request.origin === "native_loopx" && request.loopxExecution
-    && request.loopxRequestSha256 !== sha256("null")
-    && proof.managed_member === false && proof.background_watch === true;
+  const native = request.origin === "native_loopx" && request.loopxExecution
+    && request.loopxRequestSha256 !== sha256("null");
+  const watch = native && proof.managed_member === false && proof.background_watch === true;
+  const automatic = native && proof.managed_member === true && proof.automatic_binding === true;
   if (!session || !turn || !activeTurn || session.status !== "busy" ||
       activeTurn.status !== "queued" || activeTurn.turnId !== turn.turnId ||
       turn.status !== "queued" || turn.turnId !== proof.turn_id ||
       turn.clientTurnId !== request.clientTurnId || turn.acceptance !== null ||
-      facts.preparedTurn.kind !== "absent" || (!member && !watch) ||
+      facts.preparedTurn.kind !== "absent" || (!member && !watch && !automatic) ||
       request.attachmentsSha256 !== sha256("null") ||
-      proof.session_mode !== "managed_runtime" || proof.continue_goal !== null ||
+      proof.session_mode !== "managed_runtime" || proof.continue_goal !== (automatic ? true : null) ||
       proof.has_files !== false || proof.event_count !== 1 || proof.message_count !== 1 ||
       proof.queued_count !== 1 || proof.client_count !== 1 || proof.delta_count !== 0 ||
       execution.started_at !== false || execution.first_event_at !== false || execution.completed_at !== false ||
