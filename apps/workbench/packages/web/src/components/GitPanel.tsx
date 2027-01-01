@@ -69,7 +69,8 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
     [targetKind, targetId],
   );
   const [worktrees, setWorktrees] = useState<GitWorktree[]>([]);
-  const [selectedWorktree, setSelectedWorktree] = useState<string | null>(initialWorktree || null);
+  const initialSelector = initialWorktree || null;
+  const [selectedWorktree, setSelectedWorktree] = useState<string | null>(initialSelector);
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [branchDiff, setBranchDiff] = useState<GitBranchDiff | null>(null);
   const [branchError, setBranchError] = useState('');
@@ -103,15 +104,14 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
     return () => window.removeEventListener('keydown', key);
   }, [close]);
 
-  const refresh = useCallback(async (worktreeOverride?: string | null) => {
+  const refresh = useCallback(async (worktree: string | null, switching = false) => {
     if (pending.current) return;
     pending.current = true;
-    const wt = worktreeOverride !== undefined ? worktreeOverride : selectedWorktree;
     const ac = new AbortController(); request.current?.abort(); request.current = ac;
     setBusy('refresh');
     try {
       const [statusValue, worktreesValue] = await Promise.all([
-        api.gitStatus(gitTarget, ac.signal, wt),
+        api.gitStatus(gitTarget, ac.signal, worktree),
         typeof api.gitWorktrees === 'function'
           ? api.gitWorktrees(gitTarget, ac.signal).then(res => res.worktrees, () => [])
           : Promise.resolve<GitWorktree[]>([]),
@@ -119,18 +119,13 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
       if (!ac.signal.aborted) {
         setStatus(statusValue);
         setWorktrees(worktreesValue);
-        if (wt && worktreesValue.length > 0) {
-          const exact = worktreesValue.find(w => w.relPath === wt || w.path === wt);
-          if (exact) {
-            if (exact.relPath !== wt && (exact.relPath || null) !== wt) {
-              setSelectedWorktree(exact.relPath || null);
-            }
-          } else {
-            const byName = worktreesValue.filter(w => w.name === wt);
-            if (byName.length === 1) {
-              setSelectedWorktree(byName[0]!.relPath || null);
-            }
-          }
+        // An omitted selector follows the target's cwd; an explicit primary checkout uses ".".
+        const actual = worktreesValue.find(w => w.path === statusValue.root);
+        setSelectedWorktree(worktree !== null && actual ? actual.relPath || '.' : worktree);
+        if (switching) {
+          setDetail(null);
+          setBranchDiff(null);
+          setBranchError('');
         }
         setError('');
         setMessage(t('git.refreshed'));
@@ -138,12 +133,12 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
       }
     } catch (e) { if (!ac.signal.aborted) { setError(errorText(e)); setMessage(t('git.stale')); } }
     finally { if (!ac.signal.aborted) { pending.current = false; setBusy(null); } }
-  }, [api, gitTarget, selectedWorktree]);
+  }, [api, gitTarget]);
 
   useEffect(() => {
-    live.current = true; pending.current = false; void refresh();
+    live.current = true; pending.current = false; void refresh(initialSelector);
     return () => { live.current = false; request.current?.abort(); };
-  }, [refresh]);
+  }, [refresh, initialSelector]);
 
   useEffect(() => {
     if (tab !== 'branch' || !status?.isRepo || typeof api.gitBranchDiff !== 'function') return;
@@ -157,11 +152,10 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
   }, [api, gitTarget, selectedWorktree, status?.isRepo, tab, revision]);
 
   const switchWorktree = (relPath: string) => {
-    const next = relPath || null;
-    if (next === selectedWorktree) return;
-    setDetail(null);
-    setBranchDiff(null);
-    setSelectedWorktree(next);
+    const next = relPath || '.';
+    if (next === selectedWorktree || pending.current) return;
+    // Keep the previous selector and snapshot together until the new checkout is confirmed.
+    void refresh(next, true);
   };
 
   const operate = async (operation: 'fetch' | 'pull') => {
@@ -199,10 +193,10 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
     <header className="git-head">
       {detail && <button className="icon-btn" aria-label={t('common.back')} onClick={back}><IconArrowLeft /></button>}
       <strong>{t('git.label')}</strong>
-      <button className={`icon-btn${busy === 'refresh' ? ' git-spinning' : ''}`} aria-label={t('git.refresh')} title={t('git.refresh')} disabled={!!busy} onClick={() => void refresh()}><IconRefresh /></button>
+      <button className={`icon-btn${busy === 'refresh' ? ' git-spinning' : ''}`} aria-label={t('git.refresh')} title={t('git.refresh')} disabled={!!busy} onClick={() => void refresh(selectedWorktree)}><IconRefresh /></button>
       <button className="icon-btn" aria-label={t('common.close')} onClick={close}><IconClose /></button>
     </header>
-    {error && <div className="git-error" role="alert">{error}<button className="text-btn" disabled={!!busy} onClick={() => void refresh()}>{t('common.retry')}</button></div>}
+    {error && <div className="git-error" role="alert">{error}<button className="text-btn" disabled={!!busy} onClick={() => void refresh(selectedWorktree)}>{t('common.retry')}</button></div>}
     <div className="git-body" hidden={!!detail}>
       {!status ? busy ? <div className="git-skeleton" aria-label={t('common.loading')}><i /><i /><i /><i /><i /></div> : <div className="git-empty">{t('git.loadFailed')}</div>
         : !status.isRepo ? <div className="git-empty">{t('git.notRepo')}</div>
@@ -210,7 +204,7 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
           {worktrees.length > 1 && (
             <div className="git-worktrees" role="tablist" aria-label={t('git.worktrees')} data-git-worktrees="true">
               {worktrees.map(wt => {
-                const active = (selectedWorktree ?? '') === wt.relPath;
+                const active = status.root === wt.path;
                 const label = wt.branch ?? (wt.main ? t('git.mainWorktree') : wt.relPath);
                 return (
                   <button
@@ -218,6 +212,7 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    disabled={!!busy}
                     className={`git-worktree-pill${active ? ' is-active' : ''}`}
                     title={wt.relPath || wt.path}
                     onClick={() => switchWorktree(wt.relPath)}

@@ -360,3 +360,81 @@ test('GitPanel normalizes full-path internal linked worktree initialWorktree to 
   assert.match(wtButtons[1]!.props.className, /is-active/);
   await act(async () => { panel.unmount(); });
 });
+
+test('GitPanel keeps the confirmed checkout for default, explicit primary and failed switches', async t => {
+  installWindowStub(t);
+  const main = { path: '/repo', relPath: '', name: 'repo', branch: 'main', head: HASH_A, main: true, dirtyCount: 0, baseBranch: 'main', aheadOfBase: 0 } satisfies GitWorktree;
+  const linked = { ...main, path: '/repo/.worktrees/s1', relPath: '.worktrees/s1', name: 's1', branch: 'feature', head: HASH_B, main: false };
+  const status = (worktree?: string | null): GitStatus => {
+    const wt = worktree === '.' || worktree === main.path || worktree === main.name ? main : linked;
+    return {
+      isRepo: true, root: wt.path, branch: wt.branch, head: wt.head, upstream: 'origin/' + wt.branch,
+      ahead: 0, behind: 1, files: [], operation: false, agentBusy: false, fetchedAt: null,
+    };
+  };
+  let rejectStatus: ((error: Error) => void) | undefined;
+  let holdStatus = false;
+  const reads: Array<string | null | undefined> = [];
+  const operations: Array<string | null | undefined> = [];
+  const api = {
+    gitWorktrees: async () => ({ worktrees: [main, linked] }),
+    gitStatus: async (_target: GitTarget, _signal?: AbortSignal, worktree?: string | null) => {
+      reads.push(worktree);
+      if (holdStatus) await new Promise<void>((_resolve, reject) => { rejectStatus = reject; });
+      return status(worktree);
+    },
+    gitOperate: async (_target: GitTarget, operation: 'fetch' | 'pull', worktree?: string | null) => {
+      operations.push(worktree);
+      return { operation, changed: true, status: status(worktree), statusError: false };
+    },
+  } as unknown as Api;
+  let panel!: ReturnType<typeof create>;
+  const mount = async (initialWorktree?: string | null) => {
+    await act(async () => {
+      panel = create(React.createElement(GitPanel, {
+        api, threadId: 'linked-thread', initialWorktree, phone: false, running: false, onClose() {},
+      }));
+    });
+  };
+  const buttons = () => panel.root.findByProps({ 'data-git-worktrees': 'true' }).findAllByType('button');
+  const clickMain = async () => { await act(async () => { buttons()[0]!.props.onClick(); }); };
+  const pull = () => panel.root.findByProps({ className: 'git-actions' }).findByProps({ className: 'primary-btn' });
+  const assertCheckout = (wt: GitWorktree) => {
+    assert.equal(buttons().find(button => button.props['aria-selected'])?.props.title, wt.relPath || wt.path);
+    assert.equal(textOf(panel.root.findByProps({ className: 'git-branch' })), wt.branch);
+  };
+
+  await mount();
+  assertCheckout(linked);
+  assert.equal(reads.at(-1), null);
+
+  holdStatus = true;
+  await clickMain();
+  assertCheckout(linked);
+  assert.equal(pull().props.disabled, true);
+  assert.ok(rejectStatus);
+  await act(async () => { rejectStatus!(new Error('read failed')); });
+  holdStatus = false;
+  assertCheckout(linked);
+  assert.equal(pull().props.disabled, false);
+  await act(async () => { pull().props.onClick(); });
+  assert.deepEqual(operations, [null]);
+
+  await clickMain();
+  assertCheckout(main);
+  assert.equal(reads.at(-1), '.');
+  await act(async () => { pull().props.onClick(); });
+  assert.deepEqual(operations, [null, '.']);
+  await act(async () => { buttons()[1]!.props.onClick(); });
+  assertCheckout(linked);
+  await act(async () => { panel.unmount(); });
+
+  // Explicit primary aliases must not fall back to the thread's linked cwd on a later action.
+  for (const initial of ['.', main.path, main.name]) {
+    await mount(initial);
+    assertCheckout(main);
+    await act(async () => { pull().props.onClick(); });
+    assert.equal(operations.at(-1), '.');
+    await act(async () => { panel.unmount(); });
+  }
+});
