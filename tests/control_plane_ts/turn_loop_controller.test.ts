@@ -857,6 +857,21 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    if (failure === hostFailure) {
+      // A task selected before this invocation has no selector to replay.
+      const worker: JsonObject = {...run};
+      delete worker.agent_selection;
+      const window = {...observed, bound_todo: identity.todo_id};
+      assert.deepEqual(history(worker, window).value, {requires_window: true});
+      assert.deepEqual(checkWait({...window, observed_at_ms: reset - 1}, worker), [{...held, next_eligible_at_ms: reset}]);
+      assert.deepEqual(checkWait(window, worker), [{resume_todo_id: identity.todo_id}]);
+      for (const bad of [{automatic: false}, {target: "other"}, {request_instance: "other"},
+        {has_result: true}, {has_attempted_effect: true}, {inspection: {...window.inspection, owner_matches: false}},
+        {inspection: {...window.inspection, recorded_effects: {...zero, state_written: true}}}]) {
+        assert.equal(history(worker, {...window, ...bad}).ok, false);
+        assert.deepEqual(checkWait({...window, ...bad}, worker), [{}]);
+      }
+    }
     const admission = {admitted: true, reserved: true, resumed: true, pre_model_admission: "managed_turn_only",
       reason: "resumed_unstarted_reservation", min_interval_minutes: 3, next_eligible_at_ms: Date.parse(stopTime) + 180_000};
     const cadence = {...choiceSource.automation_cadence_readback, eligibility: {state: "waiting",

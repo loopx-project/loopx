@@ -1001,13 +1001,16 @@ function reviewedWorkerFailure(run: JsonObject, proof: JsonObject, todo: string)
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
   const reviewed = reviewedWorkerFailure(run, proof, todo);
-  if (run.result_kind === "validation_failed" || reviewed) {
+  // A provider cooldown closes a failed slot, never the task itself.
+  // Unknown failures still need a settled review of this specific Todo.
+  if (run.result_kind === "validation_failed" || reviewed || isQuotaExhaustedHostFailure(run)) {
     const binding = unspentBinding(run, proof);
     return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
       && binding?.binding_kind === "todo" && binding.todo_id === todo
       && proof.source === proof.journal_host && proof.source === proof.target
       && run.status === "failed" && originalScheduledExecution(run, actor, false)
-      && repeatableTurnStart(run) && workerFailureDelay(run, proof, reviewed) !== null;
+      && proof.automatic === true && repeatableTurnStart(run, run.result_kind === "host_failure")
+      && workerFailureDelay(run, proof, reviewed) !== null;
   }
   if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
@@ -1222,7 +1225,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         && stoppedBeforeWriteback(result, proof)) return {};
     // Reconcile the original journal and require a fresh nomination. An
     // unresolved launch never grants permission to replay the original.
-    const due = nextTaskWindow(decision, actor, proof, waiting), now = proof.observed_at_ms;
+    const cooldown = closed && isQuotaExhaustedHostFailure(result) ? quotaCooldownSeconds(result) : 0;
+    const due = nextTaskWindow(decision, actor, proof, waiting, cooldown), now = proof.observed_at_ms;
     if (due !== null && typeof now === "number" && Number.isSafeInteger(now)
         && (proof.source === proof.target || changedExecutor(proof)) && (interrupted || closed || closedTaskWindow(result, proof))) {
       return now >= due ? {resume_todo_id: todo} : {exclude_todo_id: todo, next_eligible_at_ms: due};

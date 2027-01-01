@@ -64,7 +64,8 @@ def test_codex_usage_limit_holds_automatic_work(steward, tmp_path, monkeypatch, 
         from loopx.capabilities.native_chat.steward_monitor_turns import _is_precommit_retryable_advancement_turn
 
         assert not _is_precommit_retryable_advancement_turn(done, now=completed + 180)
-        assert _is_precommit_retryable_advancement_turn(done, now=completed + 601)
+        # A clock can open the quota probe, never the generic precommit retry.
+        assert not _is_precommit_retryable_advancement_turn(done, now=completed + 601)
     before = capture.read_bytes()
     assert continuation.advance_idle_session(service, actor) is None
     assert capture.read_bytes() == before

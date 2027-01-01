@@ -981,18 +981,14 @@ def progress_after_failed_start(
     return direct_progress_in_gap(store, actor, todo_id, retry, following)
 
 
-def reviewed_worker(
+def worker_before_unstarted_retry(
     store: Any, controller: Any, actor: dict[str, Any], todo_id: str, operation: str,
-    first: Mapping[str, Any], retry: Mapping[str, Any], following: Mapping[str, Any] | None,
-    index: ManagedHistory | None,
+    first: Mapping[str, Any], retry: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
     """Recover the original worker evidence hidden by a retry that never launched."""
-    from .managed_route import reviewed_after_wait
-
     run = completed_native_execution(first)
     if (not run or run.get("result_kind") != "host_failure"
-            or not _failed_retry(store, actor, todo_id, operation, first, retry)
-            or not reviewed_after_wait(store, controller, actor, index, retry, todo_id, following=following)):
+            or not _failed_retry(store, actor, todo_id, operation, first, retry)):
         return None
     events = store.recovery_events(
         actor["session_id"], retry["turn_id"], compaction_revision=retry.get("event_compaction_revision"),
@@ -1304,6 +1300,7 @@ def task_stop_observation(
     controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
     turn: Mapping[str, Any], execution: Mapping[str, Any],
     *, latest: bool = False, following: Mapping[str, Any] | None = None,
+    review: tuple[ManagedHistory | None, Mapping[str, Any], str] | None = None,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
@@ -1315,6 +1312,14 @@ def task_stop_observation(
     if proof:
         from ...managed_runtime.scheduler import DEFAULT_MANAGED_POLL_INTERVAL_SECONDS as _DEFAULT_POLL_INTERVAL_SECONDS
 
+        if review and execution.get("result_kind") == "host_failure":
+            from .managed_route import reviewed_after_wait
+
+            # The original workspace proves attempt ownership. The current actor
+            # owns the review after the last attempt, even an unstarted retry.
+            index, last, tid = review
+            if reviewed_after_wait(controller.store, controller, dict(actor), index, last, tid, following=following):
+                proof["reviewed_todo"] = tid
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
@@ -1803,7 +1808,6 @@ def held_choice_ids(
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
-    from .managed_route import reviewed_after_wait
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
@@ -1829,10 +1833,7 @@ def held_choice_ids(
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
         if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
-            proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
-            if (controller is not None and proof and execution.get("result_kind") == "host_failure"
-                    and reviewed_after_wait(store, controller, actor, index, turn, tid)):
-                proof["reviewed_todo"] = tid
+            proof = task_stop_observation(controller, session, actor, turn, execution, latest=True, review=(index, turn, tid))
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
             if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":
