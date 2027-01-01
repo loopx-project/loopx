@@ -78,6 +78,13 @@ function monitorReceipt(input: CoordinationMonitorPollInput, hash: string) {
           !Array.isArray(writeback.next_todos)) {
         throw new AuthorityStoreProtocolError("Monitor receipt writeback identity or successors invalid");
       }
+      // The request digest identifies the poll. Its writeback must echo the
+      // original observation even if the Monitor has since advanced or retired.
+      if (writeback.result_hash !== input.observation.result_hash ||
+          writeback.material_change !== input.observation.material_change ||
+          writeback.last_checked_at !== input.observation.generated_at) {
+        throw new AuthorityStoreProtocolError("Monitor receipt contradicts its observation");
+      }
       let proof: TaskLeaseProof | null;
       try { proof = decodeTaskLeaseProof(writeback.lease_proof); }
       catch { throw new AuthorityStoreProtocolError("Monitor receipt lease proof is malformed"); }
