@@ -90,6 +90,7 @@ from ..todos.user_gate import (
 from ..todos.user_gate import (
     build_user_todo_notification as _build_user_todo_notification,
 )
+from ..todos.user_gate import has_only_open_user_actions
 from ..todos.write_hint import build_todo_write_hint
 from ..turn_driver.delivery_continuity import evaluate_delivery_route
 from ..work_items.action_portfolio import (
@@ -869,6 +870,9 @@ def _resolve_quota_should_run_route(
             "spend_policy": external_evidence_observation.get("spend_policy")
             or heartbeat_recommendation.get("spend_policy"),
         }
+        # The waiting recommendation predates selection of this read-only route.
+        if has_only_open_user_actions(prepared.user_todo_summary, require_explicit_rows=True):
+            heartbeat_recommendation.pop("repeat_notification_required", None)
         effective_action = EffectiveAction.EXTERNAL_EVIDENCE_OBSERVE.value
         reason = "external evidence monitor requires read-only observation before quiet no-op"
     receipt_bound_monitor_settled = (

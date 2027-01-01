@@ -411,6 +411,9 @@ def test_selected_wait_with_unknown_hook_effect_holds_only_that_choice(steward, 
         assert result["receipt"]["commit_eligibility"]["writeback"] is False
 
     # The first stop must survive displacement in the persisted chat history.
+    # Observe the independent stop before its own poll, then check that
+    # only that task can resume once its first wait has elapsed.
+    monkeypatch.setattr(managed_retry, "time", time)
     _, root = continuation.native_goal_source(runtime, actor["goal_id"])
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     before = index.read_bytes() if index.exists() else b""
@@ -420,6 +423,12 @@ def test_selected_wait_with_unknown_hook_effect_holds_only_that_choice(steward, 
     assert (index.read_bytes() if index.exists() else b"") == before
     assert calls == ["readOnly", "workspaceWrite", "workspaceWrite"]
     assert capture.read_bytes() == saved
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 61_000_000_000))
+    resumed = continuation.advance_idle_session(service, actor)
+    assert resumed["loopx_request"]["todo_id"] == other
+    assert finish(runtime, resumed)["response"]["native_loopx"]["quota_slot_spend_count"] == 0
+    assert store.load_turn(sid, done["turn_id"])["response"]["native_loopx"] == run
+    assert (index.read_bytes() if index.exists() else b"") == before
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -705,16 +714,67 @@ def test_blocked_replan_resumes_without_charging_or_replaying(steward, tmp_path,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_due_bound_wait_returns_to_normal_selection(steward, tmp_path, monkeypatch, provider):
+def test_first_wait_rechecks_when_preferred_sibling_has_unknown_effects(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.control_plane.turn_driver import executor
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, preferred, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    original = executor._write_journal
+
+    def lose_reply(path, snapshot, **kwargs):
+        if snapshot.get("host_result"):
+            raise OSError("reply unavailable before checkpoint")
+        return original(path, snapshot, **kwargs)
+
+    def step():
+        return finish(runtime, continuation.advance_idle_session(service, actor))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_write_journal", lose_reply)
+        failed = step()
+    unknown = failed["response"]["native_loopx"]
+    assert unknown["journal_observation"]["recovery_decision"]["reason"] == "host_outcome_unknown"
+    sibling = _add_sibling(runtime, actor, priority="P2")
+    assert step()["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == sibling
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [])
+        stopped = step()
+    wait = stopped["response"]["native_loopx"]
+    assert wait["result_kind"] == "wait" and wait["quota_slot_spend_count"] == 0
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    assert guard["selected_todo"]["todo_id"] == preferred
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 65_000_000_000))
+    resumed = step()
+    assert resumed["loopx_request"]["todo_id"] == sibling
+    result = resumed["response"]["native_loopx"]
+    assert result["result_kind"] == "validated_progress" and result["quota_slot_spend_count"] == 1
+    assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == unknown
+    assert store.load_turn(sid, stopped["turn_id"])["response"]["native_loopx"] == wait
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("reply,choose_sibling", [
+    ("No result object", False),
+    ({"result_kind": "wait", "classification": "observation",
+      "summary": "Waiting for a receipt.", "next_action": "Check for the receipt."}, True),
+    ({"result_kind": "wait", "classification": "external_signal", "summary": "Awaiting a receipt."}, False),
+])
+def test_due_bound_wait_returns_to_normal_selection(
+    steward, tmp_path, monkeypatch, provider, reply, choose_sibling,
+):
     import time
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_retry
     from test_native_steward_turn_host import finish, managed_fixture
 
-    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
-        "result_kind": "wait", "classification": "observation",
-        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
-    })
+    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate=reply)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], row["managed_agent_id"]
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
@@ -722,14 +782,20 @@ def test_due_bound_wait_returns_to_normal_selection(steward, tmp_path, monkeypat
     first = finish(runtime, continuation.advance_idle_session(service, actor))
     stopped = first["response"]["native_loopx"]
     assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
-    sibling = _add_sibling(runtime, actor)
+    sibling = _add_sibling(runtime, actor, priority=None if choose_sibling else "P0")
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    if not choose_sibling:
+        assert guard["selected_todo"]["todo_id"] == sibling
     monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
-    calls = _select_task(monkeypatch, sibling)
+    # Quota preference nominates a candidate. The fresh choice binds execution.
+    selected = sibling if choose_sibling else task
+    calls = _select_task(monkeypatch, selected)
     offered = continuation.advance_idle_session(service, actor)
+    request = offered["loopx_request"]
     result = finish(runtime, offered)["response"]["native_loopx"]
-    assert set(offered["loopx_request"].get("advancement_choices", {})) == {task, sibling}
+    assert set(request["advancement_choices"]) == {task, sibling}
     assert calls == ["readOnly", "workspaceWrite"]
-    assert result["receipt"]["lineage"]["todo_id"] == sibling
+    assert result["receipt"]["lineage"]["todo_id"] == selected
     assert result["quota_slot_spend_count"] == 0
     assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
 
@@ -968,43 +1034,6 @@ def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, pr
     assert result["receipt"]["lineage"]["todo_id"] == task
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reply,repair", [
-    ("No result object", True),
-    ({"result_kind": "wait", "classification": "external_signal", "summary": "Awaiting a receipt."}, False),
-])
-def test_unverified_reply_can_rejoin_selection_without_a_review(steward, tmp_path, monkeypatch, provider, reply, repair):
-    import time
-    from types import SimpleNamespace
-    from loopx.capabilities.native_chat import managed_retry
-    from test_native_steward_turn_host import finish, managed_fixture
-
-    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate=reply)
-    store, runtime, *_ = steward
-    sid, agent = row["session_id"], row["managed_agent_id"]
-    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
-    actor = service._request(sid, agent, "preview")["actor"]
-    first = finish(runtime, continuation.advance_idle_session(service, actor))
-    stopped = first["response"]["native_loopx"]
-    assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
-    sibling = _add_sibling(runtime, actor, priority="P0")
-    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
-    assert guard["selected_todo"]["todo_id"] == sibling
-    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
-    calls = _select_task(monkeypatch, task)
-    offered = continuation.advance_idle_session(service, actor)
-    request = offered["loopx_request"]
-    result = finish(runtime, offered)["response"]["native_loopx"]
-    if repair:
-        assert set(request["advancement_choices"]) == {task, sibling}
-        assert calls == ["readOnly", "workspaceWrite"]
-    else:
-        assert request["todo_id"] == sibling and not request.get("advancement_choices")
-    assert result["receipt"]["lineage"]["todo_id"] == (task if repair else sibling)
-    assert result["quota_slot_spend_count"] == 0
-    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
-
-
 def test_managed_result_requests_evidence_once_and_derives_redundant_fields():
     from loopx.control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
     from loopx.control_plane.turn_driver.host_candidate import build_result, stopped_result_reason
@@ -1227,3 +1256,54 @@ def test_choice_rechecks_a_raced_claim(steward, tmp_path, monkeypatch, provider,
     assert calls == ["readOnly", "readOnly", "workspaceWrite"]
     assert result["ok"] and result["quota_slot_spend_count"] == 1
     assert result["receipt"]["lineage"]["todo_id"] == task
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reviewed_failed_choice_opens_fresh_task_without_replaying_selection(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.configure_goal import configure_goal
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=2, execute=True)["ok"]
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+
+    def step():
+        return finish(runtime, continuation.advance_idle_session(service, actor))
+
+    assert step()["response"]["native_loopx"]["result_kind"] == "validated_progress"
+    sibling = _add_sibling(runtime, actor)
+    with monkeypatch.context() as patch:
+        _select_task(patch, task)
+        launch = CodexAppServerAdapter.start_native_task_turn
+
+        def fail(adapter, prompt, sink, policy, **kwargs):
+            if policy["type"] == "readOnly":
+                return launch(adapter, prompt, sink, policy, **kwargs)
+            with adapter.session._launch_guard():
+                raise RuntimeError("unclassified worker failure")
+
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", fail)
+        failed = step()
+    original = failed["response"]["native_loopx"]
+    assert original["host_failure"]["kind"] == "unknown" and original["quota_slot_spend_count"] == 0
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 120_000_000_000))
+    assert step()["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == sibling
+    with monkeypatch.context() as patch:
+        _wait_then_review(patch, capture, [task, sibling])
+        assert step()["response"]["native_loopx"]["result_kind"] == "replan_required"
+
+    calls = _select_task(monkeypatch, sibling)
+    fresh = step()
+    result = fresh["response"]["native_loopx"]
+    assert fresh["loopx_request"]["todo_id"] == task
+    assert calls == ["workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == task
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original

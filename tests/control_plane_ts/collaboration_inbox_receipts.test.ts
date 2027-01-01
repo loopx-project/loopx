@@ -164,9 +164,16 @@ for (const late of [false, true]) test(
   assert.equal(inspect().kind, "settled");
   assert.equal(inspect().remaining_work, undefined);
   assert.deepEqual((results[0].value as JsonObject).remaining_work, remaining_work);
-  change("revise", {operation_id: "correct-3", brief: {...brief, purpose: "Check the new export"}, reason: "New requirement"});
+  change("revise", {operation_id: "correct-3", brief: {...brief, purpose: "Check the new export", repository_delivery: "example/widget"}, reason: "New requirement"});
   assert.equal(inspect().kind, "pending");
   assert.equal(inspect().remaining_work, undefined);
+  const third = requestControlView(entry, legacy);
+  change("assess", {operation_id: "adopt-3", revision: third.revision, revision_digest: third.revision_digest,
+    decision: "adopt", reason: "Submit the new version"}, "receiver");
+  publish("local-only", null, 3);
+  publish("older-verified", null, 2);
+  assert.equal(inspect().kind, "awaiting_conclusion");
+  assert.match(String((inspect().remaining_work as JsonObject).summary), /PR/);
   change("cancel", {operation_id: "cancel-3", reason: "Stop only this request"});
   assert.equal(inspect().kind, "settled");
 });

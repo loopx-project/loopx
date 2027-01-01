@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { EffectRuntimeLockTimeoutError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { acquireFileMutationLock, releaseFileMutationLock } from "../../loopx/control_plane/effect_runtime_io.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
@@ -238,12 +239,29 @@ test("a busy progress lock preserves streamed events and close catches up withou
           assert.equal(await releaseFileMutationLock(path, lock.token), true);
         }
       }
+      const turn = turnPath(paths, session_id, turn_id);
+      const journal = eventPath(paths, session_id, turn_id);
+      const lock = await acquireFileMutationLock(turn);
+      try {
+        const busy = await acquireFileMutationLock(journal);
+        try {
+          await buffer.emit("answer.delta", { text: "pending" });
+          await assert.rejects(buffer.flush(true), EffectRuntimeLockTimeoutError);
+        } finally {
+          assert.equal(await releaseFileMutationLock(journal, busy.token), true);
+        }
+      } finally {
+        assert.equal(await releaseFileMutationLock(turn, lock.token), true);
+      }
     } finally {
       await buffer.close();
     }
     const saved = (await loadTurn(target)).turn as JsonObject;
     assert.equal(saved.upstream_turn_id, "original");
-    assert.equal(saved.delta_count, 2);
+    assert.equal(saved.delta_count, 3);
+    const events = await eventsAfter(paths, session_id, turn_id, null);
+    assert.deepEqual(events.filter(e => e.kind === "answer.delta").map(e => (e.payload as JsonObject).text),
+      ["step", "step", "pending"]);
     const session = (await loadSession({ runtime_root: root, session_id })).session as JsonObject;
     assert.equal(session.last_activity_at, saved.last_activity_at);
   });

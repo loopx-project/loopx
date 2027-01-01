@@ -8,6 +8,7 @@ import {projectTodoHandoffContext} from "./handoff_projection.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireBoolean, requireInteger, requireJsonObject } from "../runtime_decode.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { canonicalAuthorityJson } from "../coordination/authority_store_codec.ts";
 import {compactThinTodoRead, compactTodoReadSummary, compactThinTodoReadSummary} from "./read_presentation.ts";
 import {TODO_DECISION_SCOPE_OUTCOME_SCHEMA_VERSION} from "./user_completion_types.ts";
@@ -222,6 +223,12 @@ function projectTodoDetailPayload(input: JsonObject): JsonObject {
   result.todo_detail_projection = {
     schema_version: "todo_detail_projection_v0", body_path: "todo.text",
     source_complete: todo !== null, omitted_views: omitted,
+    // Identify the lifecycle trigger only. This read neither resolves private
+    // command arguments nor certifies a run, a result or execution authority.
+    ...(todo?.status === "open" && todo.done === false && todo.archive_state === "active" &&
+      todo.completion_validation_required === true && typeof todo.completion_validation_sha256 === "string" &&
+      BARE_SHA256_PATTERN.test(todo.completion_validation_sha256)
+      ? {completion_validation_trigger: "todo_complete"} : {}),
   };
   return result;
 }

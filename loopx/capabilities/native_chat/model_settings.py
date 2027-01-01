@@ -43,7 +43,7 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         defaults = controller.steward_executor_defaults()
         model: dict[str, Any] = dict(manager_model_config(endpoint=agent_id, machine_defaults=defaults))
         _, model_source = manager_model_resolution(endpoint=agent_id, machine_defaults=defaults)
-        if agent_id == "antigravity" and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
+        if agent_id in {"antigravity", "codex"} and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
             model["model_source"] = model_source
             effort = manager_explicit_effort(None, agent_id, defaults)
             if effort:
@@ -61,12 +61,12 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         if agent_id == "antigravity" and model.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT:
             if not overrides.get("reasoning_effort") and not model.get("configured_reasoning_effort"):
                 merged.pop("reasoning_effort", None)
-    elif agent_id == "antigravity" and (
+    elif agent_id in {"antigravity", "codex"} and (
         not merged.get("model") or merged.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
     ):
         if overrides.get("reasoning_effort"):
             merged["configured_reasoning_effort"] = overrides["reasoning_effort"]
-        if agent_config and agent_config.get("preferred_model"):
+        if agent_id == "antigravity" and agent_config and agent_config.get("preferred_model"):
             merged["preferred_model"] = agent_config["preferred_model"]
     return profile, objective, merged
 

@@ -202,6 +202,14 @@ def resolve_followup_journal_runtime_root(
     return None, False
 
 
+def _settlement_identity(journal: Mapping[str, object]) -> Mapping[str, object] | None:
+    plan = journal.get("plan")
+    tx = plan.get("transaction") if isinstance(plan, Mapping) else None
+    settlement = tx.get("settlement_plan") if isinstance(tx, Mapping) else None
+    identity = settlement.get("identity") if isinstance(settlement, Mapping) else None
+    return identity if isinstance(identity, Mapping) else None
+
+
 def _inspect_turn_native_journals(
     runtime_root: Path | None,
     *,
@@ -269,10 +277,7 @@ def _inspect_turn_native_journals(
             if journal is None:
                 return "absent"
             if interrupted_todo_id:
-                plan = journal.get("plan")
-                tx = plan.get("transaction") if isinstance(plan, Mapping) else None
-                settlement = tx.get("settlement_plan") if isinstance(tx, Mapping) else None
-                identity = settlement.get("identity") if isinstance(settlement, Mapping) else None
+                identity = _settlement_identity(journal)
                 if (not isinstance(identity, Mapping) or identity.get("goal_id") != goal_id
                         or identity.get("agent_id") != agent_id or identity.get("todo_id") != interrupted_todo_id
                         or identity.get("turn_instance_id") != attempt_turn_instance_id):
@@ -371,3 +376,113 @@ def terminal_followup_outcome(
     if response_verdict == "unknown" or events_verdict == "unknown":
         return "unknown"
     return "zero_write" if "zero_write" in (pre_dispatch_verdict, response_verdict, events_verdict) else "unknown"
+
+
+def _monitor_report_failure(validation: Mapping[str, object]) -> bool:
+    from .steward_turn_context import MONITOR_REPORT_VALIDATOR
+
+    # The pre-sectioning callback stored only this fixed diagnostic for both
+    # empty and oversized Markdown. Never infer which one, or match free text.
+    return validation.get("validator_kind") == MONITOR_REPORT_VALIDATOR or (
+        validation.get("validator_kind") == "callback"
+        and validation.get("summary") == "steward_owner_report markdown must be 1..24000 characters"
+    )
+
+
+def rejected_followup_after_replan(
+    controller: StewardControllerProtocol, actor: Mapping[str, object], todo: Mapping[str, object], root: Path,
+) -> bool:
+    """Prove a failed primary and a separately committed replan. Never authorize replay."""
+    from .steward_monitor_scope import advancement_turn_id, steward_monitor_delivery_dir
+    from .steward_monitor_turns import _open_monitor_followup_attempts
+    from .steward_turn import native_steward_client_id
+
+    base = advancement_turn_id(todo)
+    attempts = _open_monitor_followup_attempts(controller.store, actor, todo)
+    if not attempts or len(attempts) != 1 or attempts[0][0] != base or todo.get("action_kind") != "triage":
+        return False
+    turn = attempts[0][1]
+    request, response = turn.get("loopx_request"), turn.get("response")
+    if (turn.get("status") != "completed" or turn.get("error_code") is not None
+            or turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
+            or turn.get("client_turn_id") != native_steward_client_id(actor, base)
+            or turn.get("session_id") != actor["session_id"] or not isinstance(request, Mapping)
+            or request.get("actor") != actor or request.get("turn_instance_id") != base
+            or request.get("todo_id") != todo["todo_id"] or request.get("work_kind") != "native_turn"
+            or not isinstance(response, Mapping) or has_steward_delivery_output(turn)):
+        return False
+    primary = response.get("native_loopx")
+    if not isinstance(primary, Mapping) or primary.get("result_kind") != "validation_failed":
+        return False
+    validation, effects = primary.get("validation"), primary.get("effects")
+    if (primary.get("status") != "failed" or primary.get("ok") is not False
+            or primary.get("validation_stage") != "task_postcondition"
+            or not isinstance(validation, Mapping) or not _monitor_report_failure(validation)
+            or validation.get("ok") is not False or validation.get("errors") != []
+            or validation.get("status") != "failed" or validation.get("recovery_kind") != "repair_required"
+            or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)
+            or classify_native_payload_effects(primary) != "zero_write"):
+        return False
+    goal, agent, turn_id = str(actor["goal_id"]), str(actor["agent_id"]), turn.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id or Path(turn_id).name != turn_id:
+        return False
+    try:
+        delivery = steward_monitor_delivery_dir(controller.coordination_runtime_root, goal) / f"{turn_id}.json"
+        try:
+            delivery.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        events = controller.store.events_after(str(actor["session_id"]), turn_id, None)
+        # Session and turn are the store lookup keys. Payload rows may omit those redundant fields.
+        if any(not isinstance(e, Mapping) or e.get("turn_id", turn_id) != turn_id
+               or e.get("session_id", actor["session_id"]) != actor["session_id"] for e in events):
+            return False
+        finals = [e["payload"] for e in events if e.get("kind") == "turn.completed"]
+        if (len(finals) != 1 or events[-1]["kind"] != "turn.completed"
+                or not isinstance(finals[0], Mapping) or finals[0].get("response") != response
+                or any(e["kind"] in ("turn.failed", "turn.interrupted") for e in events)):
+            return False
+        native = [(e["kind"], e["payload"]) for e in events if e["kind"] in ("native_loopx.result", "native_loopx.replan_result")]
+        if len(native) != 2 or native[0][0] != "native_loopx.replan_result" or native[1] != ("native_loopx.result", primary):
+            return False
+        replan = native[0][1]
+        if (not isinstance(replan, Mapping) or replan.get("status") != "committed"
+                or replan.get("result_kind") != "replan_required"):
+            return False
+        from ...control_plane.turn_driver.journal_store import find_loopx_turn_keys_by_instance, load_turn_journal, turn_journal_path
+        from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
+
+        keys = find_loopx_turn_keys_by_instance(root, goal_id=goal, agent_id=agent, turn_instance_ids=[base, base + ".replan"])
+        for instance, result in ((base, primary), (base + ".replan", replan)):
+            key = keys[instance]
+            if not key or key != result.get("resume_turn_key"):
+                return False
+            journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+            if (not journal or not result.get("receipt") or journal.get("receipt") != result["receipt"]
+                    or journal.get("result_kind") != result.get("result_kind")):
+                return False
+            identity = _settlement_identity(journal)
+            if (not identity or identity["turn_instance_id"] != instance or identity["goal_id"] != goal or identity["agent_id"] != agent
+                    or identity.get("todo_id") != (todo["todo_id"] if instance == base else None)):
+                return False
+            view = interpret_turn_journal_projection(journal, goal_id=goal, agent_id=agent, turn_key=key)
+            recorded = view.get("recorded_effects")
+            if (view.get("journal_consistent") is not True or view.get("journal_status") != result.get("status")
+                    or not isinstance(recorded, Mapping) or not isinstance(result.get("effects"), Mapping)
+                    or any(recorded.get(k) is not result["effects"].get(k) for k in TURN_DELIVERY_EFFECT_FIELDS)):
+                return False
+            if instance == base:
+                host_result = journal.get("host_result")
+                if (not isinstance(host_result, Mapping) or host_result.get("inbox_actions")
+                        or host_result.get("result_kind") not in ("validated_progress", "validated_completion")):
+                    return False
+                if journal.get("task_validation") != validation or not has_no_turn_delivery_effects(recorded):
+                    return False
+            elif (recorded.get("state_written") is not True or recorded.get("quota_spent") is not True
+                  or recorded.get("scheduler_acknowledged") is not False):
+                return False
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True

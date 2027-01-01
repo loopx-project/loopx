@@ -213,12 +213,18 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         assert capture.read_bytes() == before
         unsupported = source.replace('"reasoningEffort": "high"}]}]', '"reasoningEffort": "low"}]}]')
         assert unsupported != source
-        for unavailable_source in (missing, unsupported):
+        unconfirmed = source.replace("if signed else None", "if False else None")
+        assert unconfirmed != source
+        for unavailable_source, reason in ((unconfirmed, "confirm the account"), (missing, "selected model"),
+                                           (unsupported, "reasoning effort")):
             fake.write_text(unavailable_source)
             code, data = request(args)
             denied = methods(len(before))
-            assert code == 424 and "model/list" in denied and "turn/start" not in denied, (code, denied)
-            if selection != "host":
+            assert code == 424 and data["error_code"] == "model_auth_unavailable"
+            assert reason in data["error"] and "synthetic" not in json.dumps(data)
+            assert ("model/list" in denied) == (unavailable_source != unconfirmed)
+            assert "turn/start" not in denied
+            if selection != "host" or unavailable_source == unconfirmed:
                 assert "thread/start" not in denied
             before = capture.read_bytes()
         fake.write_text(source)
@@ -264,6 +270,9 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         # operation replayable without dispatch, then retry with a new wake.
         rejected = store.turn_for_client(sid, "managed.automatic")
         assert rejected["status"] == "failed" and store.load_session(sid)["active_turn_id"] is None
+        assert rejected["error_code"] == "model_auth_unavailable"
+        assert rejected["error"] == str(unavailable.value) and "selected model" in rejected["error"]
+        assert "synthetic-proof" not in json.dumps(rejected) and reference not in rejected["error"]
         assert original.submit(sid, **automatic) == (rejected, False)
         automatic["operation_id"] = "available-again"
         restored = len(capture.read_bytes())
@@ -273,6 +282,23 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
             "code": -32603, "message": "workspace routing discovery failed"}}), flush=True)
         continue
     elif method == "account/read":""")
+            # Persistent routing failure must survive storage without another login or dispatch.
+            fake.write_text(source.replace("signed and request_id == 42", "signed"))
+            retry = {**automatic, "operation_id": "route-unavailable"}
+            with pytest.raises(CodexChatAgentError) as failed:
+                original.submit(sid, **retry)
+            failure = store.turn_for_client(sid, "managed.route-unavailable")
+            assert failure["status"] == "failed" and failure["started_at"] is None
+            assert failure["error_code"] == failed.value.error_code == "model_auth_unavailable"
+            assert "rechecking workspace routing" in failure["error"] == str(failed.value)
+            assert reference not in failure["error"] and "synthetic-proof" not in json.dumps(failure)
+            assert store.load_session(sid)["active_turn_id"] is None
+            failed_calls = methods(restored)
+            assert failed_calls.count("account/login/start") == 1 and failed_calls.count("account/read") == 3
+            assert not set(failed_calls).intersection({"model/list", "thread/resume", "thread/start", "turn/start"})
+            assert original.submit(sid, **retry) == (failure, False)
+            assert methods(restored) == failed_calls
+            restored = len(capture.read_bytes())
         fake.write_text(source)
         turn, created = original.submit(sid, **automatic)
         completed = finish(controller, turn)
@@ -292,7 +318,9 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         server.server_close()
 
 
-@pytest.mark.parametrize("fault", ["custom", "alias", "persistent", "alternate", "logged_in", "rpc", "missing", "effort"])
+@pytest.mark.parametrize("fault", [
+    "custom", "alias", "persistent", "alternate", "logged_in", "read", "rpc", "confirmation", "list", "missing", "effort",
+])
 def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thread_or_turn(fault, caplog):
     config = {"config": {"model_provider": "openai", "cli_auth_credentials_store": "ephemeral"}, "layers": []}
     if fault == "custom":
@@ -308,23 +336,53 @@ def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thr
     def rpc(method, params, *, request_id):
         seen.append(method)
         if method == "account/read":
+            if request_id == 42 and fault == "confirmation":
+                raise RuntimeError("sensitive provider detail")
             return {"account": {"type": "chatgpt"} if fault == "logged_in" or request_id == 42 else None}
         if method == "account/login/start":
             if fault == "rpc":
                 raise RuntimeError("sensitive provider detail")
             return {"type": "chatgptAuthTokens"}
         if method == "model/list":
+            if fault == "list":
+                raise RuntimeError("sensitive provider detail")
             return {"data": [] if fault == "missing" else [{"id": "example", "supportedReasoningEfforts": []}]}
         pytest.fail("unqualified invocation")
 
     session = SimpleNamespace(_request=rpc, _runtime_error=ValueError)
-    with pytest.raises(CodexChatAgentError, match="subscription"):
-        pins.authenticate(session, SimpleNamespace(read=lambda: {}), config, "example", "high")
+
+    def read():
+        if fault == "read":
+            raise RuntimeError("sensitive provider detail")
+        return {}
+
+    with pytest.raises(CodexChatAgentError, match="subscription") as failure:
+        pins.authenticate(session, SimpleNamespace(read=read), config, "example", "high")
+    assert failure.value.error_code == "model_auth_unavailable" and failure.value.gate is None
+    assert "sensitive provider detail" not in str(failure.value) + caplog.text
+    reason = {
+        "logged_in": "initial account", "read": "read the selected subscription", "rpc": "log in",
+        "confirmation": "confirm the account", "list": "read the model catalog",
+        "missing": "selected model", "effort": "reasoning effort",
+    }.get(fault, "configuration")
+    assert reason in str(failure.value)
     if fault == "rpc":
         assert caplog.messages == ["Managed subscription preparation failed stage=login"]
-        assert "sensitive provider detail" not in caplog.text
+    elif fault in ("confirmation", "list"):
+        assert seen[-1] == ("account/read" if fault == "confirmation" else "model/list")
     elif fault not in ("missing", "effort"):
         assert "account/login/start" not in seen
+
+
+def test_subscription_catalog_distinguishes_invalid_data_and_checks_all_matching_entries():
+    with pytest.raises(CodexChatAgentError, match="invalid model catalog") as failure:
+        pins.require_available({"data": "private-detail"}, "example", "high")
+    assert failure.value.error_code == "model_auth_unavailable"
+    assert "private-detail" not in str(failure.value)
+    pins.require_available({"data": [
+        {"model": "example", "supportedReasoningEfforts": []},
+        {"id": "example", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
+    ]}, "example", "high")
 
 
 @pytest.mark.parametrize("fault", ["failed", "timed out", "persistent", "wrong_type", "login",
@@ -368,6 +426,10 @@ def test_only_read_back_a_transient_subscription_route(fault, monkeypatch, caplo
         with pytest.raises(CodexChatAgentError) as failure:
             pins.authenticate(*args)
         assert failure.value.error_code == "model_auth_unavailable"
+        if fault in ("persistent", "wrong_type"):
+            assert "rechecking workspace routing" in str(failure.value)
+            assert caplog.messages[-1] == "Managed subscription preparation failed stage=account_route_recheck"
+        assert "private-provider-detail" not in str(failure.value)
         assert "model/list" not in calls
         assert len(calls) == {"before_login": 1, "login": 2, "persistent": 4, "wrong_type": 4}.get(fault, 3)
     assert "private-provider-detail" not in caplog.text

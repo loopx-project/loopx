@@ -6,6 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .qualification_profiles import LARK_MARKDOWN_RECOVERY_PATHS
+
 
 QUALITY_SURFACE_CATALOG_SCHEMA_VERSION = "quality_surface_catalog_v0"
 QUALITY_SURFACE_AUDIT_SCHEMA_VERSION = "quality_surface_catalog_audit_v0"
@@ -378,6 +380,36 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "surface_id": "lark-private-reply",
+        "title": "Lark private quote and thread scope",
+        "risk": "high",
+        "canary_profile_id": "lark-private-reply",
+        "owner_paths": [
+            "loopx/extensions/lark/event_collector_runtime.py",
+            "loopx/extensions/lark/private_source_verification.py",
+            "loopx/extensions/lark/private_conversations.py",
+            "loopx/extensions/lark/private_ingress.py",
+            "loopx/control_plane/collaboration/conversation_reply_context.ts",
+        ],
+        "semantic_oracle": {
+            "source_kind": "specification",
+            "refs": ["docs/architecture/rfcs/app-conversation-and-async-inbox-v0.md"],
+            "independence_rationale": (
+                "Only the verified conversation can supply the direct quote and preceding thread history. "
+                "An omitted thread ID permits recovery, while a conflicting ID prevents admission."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered("tests/test_lark_native_reply_context.py", "tests/test_lark_private_conversations.py",
+                                      "tests/control_plane_ts/conversation_reply_context.test.ts"),
+            "durable_smoke": _covered("examples/lark-private-reply-smoke.py"),
+            "catalog_canary": _covered("lark-private-reply"),
+            "host_upgrade": _not_applicable("The source check uses synthetic provider observations."),
+            "model_behavior": _not_applicable("Quote selection precedes inference."),
+            "release_gate": _covered("loopx canary premerge --changed-file tests/test_lark_native_reply_context.py"),
+        },
+    },
+    {
         "surface_id": "lark-goal-channel-human-gate-delivery",
         "title": "Lark Goal Channel human-gate delivery",
         "risk": "high",
@@ -499,6 +531,33 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
                 "turn_same_agent_continuation",
             ),
             "release_gate": _covered("loopx canary premerge --profile peer-agent-runtime"),
+        },
+    },
+    {
+        "surface_id": "lark-markdown-recovery",
+        "title": "Lark multipart report recovery",
+        "risk": "high",
+        "canary_profile_id": "lark-markdown-recovery",
+        "owner_paths": list(LARK_MARKDOWN_RECOVERY_PATHS),
+        "semantic_oracle": {
+            "source_kind": "metamorphic_rule",
+            "refs": ["examples/lark-markdown-recovery-smoke.py"],
+            "independence_rationale": (
+                "Interrupting readback must preserve the original report in order, "
+                "without duplicate writes or completion while the prefix is unverifiable."
+            ),
+        },
+        "layers": {
+            "unit_contract": _covered(
+                "tests/extensions/test_lark_rich_parts.py",
+                "tests/test_managed_session_report_lark_delivery.py",
+                "tests/control_plane_ts/loopx_lark_package.test.ts",
+            ),
+            "durable_smoke": _covered("examples/lark-markdown-recovery-smoke.py"),
+            "catalog_canary": _covered("lark-markdown-recovery"),
+            "host_upgrade": _not_applicable("Uses the existing delivery journal without migration."),
+            "model_behavior": _not_applicable("Report bytes and provider responses are fixed inputs."),
+            "release_gate": _covered("loopx canary premerge --profile lark-markdown-recovery"),
         },
     },
 )

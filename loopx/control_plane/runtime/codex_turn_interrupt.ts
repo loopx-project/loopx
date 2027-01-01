@@ -11,8 +11,7 @@
  *
  * Message content, local paths, and thread identifiers are never returned.
  */
-import {open, realpath} from "node:fs/promises";
-import {isAbsolute, relative} from "node:path";
+import {observeCodexRollout} from "./codex_rollout.ts";
 
 export type CodexHeartbeatInterruptObservation =
   | {
@@ -30,9 +29,6 @@ export type CodexHeartbeatInterruptObservation =
     status: "unavailable";
     reason: string;
   };
-
-const MAX_HEADER_BYTES = 2 * 1024 * 1024;
-const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
 const unavailable = (reason: string): CodexHeartbeatInterruptObservation => ({
   status: "unavailable",
@@ -159,58 +155,5 @@ export function classifyCodexHeartbeatInterruptLines(
 export async function readCodexHeartbeatInterruptObservation(
   params: Record<string, unknown>,
 ): Promise<CodexHeartbeatInterruptObservation> {
-  const {home, path, thread_id: thread} = params;
-  if (typeof home !== "string" || typeof path !== "string" || typeof thread !== "string" || !thread) {
-    return unavailable("session_not_bound");
-  }
-  try {
-    const root = await realpath(home);
-    const source = await realpath(path);
-    const child = relative(root, source);
-    if (
-      !child
-      || child === ".."
-      || child.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`)
-      || isAbsolute(child)
-    ) {
-      return unavailable("source_outside_home");
-    }
-    const file = await open(source, "r");
-    try {
-      const start = await file.stat();
-      const header = Buffer.alloc(Math.min(start.size, MAX_HEADER_BYTES));
-      const read = await file.read(header, 0, header.length, 0);
-      const opening = header.subarray(0, read.bytesRead);
-      const lf = opening.indexOf(10);
-      if (lf < 0) return unavailable("session_header_incomplete_or_oversized");
-      const meta: unknown = JSON.parse(opening.subarray(0, lf).toString("utf8"));
-      if (
-        !isRecord(meta)
-        || meta.type !== "session_meta"
-        || !isRecord(meta.payload)
-        || (meta.payload.id ?? meta.payload.session_id) !== thread
-      ) {
-        return unavailable("session_identity_mismatch");
-      }
-      const offset = Math.max(0, start.size - MAX_TAIL_BYTES);
-      const tail = Buffer.alloc(start.size - offset);
-      const count = await file.read(tail, 0, tail.length, offset);
-      if (count.bytesRead !== tail.length) return unavailable("source_changed_during_read");
-      const lines = tail.toString("utf8").split("\n");
-      // Discard an empty trailing element after the final newline, or a line
-      // currently being appended by the host without a newline yet.
-      lines.pop();
-      if (offset > 0) lines.shift();
-      const observation = classifyCodexHeartbeatInterruptLines(lines);
-      const end = await file.stat();
-      if (end.ino !== start.ino || end.size < start.size) {
-        return unavailable("source_changed_during_read");
-      }
-      return observation;
-    } finally {
-      await file.close();
-    }
-  } catch {
-    return unavailable("host_record_unavailable");
-  }
+  return observeCodexRollout(params, classifyCodexHeartbeatInterruptLines);
 }

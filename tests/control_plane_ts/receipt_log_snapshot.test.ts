@@ -586,3 +586,78 @@ for (const kind of ["symlink", "dangling", "hard link", "directory"]) {
     });
   });
 }
+
+test("damaged member recovery requires post-value delimiters and preserves JSON whitespace", async () => {
+  await fixture(async (path) => {
+    const keys = ["agent_id", "event_kind", "goal_id", "run_id", "schema_version"];
+    // 1. Stray inner quote in a value must mark the member unreadable + row ambiguous,
+    //    never emitting the truncated prefix as an intact identity.
+    await writeFile(path,
+      '{"agent_id":"agent"x","event_kind":"quota_should_run","goal_id":"g",' +
+      '"run_id":"turn-2","schema_version":"v0"}\n');
+    const strayAgent = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.equal(Object.hasOwn(Object.fromEntries(strayAgent.members), "agent_id"), false);
+    assert.deepEqual(strayAgent.unreadable, ["agent_id"]);
+    assert.equal(strayAgent.ambiguous, true);
+
+    await writeFile(path,
+      '{"agent_id":"a","event_kind":"quota_should_run","goal_id":"g",' +
+      '"run_id":"turn-1"next","schema_version":"v0"}\n');
+    const strayRun = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.deepEqual(Object.fromEntries(strayRun.members), {
+      agent_id: "a",
+      event_kind: "quota_should_run",
+      goal_id: "g",
+    });
+    assert.deepEqual(strayRun.unreadable, ["run_id"]);
+    assert.equal(strayRun.ambiguous, true);
+
+    // 2. Corrupted scalar literal/number or damaged separator byte after a value
+    //    must be rejected into unreadable instead of accepted as a valid value.
+    await writeFile(path, Buffer.concat([
+      Buffer.from('{"agent_id":"agent-a"'),
+      Buffer.from([0xff]),
+      Buffer.from('"goal_id":nullx,"run_id":123abc,"schema_version":"v0"}\n'),
+    ]));
+    const badDelims = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.deepEqual(Object.fromEntries(badDelims.members), { schema_version: "v0" });
+    assert.deepEqual(
+      [...badDelims.unreadable].sort(),
+      ["agent_id", "goal_id", "run_id"],
+    );
+
+    // 3. Truncated trailing scalar without closing `}` or `,` is unreadable.
+    await writeFile(path, '{"goal_id":"g","run_id":123\n');
+    const truncated = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.deepEqual(Object.fromEntries(truncated.members), { goal_id: "g" });
+    assert.deepEqual(truncated.unreadable, ["run_id"]);
+    assert.equal(truncated.ambiguous, true);
+
+    // 4. Phase-shifted stray quotes in display fields must mark the row ambiguous
+    //    so a skipped identity member cannot be mistaken for absent.
+    await writeFile(path,
+      '{"agent_id":"a","event_kind":"quota_should_run","goal_id":"g",' +
+      '"schema_version":"v0","note":"foo"bar","run_id":"turn-2","summary":"x"y"}\n');
+    const phaseShifted = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.equal(phaseShifted.ambiguous, true);
+
+    // 5. Python json.dumps default spacing (`": "`, `", "`) must preserve key/value
+    //    context across damaged UTF-8 bytes inside non-identity fields.
+    await writeFile(path, Buffer.concat([
+      Buffer.from('{"agent_id": "a", "note": "'),
+      Buffer.from([0xff]),
+      Buffer.from('", "details": {"run_id": "nested"}, "event_kind": "quota_should_run", ' +
+        '"goal_id": "g", "schema_version": "v0"}\n'),
+    ]));
+    const spacedAudit = (await read(path, "v0", keys))!.malformedLines[0];
+    assert.deepEqual(Object.fromEntries(spacedAudit.members), {
+      agent_id: "a",
+      event_kind: "quota_should_run",
+      goal_id: "g",
+      schema_version: "v0",
+    });
+    assert.deepEqual(spacedAudit.unreadable, []);
+    assert.equal(spacedAudit.lostKeyName, false);
+    assert.equal(spacedAudit.ambiguous, false);
+  });
+});

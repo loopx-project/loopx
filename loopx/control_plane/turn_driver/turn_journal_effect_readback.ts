@@ -45,15 +45,26 @@ export function matchesOriginalTask(
   return request.todo_id === todo || (request.todo_id === null && automatic !== true);
 }
 
+function pendingHostStart(observation: JsonObject, invoked: false | null): boolean {
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && isDeepStrictEqual(observation.completed_phases, [])
+    && object(observation.recovery_decision).resume_from === "host_execute"
+    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: invoked, state_written: false,
+      quota_spent: false, scheduler_acknowledged: false});
+}
+
 /** An unresolved first launch cannot by itself authorize another execution. */
 export function unresolvedHostStart(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
-  return observation.journal_status === "in_progress" && observation.journal_consistent === true
-    && isDeepStrictEqual(observation.completed_phases, [])
-    && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
-    && decision.resume_from === "host_execute" && decision.can_continue === false && decision.reinvoke_host === false
-    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: null, state_written: false,
-      quota_spent: false, scheduler_acknowledged: false});
+  return pendingHostStart(observation, null) && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
+    && decision.can_continue === false && decision.reinvoke_host === false;
+}
+
+/** The journal explicitly permits execution before the first host attempt. */
+export function unstartedHost(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return pendingHostStart(observation, false) && decision.action === "continue" && decision.reason === "resume_in_progress"
+    && decision.can_continue === true && decision.reinvoke_host === true;
 }
 
 export function reachedWriteback(observation: JsonObject): boolean {
@@ -75,6 +86,16 @@ function beforePreparation(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
   return observation.journal_status === "in_progress" && decision.action === "continue"
     && decision.can_continue === true && decision.reason === "resume_in_progress";
+}
+
+export function beforeValidation(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return beforePreparation(observation) && observation.journal_consistent === true
+    && decision.reinvoke_host === false && decision.resume_from === "validation" && decision.retry_failed === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result"])
+    && isDeepStrictEqual(observation.recorded_effects, {
+      host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false,
+    });
 }
 
 export function beforeWriteback(observation: JsonObject): boolean {
@@ -132,15 +153,26 @@ export function unpreparedWrite(result: JsonObject, inspection: JsonObject, fact
     && inspection.last_recovery === null && facts.writeback_attempt === null;
 }
 
+/** Only a confirmed local start hook can explain a write in an otherwise
+ * unknown invocation. The journal independently proves the remaining phase. */
+export function interruptedInvocationEffects(result: JsonObject): boolean {
+  const hook = turnStartHookMutation(result, true);
+  return hook !== null && isDeepStrictEqual(result.effects, {
+    host_invoked: null, state_written: hook ? true : null, quota_spent: null, scheduler_acknowledged: null,
+  });
+}
+
+export function contendedWriteback(result: JsonObject): boolean {
+  return result.error_code === "lock_acquire_timeout" && preparedWriteback(object(result.journal_observation))
+    && interruptedInvocationEffects(result);
+}
+
 /** Both resuming the original review and considering a changed basis need the
  * same proof that the original validated result has no durable effects. */
 export function pendingReviewWrite(result: JsonObject, inspection: JsonObject, facts: JsonObject, effectId: string): boolean {
   const original = object(result.journal_observation);
   const unprepared = unpreparedWrite(result, inspection, facts);
-  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
-  const contended = result.error_code === "lock_acquire_timeout" && preparedWriteback(original)
-    && preparedWriteback(inspection) && effects.host_invoked === null && effects.quota_spent === null
-    && effects.scheduler_acknowledged === null && hook !== null && effects.state_written === (hook ? true : null);
+  const contended = contendedWriteback(result) && preparedWriteback(inspection);
   return original.scope === "original_turn" && original.status === "observed"
     && interruptedInvocation(result) && !Object.hasOwn(result, "agent_selection")
     && !Object.hasOwn(result, "host_failure") && !Object.hasOwn(result, "scheduler") && (contended || unprepared)

@@ -121,6 +121,31 @@ def _required_validation_case_ids(
     return required
 
 
+def _check_repository_local_cases(
+    blockers: list[str], refs: object, items: list[Mapping[str, Any]],
+) -> None:
+    """Check references in this review. Reviewers assess reproducibility from the commands."""
+    if (not isinstance(refs, list) or not refs
+            or not all(isinstance(ref, str) and ref.strip() == ref and ref for ref in refs)
+            or len(set(refs)) != len(refs)):
+        blockers.append("durable_smoke_value:invalid_repository_local_case_ids")
+        return
+    requested, seen = set(refs), set()
+    for item in items:
+        case = item.get("case_id")
+        if not isinstance(case, str) or case not in requested:
+            continue
+        if case in seen:
+            blockers.append("durable_smoke_value:ambiguous_local_case")
+        seen.add(case)
+        command = item.get("command_or_check")
+        if (item.get("required") is not True or item.get("status") != "passed"
+                or not isinstance(command, str) or not command.strip()):
+            blockers.append("durable_smoke_value:local_case_not_proven")
+    if requested - seen:
+        blockers.append("durable_smoke_value:unknown_local_case")
+
+
 def _check_validation_failures(
     blockers: list[str], items: list[Mapping[str, Any]],
 ) -> None:
@@ -520,8 +545,8 @@ def check_review_result(
         raise ValueError("review result must match exactly one packet PR head")
     if not str(matches[0].get("review_action_kind") or "").strip():
         raise ValueError(
-            "review result cannot execute an inventory-only exact head; regenerate "
-            "the packet with an explicit fresh-audit request"
+            "review result cannot execute an inventory-only exact head. "
+            "Check review_goal on the matching row before requesting another review."
         )
     # Rebuild policy from this installed capability, not caller-supplied plans.
     packet_plan = matches[0].get("review_plan")
@@ -639,6 +664,9 @@ def check_review_result(
             )
             if key == "validation_matrix":
                 _check_validation_failures(blockers, items)
+                smoke = evidence.get("durable_smoke_value")
+                if applicability.get("durable_smoke_value_required") and isinstance(smoke, Mapping):
+                    _check_repository_local_cases(blockers, smoke.get("repository_local_case_ids"), items)
                 if "private_verify_tree_receipts" in row:
                     check_private_verify_tree_receipts(
                         blockers=blockers,

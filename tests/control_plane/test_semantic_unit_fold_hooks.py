@@ -5,7 +5,9 @@ from collections.abc import Mapping
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -212,6 +214,56 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
     assert fold_out2["replayed"] is True
     assert fold_out2["executed"] is False
     assert len(exec_calls) == (0 if already_observed else 1)
+
+    # A delayed old event cannot select its own epoch, even with a full
+    # anchor or a retained receipt after the host switched contexts.
+    old = codex_context._state(ctx_dir)
+    old_anchor = anchor_res["hookSpecificOutput"]["semanticUnitAnchor"]
+    checks = []
+
+    def observe(live, event_pin, anchor_pin, cached, receipt):
+        values = [bool(receipt), receipt.get("replayed", False), receipt.get("executed", False)]
+        outcome = ", ".join(str(v).lower() for v in values)
+        checks.append(f"example : hook {live} {event_pin} {anchor_pin} {str(cached).lower()} "
+                      f"{str(already_observed).lower()} = ({outcome}) := by decide")
+
+    observe(0, "none", "none", False, fold_out1)
+    observe(0, "none", "none", True, fold_out2)
+    for retained in (True, False):
+        cache = old["semantic_unit_folds"] if retained else {}
+        codex_context._save(ctx_dir, {**old, "context_epoch": "next-epoch",
+                                      "semantic_unit_anchors": {}, "semantic_unit_folds": cache})
+        for pins, event_pin, anchor_pin in (
+            ({"context_epoch": old["context_epoch"]}, "(some 0)", "none"),
+            ({"anchor": old_anchor}, "none", "(some 0)"),
+            ({"context_epoch": old["context_epoch"], "anchor": old_anchor}, "(some 0)", "(some 0)"),
+        ):
+            stale = {**fold_event["semantic_unit_fold"], **pins}
+            delayed = codex_context.codex_context_hook(str(ctx_dir), {**fold_event, "semantic_unit_fold": stale})
+            output = delayed.get("hookSpecificOutput", {})
+            assert "semanticUnitFold" not in output
+            assert "NEXT_OBS=ready" not in str(delayed)
+            assert codex_context._state(ctx_dir).get("semantic_unit_folds", {}) == cache
+            assert len(exec_calls) == (0 if already_observed else 1)
+            observe(1, event_pin, anchor_pin, retained, output.get("semanticUnitFold", {}))
+
+    fresh_anchor = record_semantic_unit_anchor(
+        todo_id="todo_hook_1", turn_instance_id="turn_hook_1", anchor_step_index=2,
+        anchor_surface_seq=5, prefix_digest=prefix_digest, context_epoch="next-epoch",
+    )
+    fresh = {**fold_event["semantic_unit_fold"], "context_epoch": "next-epoch", "anchor": fresh_anchor}
+    for replay in (False, True):
+        result = codex_context.codex_context_hook(str(ctx_dir), {**fold_event, "semantic_unit_fold": fresh})
+        receipt = result["hookSpecificOutput"]["semanticUnitFold"]
+        assert receipt["context_epoch"] == "next-epoch" and receipt["replayed"] is replay
+        assert receipt["operator"] == "FoldToReceipt"
+        assert len(exec_calls) == (0 if already_observed else 2)
+        observe(1, "(some 1)", "(some 1)", replay, receipt)
+
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        model = (Path(__file__).resolve().parents[2] / "regression" / "FoldParity.lean").read_text()
+        subprocess.run(["lean", "-DwarningAsError=true", "--stdin"], check=True, text=True, timeout=60,
+                       input="\n".join([model, "open FoldParity", *checks]))
 
 
 @pytest.mark.parametrize(
@@ -1030,7 +1082,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     assert seen4[0]["exploratory_context"] == unbound_dict
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_providers(
     tmp_path: Path, provider: str,
 ) -> None:
@@ -1042,7 +1094,10 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
     shared_parent_prefix = {"goal_policy": "constrain replacement to covered span", "repo": "loopx"}
     bloat_suffix = "verbose exploratory grep output for todo_fixture0001 " * 260
     covered_a1 = {"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}
-    turn1_exp = [covered_a1]
+    prior = {"todo_id": "todo_fixture0001", "replaced_by_semantic_unit_fold": True,
+             "completion_receipt_id": "earlier"}
+    ancestor = {"output": "Acceptance evidence v1"}
+    turn1_exp = [prior, ancestor, covered_a1]
 
     seen1: list[dict] = []
     cb1 = _completion_callbacks("todo_fixture0001", seen1, result_kind="validated_completion")
@@ -1117,16 +1172,23 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
         assert "covered_exploratory_digests" not in codex_cli_prompt(seen[0])
         return seen[0]
 
+    # An earlier receipt for A must not hide later evidence before the raw A span.
+    drifted = [prior, {"output": "Acceptance evidence v2"}, covered_a1, todo2_item]
+    kept = _run_case("turn-covered-2a", drifted)
+    assert kept["semantic_unit_fold"]["fallback_reason"] == "prefix_digest_mismatch"
+    assert kept["exploratory_context"] == drifted
+
     # 1. Rewritten A item: digest mismatches Turn 1 snapshot -> KeepRaw preserves rewritten A, B, unbound verbatim.
-    req_rewritten = _run_case("turn-covered-2b", [rewritten_a_item, todo2_item, unbound_item])
+    req_rewritten = _run_case("turn-covered-2b", [prior, ancestor, rewritten_a_item, todo2_item, unbound_item])
     assert req_rewritten["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert req_rewritten["semantic_unit_fold"]["fallback_reason"] == "source_digest_mismatch"
-    assert req_rewritten["exploratory_context"] == [rewritten_a_item, todo2_item, unbound_item]
+    assert req_rewritten["exploratory_context"] == [prior, ancestor, rewritten_a_item, todo2_item, unbound_item]
 
     # 2. Covered A1 intact + post-settlement late A2 + B + unbound -> replaces ONLY covered A1; preserves late_a_item, B, unbound!
-    req_covered_plus_late = _run_case("turn-covered-2c", [covered_a1, late_a_item, todo2_item, unbound_item])
+    req_covered_plus_late = _run_case("turn-covered-2c", [*turn1_exp, late_a_item, todo2_item, unbound_item])
     assert req_covered_plus_late["semantic_unit_fold"]["operator"] == "FoldToReceipt"
     delivered_plus_late = req_covered_plus_late["exploratory_context"]
+    assert delivered_plus_late[:2] == [prior, ancestor]
     assert late_a_item in delivered_plus_late
     assert todo2_item in delivered_plus_late
     assert unbound_item in delivered_plus_late
@@ -3826,3 +3888,50 @@ def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: 
         assert prompts[-1] == "input 2"
         if effect in {"below", "unknown"}:
             assert applied["fallback_reason"] == "context_below_high_watermark"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_next_fold_carries_pending_obligations_from_delivered_receipt(tmp_path: Path, provider: str) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    todo = "todo_fixture0001"
+    trace = []
+    for index in range(3):
+        if index:
+            previous = todo
+            todo = str(add_goal_todo(
+                registry_path=registry, runtime_root_arg=str(runtime), goal_id=goal_id,
+                role="agent", text=f"Verify continuation {index}", priority="P1",
+            )["todo"]["todo_id"])
+            complete_goal_todo(
+                registry_path=registry, runtime_root_arg=str(runtime), goal_id=goal_id,
+                todo_id=previous, agent_id="codex-fixture", evidence=f"Finished stage {index}",
+            )
+        seen: list[dict] = []
+        trace.append({"todo_id": todo, "output": "verbose evidence " * 1000})
+        result = run_loopx_turn_once(
+            _plan_turn(route, f"carry-{index}", todo_id=todo),
+            project=project, runtime_root=runtime, goal_id=goal_id, timeout_seconds=10.0, execute=True,
+            semantic_unit_fold={
+                "enabled": True, "todo_id": todo, "context_epoch": "carry",
+                "parent_prefix": "unchanged", "exploratory_context": trace,
+                "baseline_text": "verbose evidence " * 1000,
+                "open_obligations": [f"pending-check-{index}"],
+                "failure_facts": [f"failure-{index}"],
+            },
+            **_completion_callbacks(todo, seen, result_kind="validated_completion" if index < 2 else "validated_progress"),
+        )
+        assert result["ok"] is True
+        if index:
+            assert seen[0]["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+            prompt = codex_cli_prompt(seen[0])
+            for prior in range(index):
+                assert f"pending-check-{prior}" in prompt
+                assert f"failure-{prior}" in prompt
+        if index < 2:
+            assert result["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+            fold = result["semantic_unit_fold"]
+            assert fold["preserved_open_obligations"] == [f"pending-check-{n}" for n in range(index + 1)]
+            assert fold["preserved_failure_facts"] == [f"failure-{n}" for n in range(index + 1)]
+        trace = [trace[-1]]

@@ -895,6 +895,7 @@ def _host_result_stage(
     persist_journal: JournalPersist,
     effects: dict[str, bool],
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -929,6 +930,10 @@ def _host_result_stage(
         # reservation. Confirmation failure stops before the host starts.
         if confirm_start is not None:
             confirm_start()
+        # A new Turn cannot discover an uncertain attempt by key alone.
+        # Publish the durable journal locator before handing work to the host.
+        if bind_dispatch is not None:
+            bind_dispatch()
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
@@ -1645,6 +1650,7 @@ def run_loopx_turn_once(
     defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     confirm_start: Callable[[], None] | None = None,
+    bind_dispatch: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
@@ -1701,16 +1707,7 @@ def run_loopx_turn_once(
             _write_journal(journal_path, snapshot)
             return
         try:
-            with goal_admission.source_journal_admission(
-                runtime_root=runtime_root,
-            ) as source_admission:
-                if source_admission is None:
-                    raise RuntimeError("source journal admission was not produced")
-                _write_journal(
-                    journal_path,
-                    snapshot,
-                    source_admission=source_admission,
-                )
+            _write_journal(journal_path, snapshot, goal_admission=goal_admission)
         except EffectRuntimeConflict as exc:
             if exc.diagnostic_code in {
                 "goal_not_registered",
@@ -1910,6 +1907,7 @@ def run_loopx_turn_once(
             persist_journal=persist_journal,
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
+            bind_dispatch=bind_dispatch,
             host_launch_guard=host_launch_guard,
             capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(

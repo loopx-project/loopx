@@ -8,6 +8,7 @@ import {
   CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
   CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA,
   planChatTurnAcceptance,
+  queuedAutomaticBinding,
 } from "../turn_driver/chat_turn_acceptance.ts";
 import {
   expireTurnIfDueUnlocked,
@@ -542,6 +543,8 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         session_mode: session.session_mode ?? null,
         adapter_kind: session.adapter_kind ?? null,
         managed_member: Boolean(session.managed_agent_id),
+        automatic_binding: automaticContinuation === true && loopxRequest !== null
+          && queuedAutomaticBinding(session, turn, loopxRequest),
         background_watch: isRecord(session.steward_background_context)
           && session.steward_background_context.kind === "bound_steward"
           && loopxRequest?.operation === "native_turn" && loopxRequest.work_kind === "monitor"
@@ -658,6 +661,11 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         delta_count: 0,
         sse_reconnect_count: 0,
         ...(loopxExecution ? { loopx_execution: true, loopx_request: loopxRequest } : {}),
+        // Bind automatic recovery to the thread observed under the Session lock.
+        // This private observation is not part of the idempotent request.
+        ...(loopxExecution && origin === "native_loopx" && automaticContinuation === true && session?.upstream_thread_id
+          ? { _managed_source_thread_id: session.upstream_thread_id }
+          : {}),
         ...(loopxExecution && managedWakeId ? { _managed_wake_id: managedWakeId } : {}),
         ...(loopxExecution && automaticContinuation !== null
           ? { _automatic_continuation: automaticContinuation }

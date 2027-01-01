@@ -54,6 +54,85 @@ from .launchd_watchdog import (
     build_antigravity_launchd_plist as build_antigravity_launchd_plist,
     install_launchd as install_launchd,
 )
+from .thread_activity import (
+    _TRANSCRIPT_TAIL_BYTES,
+    _is_non_symlink_file,
+    _read_tail_lines,
+    _safe_conversation_dir,
+)
+
+DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES = 12 * 1024 * 1024
+_AGY_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_AGY_STREAM_TIMEOUT_MARKERS = ("stream idle timeout", "context deadline exceeded")
+
+
+def _agy_oar_max_transcript_bytes() -> int:
+    raw = os.environ.get("LOOPX_AGY_MAX_TRANSCRIPT_BYTES")
+    if raw is not None and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+    return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+
+
+def agy_transcript(thread_id: str) -> tuple[Path, int, int] | None:
+    """Use the CLI brain only. A desktop conversation is not OAR session evidence."""
+    max_bytes = _agy_oar_max_transcript_bytes()
+    if max_bytes <= 0:
+        return None
+    brain_root_raw = os.environ.get("LOOPX_AGY_BRAIN_ROOT")
+    brain_root = (
+        Path(brain_root_raw).expanduser()
+        if brain_root_raw and brain_root_raw.strip()
+        else Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    )
+    directory = _safe_conversation_dir(brain_root, thread_id)
+    if directory is None or not _AGY_THREAD_ID_RE.fullmatch(thread_id):
+        return None
+    transcript = directory / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        if not _is_non_symlink_file(transcript) or not transcript.resolve().is_relative_to(directory):
+            return None
+        size = transcript.stat().st_size
+    except (OSError, RuntimeError):
+        return None
+    if not size:
+        return None
+    return transcript, size, max_bytes
+
+
+def terminal_stream_error(transcript: Path) -> tuple[bool, tuple[datetime, ...]]:
+    """Keep provider events local. A later reply, tool, new input or torn tail supersedes an error."""
+    _, lines = _read_tail_lines(transcript, root=transcript.parents[2], max_bytes=_TRANSCRIPT_TAIL_BYTES)
+    times: list[datetime] = []
+    try:
+        # A recovered retry is not a failed request. Inspect only the terminal
+        # pair of each prompt, never user text or command output.
+        records = (json.loads(line) for line in reversed(lines))
+        for index in range(2):
+            for _ in range(2):
+                event = next(records)
+                if not isinstance(event, dict):
+                    return False, ()
+                error = event.get("error")
+                if not times and isinstance(error, str) and any(m in error.lower() for m in _AGY_STREAM_TIMEOUT_MARKERS):
+                    return True, ()
+                if (event.get("type") != "ERROR_MESSAGE" or event.get("source") != "SYSTEM"
+                        or event.get("status") != "DONE" or not isinstance(error, str)
+                        or not error.endswith(": EOF") or not error.startswith("API error (attempt ")):
+                    return False, ()
+                at = datetime.fromisoformat(str(event.get("created_at")).replace("Z", "+00:00"))
+                if at.tzinfo is None or (times and times[-1] <= at):
+                    return False, ()
+                times.append(at)
+            if not index:
+                next(e for e in records if isinstance(e, dict) and e.get("type") == "USER_INPUT"
+                     and e.get("source") == "USER_EXPLICIT")
+    except (ValueError, RecursionError, StopIteration):
+        return False, ()
+    return False, tuple(times)
+
 
 DEFAULT_STALL_COOLDOWN_SECONDS = MIN_STALL_COOLDOWN_SECONDS
 MIN_INBOX_WAKE_COOLDOWN_SECONDS = 60

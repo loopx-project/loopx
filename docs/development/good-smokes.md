@@ -1,41 +1,51 @@
 # What Counts As A Good Smoke / 什么是好的 Smoke
 
-A smoke is a thin, executable proof that a shipped public path still honors a
-durable invariant. It is not a substitute for a unit test, a snapshot of every
-field, or an archive of one successful run.
+Start with the failure a contributor should be able to reproduce. A smoke
+earns its place when crossing a shipped boundary catches a failure that the
+existing checks miss. First try the nearest suite with a known regression or
+a deliberate change to the rule. If it catches the fault, cite that case.
 
-Smoke 是对已交付公开路径的一次轻量、可执行验证，用来证明该路径仍遵守稳定不变量。
-它不能替代单元测试，也不应成为所有字段的快照或某次成功运行的档案。
+先说清贡献者应该能复现哪个故障。用历史回归或故意改错的规则试跑最近的测试。
+已有用例能检出就引用它。只有经过实际交付入口才能发现新的故障时，才补一条 smoke。
 
 ## Start With The Contract / 从合同开始
 
-Keep a smoke when it protects at least one of these surfaces:
+Choose where to keep each piece of evidence before adding files. These are
+[VerifyTree distribution tiers](../../tests/verify_tree/README.md).
+They describe who can reproduce a check. Select its CI cadence separately.
 
-- shipped CLI or cross-module runtime behavior;
-- a reusable public contract;
-- a public/private or authority boundary;
-- a regression that previously stranded automation; or
-- a representative end-to-end fixture that smaller tests cannot cover.
+动手前先确定证据放在哪里。[VerifyTree 分发层级](../../tests/verify_tree/README.md)
+决定谁能复现检查。运行频率取决于风险和成本。
 
-只有当 smoke 至少保护以下一种表面时，才值得长期保留：已交付的 CLI 或跨模块运行时
-行为、可复用的公开合同、公开/私有或权限边界、曾让自动化卡住的回归，或小型测试无法
-覆盖的代表性端到端 fixture。
+| Evidence / 证据 | Home / 归属 | Decision / 取舍 |
+| --- | --- | --- |
+| Public L0/L1 / 公开验证 | Existing unit or integration suite, [public tree](../../tests/verify_tree/) or shipped example / 现有测试、公开验证树或交付示例 | Keep the smallest independent check of the contract and its material counterexample. A clean checkout must suffice. / 公开检出即可验证关键行为和反例，优先复用现有入口。 |
+| Private L2 / 深度验证 | External pack / 外部验证包 | Extend the same invariant across actors, fault orders, long histories or backend combinations. Keep public coverage of each distinct public guarantee. / 在私仓扩展多席、故障顺序、长历史和后端组合。每项独有的公开保证都要保留公开验证。 |
+| Held-out L3 / 留出评测 | Private evaluator / 私有评测 | Return only the approved opaque attestation. Keep cases, names, expected answers and traces private. / 只返回允许公开的摘要回执，保留用例、名称、答案和轨迹在私仓。 |
+| One-off comparison / 一次性对照 | PR evidence / PR 证据 | Report a safe command, revision, observation and limits. Discard temporary instrumentation. / 记录可公开的命令、版本、观测与局限，移除临时探针。 |
 
-Write the invariant before writing the script. If the rule is pure, put its
-decision table and invalid cases in `tests/`; add a smoke only when crossing the
-real CLI, serialization, state, or process boundary provides additional
-evidence. Keep one-off PR verification probes (such as before/after cold-import
-counts or single-PR timing checks) in PR evidence rather than committing a new
-permanent test file; when a permanent boundary guard is needed, extend a shared
-harness with exact behavioral or identity assertions instead of copy-pasted
-subprocess runners, shallow `callable()` checks, or brittle internal module-count
-caps.
+Use a unit test for a pure rule. A smoke adds value when the CLI, process,
+storage, permission check or serialization can change the answer. Never copy
+a private matrix into public CI. When a private case exposes a public bug,
+derive a small synthetic reproduction with an independent expected result.
 
-先写清不变量，再写脚本。纯规则的决策表和非法状态应放在 `tests/`；只有真实 CLI、
-序列化、状态或进程边界能提供额外证据时，才增加 smoke。一次性 PR 验证探针（如
-前后冷导入计数或单 PR 耗时对比）应留在 PR 证据中，而非沉淀为每 PR 一份的永久
-测试文件；确需长期守护的边界应复用共享测试设施并验证精确行为或绑定身份，避免
-复制子进程执行器、浅层 `callable()` 断言或脆弱内部模块数量上限。
+纯规则用单测。CLI、进程、存储、权限或序列化边界可能改变结果时才值得加 smoke。
+私仓发现公开缺陷时，用合成数据提炼最小复现，依据公开契约独立推导预期。私仓矩阵留在原处。
+
+### Example / 示例
+
+Suppose retrying after a lost reply can charge twice. Start with the public
+[settlement replay case](../../tests/verify_tree/test_nextgen_quota_settlement_tree.py).
+It checks the original operation, the number of recorded debits and the
+replay result. If the amount can also change, add an independent check of
+the amount. Counting rows alone misses a single debit for twice the amount.
+Keep that distinct counterexample public. Put combinations of worker restarts, competing
+writers and injected faults in L2 if they exercise the same guarantee.
+
+例如，回执丢失后重试可能重复扣额。公开的结算重放用例会核对原操作、扣额记录数
+和重放结果。如果扣额数量也可能改变，就要独立核对数量。只数记录会漏掉一次扣了双倍的情况。
+这个独立反例也应留在公仓。同一保证下的进程
+重启、并发写入和故障注入组合放入 L2。
 
 ## Review Checklist / 审阅清单
 
@@ -99,44 +109,38 @@ setup，但不要因此合并不同的语义断言。去掉 smoke 调用另一�
 个合同只运行一次且仍可独立选择，最后重跑聚焦入口以及 fleet/catalog 检查，确认清单
 没有覆盖缺口。
 
-The repository's smoke-fleet health work in
-[#2259](https://github.com/huangruiteng/loopx/pull/2259) established the
-review-candidate rule. The scheduler cleanup in
-[#2265](https://github.com/huangruiteng/loopx/pull/2265) removed nested
-execution while retaining separate qualification profiles. The todo cleanup in
-[#2115](https://github.com/huangruiteng/loopx/pull/2115) shows the complementary
-pattern: share harness plumbing while preserving each smoke's contract.
+Before moving deep coverage, demonstrate the replacement on the same revision
+with a passing case and a fault it detects. Rerun the public contract without
+the pack. Keep the old check until its unique assertions, callers and cadence
+are accounted for. Preserve independent positive and negative coverage of
+authorization, privacy, spend, persistence, concurrency and irreversible effects.
+A slow test or large file is a reason to measure, never a deletion criterion.
 
-仓库中的 smoke-fleet health 工作 [#2259](https://github.com/huangruiteng/loopx/pull/2259)
-确立了“只生成审阅候选”的规则；scheduler 清理 [#2265](https://github.com/huangruiteng/loopx/pull/2265)
-移除了嵌套执行，同时保留独立 qualification profile；todo 清理
-[#2115](https://github.com/huangruiteng/loopx/pull/2115) 展示了互补做法：共享 harness
-基础设施，但保留每个 smoke 的合同。
+迁移深度验证前，在同一版本上验证替代用例能通过正常行为并检出故障，再卸下私仓依赖
+复验公开契约。原检查独有的断言、调用方和运行频率都有着落后才删除。保留权限、隐私、
+扣额、持久化、并发和不可逆操作的独立正反例。耗时和文件大小只用于定位成本。
 
-Do not remove a slow integrated smoke merely because it is slow. First measure
-which phases create the cost and prove that smaller tests cover the same
-end-to-end boundary. Keep the integrated case when it still supplies unique
-evidence.
+## Review evidence / 评审证据
 
-不要仅因 integrated smoke 很慢就删除它。应先测量成本来自哪些阶段，并证明较小测试
-覆盖同一端到端边界；只要它仍提供独有证据，就应保留。
+For test or example changes, set `durable_smoke_value.repository_local_case_ids`
+to the distinct IDs of the decisive checks in `validation_matrix.items`.
+For example, use `["changed_invariant_positive"]` if that row proves the
+boundary. Each ID must resolve once to a required, passed check with a command.
+Reviewers check that the command works from this repository and that the
+oracle distinguishes the bad behavior. The checker verifies the references.
+Reuse the thinning recommendation to explain what stays here and what can move.
 
-When a smoke grows beyond roughly 500 lines, re-check whether it is really one
-test. This is a review prompt, not an automatic deletion or failure threshold.
-Move reusable behavior into its product owner and keep the smoke thin. Large
-integration smokes remain appropriate when smaller tests cannot cover their
-real end-to-end adapter contract.
+测试或示例改动沿用评审验证矩阵。在上述字段引用至少一项可在本仓复现的关键检查。
+每个 ID 只能对应一条必需、已通过且有命令的记录。检查器核对引用关系，评审者核对命令
+的可复现性和检错能力。在已有的精简建议中说明哪些验证保留，哪些适合迁移。
 
-Do not retain one-off smokes whose main purpose is to assert the exact text of
-a dated research note, candidate ranking packet, temporary run review, or
-transitional benchmark decision. Keep that information in the research document
-and cover shared invariants with a data-driven aggregate smoke.
+A contributor without a mount can run the public checks. Record
+`skipped_unmounted_public_contributor` for the private path. A missing,
+mismatched or preflight-only pack supplies no passing evidence. Follow the
+[release gates](testing-and-quality.md) for required private qualification.
 
-Smoke 超过约 500 行时，应重新检查它是否混合了多个测试；这不是自动删除或失败阈值。
-将可复用行为放回产品 owner，使 smoke 保持轻量；较小测试无法覆盖真实端到端 adapter
-合同时，仍可保留大型 integration smoke。不要用一次性 smoke 固化过期研究笔记、候选
-排名、临时运行评估或阶段性 benchmark 决策的精确文案；这些信息留在研究文档，共有
-不变量交给数据驱动的聚合 smoke。
+未挂载私仓的贡献者照常跑公开检查。私仓路径记录为未挂载跳过。缺失、版本不符或
+只做预检的验证包都不能计作通过。正式发布仍须满足[发布门禁](testing-and-quality.md)。
 
 ### Benchmark Boundaries
 
@@ -200,9 +204,9 @@ Benchmark smoke 不得依赖原始任务文本、trajectory、日志、verifier 
 Run the narrowest meaningful checks first, then add risk-based coverage:
 
 ```bash
-python examples/<area>/<focused>-smoke.py
-loopx canary premerge --from-git-diff
-loopx check --scan-path examples/ --scan-path tests/ --scan-path docs/development/
+# Example for the settlement boundary / 结算边界示例
+uv run --extra test python -m pytest -q tests/verify_tree/test_nextgen_quota_settlement_tree.py -k vt_quota_settle_02
+uv run --extra test loopx canary premerge --from-git-diff --git-diff-base origin/main
 git diff --check
 ```
 

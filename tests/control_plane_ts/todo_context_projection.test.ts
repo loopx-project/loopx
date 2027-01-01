@@ -170,6 +170,22 @@ test("default exact detail removes duplicate views without truncating or grantin
   assert.equal((missing.todo_detail_projection as JsonObject).source_complete, false);
 });
 
+test("only an open declared check exposes its trigger on exact reads", () => {
+  const todo = {todo_id: "todo_one", text: "Prepare handoff", status: "open", done: false, archive_state: "active",
+    completion_validation_required: true, completion_validation_sha256: "a".repeat(64)};
+  const detail = (row: JsonObject | null) => projectTodoContextPage({detail_payload: {
+    todo_id_filter: todo.todo_id, matched: row !== null, todos: row ? [row] : [],
+  }}).todo_detail_projection as JsonObject;
+  const expected = detail({...todo, completion_validation_required: false});
+  assert.equal(expected.completion_validation_trigger, undefined);
+  assert.deepEqual(detail(todo), {...expected, completion_validation_trigger: "todo_complete"});
+  assert.equal(detail(null).completion_validation_trigger, undefined);
+  for (const change of [{status: "done"}, {done: true}, {archive_state: "archive"}, {status: "deferred"},
+    {completion_validation_required: "true"}, {completion_validation_sha256: "invalid"}]) {
+    assert.deepEqual(detail({...todo, ...change}), expected);
+  }
+});
+
 test("handoff context is an exclusive read lens with aligned stages", () => {
   assert.throws(() => projectTodoContextPage({handoff_sources: [], list_payload: {}}), /cannot be combined/);
   assert.throws(() => projectTodoContextPage({handoff_sources: [{}], handoff_followups: []}), /cardinality/);

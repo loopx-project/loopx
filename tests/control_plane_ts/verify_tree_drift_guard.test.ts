@@ -88,6 +88,77 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   );
 });
 
+test("kernel plan only executes active system bindings and separates prototypes from parity", () => {
+  const root = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  try {
+    const guard = fileURLToPath(new URL("../../loopx/control_plane/verify_tree/drift_guard.ts", import.meta.url));
+    const plan = () => spawnSync(process.execPath, [guard, "--kernel-plan", "--repo-root", root], {
+      encoding: "utf8", env: { ...process.env, LOOPX_PRIVATE_VERIFY_TREES_DIR: "" },
+    });
+    writeFileSync(path.join(root, "regression/host.py"), "raise AssertionError()");
+    const valid = plan();
+    assert.equal(valid.status, 0, valid.stderr);
+    const steps = JSON.parse(valid.stdout) as { argv: string[]; bindingClass?: string }[];
+    const classes = (path: string) => steps.filter(s => s.argv.includes(path)).map(s => s.bindingClass);
+    assert.deepEqual(classes("regression/LifetimeParity.mjs"), ["spec_prototype"]);
+    assert.deepEqual(classes("regression/RecoveryParity.mjs"), ["production_parity"]);
+    assert.deepEqual(classes("regression.WriterFenceParity"), ["production_parity"]);
+    assert.deepEqual(classes("regression/OperationDeliveryJournalRoute.lean"), ["spec_prototype"]);
+    assert.ok(!valid.stdout.includes("host.py") && !valid.stdout.includes("regression.host"));
+    for (const name of ["Orphan.lean", "OrphanParity.mjs", "OrphanParity.py"]) {
+      const file = path.join(root, "regression", name);
+      writeFileSync(file, "");
+      const invalid = plan();
+      assert.equal(invalid.status, 1);
+      assert.equal(invalid.stdout, "");
+      assert.ok(invalid.stderr.includes("ORPHAN_VERIFY_TREE_TEST") && invalid.stderr.includes(name));
+      rmSync(file);
+    }
+    rmSync(path.join(root, "regression/AcceptanceDeadlines.lean"));
+    const missing = plan();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /MISSING_ACTIVE_FILE/);
+    assert.equal(missing.stdout, "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pending, journey-only, duplicate or disconnected kernel evidence cannot cover a model", () => {
+  const pack = LOOPX_VERIFY_TREE_PACK;
+  const root = buildSyntheticRepoFromPack(pack);
+  const target = "regression/OperationDeliveryJournalRoute.lean"; // also an active journey leaf
+  try {
+    const change = (replace: (leaf: VerifierLeafBinding) => VerifierLeafBinding[]) =>
+      evaluateVerifyTreeDrift({
+        repoRoot: root, env: {},
+        pack: {
+          ...pack,
+          systemInvariants: pack.systemInvariants.map(node => ({
+            ...node, leafBindings: node.leafBindings.flatMap(leaf => leaf.path === target ? replace(leaf) : [leaf]),
+          })),
+        },
+      }).findings.some(f => f.code === "ORPHAN_VERIFY_TREE_TEST" && f.subject === target);
+    assert.ok(change(() => []));
+    assert.ok(change(leaf => [{ ...leaf, lifecycle: "pending_pr_reservation" }]));
+    assert.ok(change(leaf => [leaf, leaf]));
+    assert.ok(change(leaf => [{ ...leaf, kernel: { bindingClass: "production_parity" } }]));
+    const plan = pack.systemInvariants.flatMap(n => n.leafBindings).find(l => l.path === "regression/PlanParity.mjs");
+    assert.deepEqual(plan?.kernel?.models, ["regression/AcceptanceDeadlines.lean", "regression/ReplanObligations.lean"]);
+    const missing = evaluateVerifyTreeDrift({
+      repoRoot: root, env: {},
+      pack: { ...pack, systemInvariants: pack.systemInvariants.map(node => ({
+        ...node, leafBindings: node.leafBindings.filter(leaf => leaf.path !== "regression/ReplanObligations.lean"),
+      })) },
+    });
+    for (const name of ["PlanParity.mjs", "ReplanGuardParity.mjs"]) {
+      assert.ok(missing.findings.some(f => f.subject === "regression/" + name));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("canonical pack binds the 12 active leaves for SYS-4, J01/02/04/05/07/10, and B02", () => {
   const nodesById = new Map(
     [

@@ -1884,13 +1884,20 @@ def _assert_frozen_writeback_rotation(tmp_path, monkeypatch, settings):
     assert second.get("pending_turn_retired_reason") == "frozen_writeback_failed"
     assert not pending.exists()
 
+    # Retiring a stale worker key does not settle the original host effects.
     third = tick()
-    assert third["ok"] is True, third
-    assert third["turn_execution"]["status"] == "committed"
-    assert third["turn_execution"]["effects"]["host_invoked"] is True
     assert third["turn_id"] != first["turn_id"]
-    assert workspace_marker.read_text() == fixture_mod["_marker_value"](2)
-    assert not pending.exists()
+    assert third["ok"] is False, third
+    execution = third["turn_execution"]
+    recovery = execution["unsettled_host_turn_recovery"]
+    assert recovery["repair"] == "resume_prior_turn"
+    assert recovery["prior_turn_instance_id"] == first["turn_id"]
+    assert recovery["binding_id"] == todo_id
+    assert "durable_writeback_receipt" in recovery["missing_receipts"]
+    assert execution["effects"]["host_invoked"] is False
+    assert execution["effects"]["quota_spent"] is False
+    assert workspace_marker.read_text() == fixture_mod["_marker_value"](1)
+    assert json.loads(pending.read_text())["turn_instance_id"] == third["turn_id"]
 
 
 def test_turn_retires_settled_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch):

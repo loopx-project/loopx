@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +60,7 @@ def quota_accounting_admission(
     lock_legacy_index: bool = True,
     handoff_legacy_index: bool = False,
     check_writeback_wait: Callable[[], None] | None = None,
+    validate_legacy_spend: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Iterator[dict[str, Any] | None]:
     """Hold quota's index/source locks until the TypeScript owner adopts them."""
 
@@ -108,8 +109,17 @@ def quota_accounting_admission(
         if not source_profile:
             from ..goals.turn_publication import check_turn_publication
 
-            check_turn_publication(goal_id)
-            yield None
+            with ExitStack() as commit:
+                # Reuse the publisher's selected source and transaction. Bare
+                # previews have no publisher, so lock their registry here.
+                current = check_turn_publication(goal_id, commit=commit if validate_legacy_spend else None)
+                if validate_legacy_spend is not None and registry is not None:
+                    if current is None:
+                        from ..projects.registry_codec import host_registry_snapshot
+
+                        current, _ = commit.enter_context(host_registry_snapshot(registry, operation=operation))
+                    validate_legacy_spend(current)
+                yield None
             return
 
         from ..goals.first_party_host_admission import source_goal_authority

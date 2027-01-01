@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,41 @@ from loopx.capabilities.periodic_report import (  # noqa: E402
     build_periodic_report_run,
     build_periodic_report_trigger_decision,
 )
+from loopx.capabilities.periodic_report.incremental import (  # noqa: E402
+    build_periodic_report_publication_candidate,
+    commit_periodic_report_publication_cursor,
+    read_periodic_report_publication_cursor,
+)
+
+
+def check_publication(root: Path, report: dict[str, Any]) -> None:
+    owner = {"goal_id": "sample-goal", "agent_id": "sample-agent"}
+    candidate = build_periodic_report_publication_candidate(
+        **owner, generation_id=report["run_id"], trigger_receipt=report["trigger_receipt"],
+        facts=[], baseline=None,
+    )
+    assert read_periodic_report_publication_cursor(runtime_root=root, **owner) is None
+
+    def publish(publication_id: str, at: str) -> dict[str, Any]:
+        return commit_periodic_report_publication_cursor(
+            runtime_root=root, candidate=candidate, publication_id=publication_id,
+            delivered_at=at, covered_until=report["period_window"]["end_at"],
+        )
+
+    # Simulate confirmation, a delayed retry and a conflicting delivery for this window.
+    first = publish("delivery:first", "2026-07-20T01:01:00Z")
+    assert read_periodic_report_publication_cursor(runtime_root=root, **owner) == first
+    assert first["publication_id"] == "delivery:first" and first["generation_id"] == report["run_id"]
+    assert first["covered_until"] == "2026-07-20T00:00:00Z"
+    assert first["covered_trigger_ids"] == report["trigger_receipt"]["coalesced_trigger_ids"]
+    assert publish("delivery:first", "2026-07-20T01:02:00Z") == first
+    try:
+        publish("delivery:other", "2026-07-20T01:02:00Z")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a different delivery reused an already published report")
+    assert read_periodic_report_publication_cursor(runtime_root=root, **owner) == first
 
 
 def main() -> None:
@@ -94,6 +131,8 @@ def main() -> None:
     assert payload["run_state"]["status"] == "pending"
     assert payload["trigger_receipt"]["report_kind"] == "milestone_update"
     assert payload["boundary"]["provider_neutral"] is True
+    with TemporaryDirectory() as temporary:
+        check_publication(Path(temporary), payload)
     print(payload["run_id"])
 
 

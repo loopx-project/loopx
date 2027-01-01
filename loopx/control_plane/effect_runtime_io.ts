@@ -481,14 +481,7 @@ async function atomicWriteTextFile(
       await handle.close();
     }
     await rename(temporary, path);
-    if (process.platform !== "win32") {
-      const directoryHandle = await open(directory, "r");
-      try {
-        await directoryHandle.sync();
-      } finally {
-        await directoryHandle.close();
-      }
-    }
+    await syncDirectoryForDurableWrite(directory);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -725,7 +718,7 @@ export function appendJsonLineSync(
   }
 }
 
-async function syncDirectoryForDurableWrite(directory: string): Promise<void> {
+export async function syncDirectoryForDurableWrite(directory: string): Promise<void> {
   if (process.platform === "win32") return;
   const handle = await open(directory, "r");
   try {

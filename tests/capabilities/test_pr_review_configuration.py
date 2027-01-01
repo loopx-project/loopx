@@ -144,7 +144,7 @@ def test_goal_editor_save_clear_and_cli_observe_the_same_policy(
                 *common,
                 "--goal-id",
                 goal_id,
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 "4110@" + "a" * 40,
             ]
         )

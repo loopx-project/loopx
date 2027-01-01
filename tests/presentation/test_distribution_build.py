@@ -296,6 +296,7 @@ def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(check
         plane / "runtime/__init__.py",
         plane / "runtime/file_paths.py",
         plane / "runtime/node_probe.py",
+        plane / "runtime/startup_timing.py",
         plane / "runtime/private_permissions.py",
         plane / "turn_driver/__init__.py",
         plane / "turn_driver/windows_host_job.py",

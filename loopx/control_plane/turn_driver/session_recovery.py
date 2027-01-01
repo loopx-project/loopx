@@ -340,6 +340,7 @@ def prepare_executor_cutover(
     host: str = "", runtime_id: str | None = None, native_session_id: str | None = None,
     prior_transcript_path: str | Path | None = None, has_prior_work: bool | None = None,
     explicit_replan: bool = False, auto_rotation: bool = False, cutover_at: str | None = None,
+    rotation_source: str | None = None, recover_empty: bool = False,
 ) -> AbstractContextManager[dict[str, Any] | None]:
     """Stage the projection before the receiver is published, including managed Chat."""
     return _handoff_update(
@@ -347,7 +348,7 @@ def prepare_executor_cutover(
         executor_id=resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=to_executor),
         source_executor=resolve_turn_executor_id(executor_id=from_executor) if from_executor else "",
         native_session_id=native_session_id, prior_work=has_prior_work, explicit_replan=explicit_replan,
-        auto_rotation=auto_rotation,
+        auto_rotation=auto_rotation, rotation_source=rotation_source, recover_empty=recover_empty,
         prior_transcript_path=str(Path(prior_transcript_path).resolve()) if prior_transcript_path else None,
         cutover_at=cutover_at,
     )
@@ -386,6 +387,19 @@ def observe_turn_executor_activity(
                   for item in (committed_replan or {}).get("triggers") or () if isinstance(item, Mapping)],
     ):
         pass
+
+
+def executor_rotation_allowed(
+    runtime_root: Path, *, goal_id: str, agent_id: str, thread_id: str, require_settled: bool,
+) -> bool:
+    from ..work_items.replan_semantics_codec import project_replan_semantics
+
+    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=agent_id)
+    ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent_id)
+    return project_replan_semantics({
+        "operation": "executor_handoff", "event": "pending", "ledger": ledger,
+        "rotation_source": thread_id, "require_settled": require_settled,
+    })["allowed"] is True
 
 
 def pending_executor_handoff_replan_request(runtime_root: Path, *, goal_id: str, agent_id: str | None, unbound: bool) -> dict[str, str] | None:

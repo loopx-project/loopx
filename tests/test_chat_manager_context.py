@@ -463,6 +463,9 @@ def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer()
 
     for profile in ("restricted", "trusted_owner"):
         objective = manager_agent_objective(profile)
+        assert "brief.repository_delivery" in objective
+        assert "already authorized public GitHub change" in objective
+        assert "advice, read-only, local-only, private, unchanged or unauthorized" in objective
         assert "For dated or coverage-sensitive reports" in objective
         assert "For questions about Goal work, read the relevant Goals' current_todos" in objective
         assert "every Goal within the requested and authorized coverage" in objective
@@ -1139,10 +1142,12 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
         channel_id="manager",
         manager_executor_allocation=allocation,
     )
-    assert starts[-1]["executor_model"] == {
+    expected_model = {
         "model": "gpt-session-model",
+        "model_source": "machine_configuration",
         "reasoning_effort": "max",
     }
+    assert starts[-1]["executor_model"] == expected_model
 
     restarted = runtime()
     monkeypatch.setattr(
@@ -1156,10 +1161,7 @@ def test_manager_restart_uses_the_session_allocation_instead_of_new_defaults(
     )
     restarted._ensure_adapter(session, work_dir=tmp_path, objective="manager")
 
-    assert starts[-1]["executor_model"] == {
-        "model": "gpt-session-model",
-        "reasoning_effort": "max",
-    }
+    assert starts[-1]["executor_model"] == expected_model
 
 
 @pytest.mark.parametrize("previous_context_version", [None, 21])

@@ -1450,6 +1450,15 @@ class ChatSessionLifecycleMixin:
             and (active.get("loopx_request") or {}).get("work_kind") == "report"
             and isinstance((active.get("loopx_request") or {}).get("report_quota_recovery"), dict)
         )
+        # Leave compaction to the host until a proven overflow retry is admitted.
+        overflow_retry = bool(
+            (recovery.get("native_observation") or {}).get("codex_error_info") == "contextWindowExceeded"
+            and manager_runtime is not None and selected_agent == session["agent_id"] == "codex"
+            and session.get("upstream_mode") == "chat" and session.get("steward_context")
+            and not session.get("answer_review") and not session.get("parked_native_working")
+            and active and active_id == accepted_turn_id and active.get("status") == "queued"
+            and not active.get("upstream_turn_id")
+        )
         working_provider = None
         with self.lock:
             current = self.adapters.get(session_id)
@@ -1462,6 +1471,7 @@ class ChatSessionLifecycleMixin:
                 and (not session.get("managed_agent_id")
                      or current.upstream_thread_id == session.get("upstream_thread_id"))
                 and not manager_profile_changed
+                and not overflow_retry
                 and (not session.get("managed_worktree")
                      or getattr(getattr(current, "session", current), "work_dir", None) == work_dir)
                 and not recovery.get("history_review")
@@ -1486,7 +1496,7 @@ class ChatSessionLifecycleMixin:
                     and current.upstream_thread_id == session.get("upstream_thread_id")
                 )
                 if (
-                    recovery.get("history_review") is True
+                    overflow_retry or recovery.get("history_review") is True
                     or recovery.get("read_only_review") and recovery.get("unfinished_work")
                     or may_park_working
                 ) and current.healthcheck():
@@ -1532,7 +1542,7 @@ class ChatSessionLifecycleMixin:
                 and selected_agent == session["agent_id"] == "codex"
                 and session.get("manager_context_version") == MANAGER_CONTEXT_VERSION
                 and session.get("upstream_mode") == "chat" and not manager_profile_changed
-                and not settings_changed and not quota_route and not quota_fallback)
+                and not settings_changed and not quota_route and not quota_fallback and not overflow_retry)
             cold_working = (
                 current is None and answer_fallback and native_account_epoch is not None
                 and session.get("answer_review") is not True and bool(session.get("native_working_checkpoint")))
@@ -1545,7 +1555,7 @@ class ChatSessionLifecycleMixin:
                     and not session.get("answer_review") and not session.get("parked_native_working")):
                 history_restore.resume_working_model(codex_home=selected_codex_home)
             legacy_manager_context = history_restore.manager_migration(
-                refresh=(manager_profile_changed
+                refresh=(overflow_retry or manager_profile_changed
                          or (model_allocation is not None and not refresh_oar_model
                              and history_restore.working_continuation is None)
                          or quota_fallback or answer_fallback))
@@ -1568,7 +1578,11 @@ class ChatSessionLifecycleMixin:
                 if legacy_provider_context or legacy_manager_context or legacy_project_context
                 or selected_agent == "antigravity"
                 or session.get("agent_id") in {"anthropic-api", "openai-api", MANAGED_TURN_HOST} else None)
-            if quota_route and native_history:
+            if overflow_retry:
+                # The original input will be dispatched once by the recovery Turn.
+                stored_messages = [m for m in stored_messages if m.get("turn_id") != recovery["failed_turn_id"]]
+                native_history = history_restore.messages(stored_messages)
+            if (quota_route or overflow_retry) and native_history:
                 recent = rollover_history(native_history)
                 if recent != native_history:
                     background = {row["turn_id"] for row in stored_messages
@@ -1576,7 +1590,8 @@ class ChatSessionLifecycleMixin:
                     if background:
                         recent = rollover_history(history_restore.messages(
                             [row for row in stored_messages if row.get("turn_id") not in background]))
-                    objective += ("\nThe executor changed. Recent visible messages may be abbreviated. "
+                    objective += ("\nThe executor changed. " if quota_route else "\n")
+                    objective += ("Recent visible messages may be abbreviated. "
                                   "Consult the original conversation for missing constraints or choices "
                                   "before acting on an ambiguous reference.")
                 native_history = recent
@@ -1739,11 +1754,12 @@ class ChatSessionLifecycleMixin:
                 history_restore.check()
             rotated_changes: dict[str, Any] = {}
             rotation_cutover: AbstractContextManager[Any] = nullcontext(None)
-            if oar_bloat_rotated and manager_runtime is None:
+            if (oar_bloat_rotated or recovered_empty_oar_resume) and manager_runtime is None:
                 confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
                 if not confirmed or not _fresh_oar_thread(session, confirmed):
                     raise CodexChatAgentError("Expected a fresh provider thread.", error_code="resume_failed", gate=None)
-                rotated_changes = rotated_thread_history_changes(session, confirmed)
+                if oar_bloat_rotated:
+                    rotated_changes = rotated_thread_history_changes(session, confirmed)
                 if session.get("managed_agent_id"):
                     from ..managed_runtime import prepare_core_executor_cutover
 
@@ -1753,7 +1769,7 @@ class ChatSessionLifecycleMixin:
                         receiver={**session, "upstream_thread_id": confirmed},
                         from_executor=str(session.get("agent_id") or selected_agent),
                         to_executor=str(selected_agent),
-                        auto_rotation=True,
+                        auto_rotation=True, recover_empty=recovered_empty_oar_resume,
                     )
             with commit():
                 if quota_route:

@@ -719,79 +719,43 @@ def attach_pr_review_details(
 ) -> bool:
     """Attach complete per-PR details after the lightweight list scan."""
 
+    # Keep failed rows in scan diagnostics, never in lane selection. A valid
+    # detail with incomplete review history has its own read-only retry path.
+    row["source_read_valid"] = False
     detail_fields = DETAIL_FIELDS + (("statusCheckRollup",) if wait_for_ci else ())
+    # Issue comments carry PR-wide routing, distinct from commit-bound reviews.
+    query_fields = detail_fields + (("comments",) if row.get("state") == "OPEN" else ())
     number = str(row.get("number") or "").strip()
     if not number or not repository:
-        return False
-    try:
-        details = run_gh_json(
-            [
-                "pr",
-                "view",
-                number,
-                "--json",
-                ",".join(detail_fields),
-                "--repo",
-                repository,
-            ],
-            cwd=cwd,
-        )
-    except Exception:
         return False
     try:
         expected_file_count = int(row["changedFiles"])
     except (KeyError, TypeError, ValueError):
         return False
-    if not isinstance(details, dict) or any(
-        key not in details for key in detail_fields
-    ):
-        return False
-    if not isinstance(details["reviews"], list):
-        return False
-    # Query the version alongside computed merge fields: an unversioned
-    # GitHub detail query can return UNKNOWN while readiness has known state.
-    # Never combine details from a different head/base with the list snapshot.
-    if any(
-        not row.get(key) or details[key] != row[key]
-        for key in ("headRefOid", "baseRefOid")
-    ):
-        return False
-    # GitHub computes mergeStateStatus/mergeable lazily on demand; do at most
-    # one bounded confirmation re-read when an open non-draft PR returns UNKNOWN.
-    if (
-        str(row.get("state") or "").upper() == "OPEN"
-        and row.get("isDraft") is not True
-        and (
-            str(details.get("mergeStateStatus") or "").upper() in {"", "UNKNOWN"}
-            or str(details.get("mergeable") or "").upper() in {"", "UNKNOWN"}
-        )
-    ):
+    args = ["pr", "view", number, "--json", ",".join(query_fields), "--repo", repository]
+    # GitHub computes mergeability lazily. A failed confirmation may keep
+    # the original UNKNOWN snapshot, but never combine two different heads.
+    details = None
+    for _ in range(2):
         try:
-            confirmed = run_gh_json(
-                [
-                    "pr",
-                    "view",
-                    number,
-                    "--json",
-                    ",".join(detail_fields),
-                    "--repo",
-                    repository,
-                ],
-                cwd=cwd,
-            )
+            snapshot = run_gh_json(args, cwd=cwd)
         except Exception:
-            confirmed = None
-        if (
-            isinstance(confirmed, dict)
-            and not any(key not in confirmed for key in detail_fields)
-            and isinstance(confirmed["reviews"], list)
-        ):
-            if any(
-                not row.get(key) or confirmed[key] != row[key]
-                for key in ("headRefOid", "baseRefOid")
-            ):
-                return False
-            details = confirmed
+            break
+        if not isinstance(snapshot, dict):
+            break
+        if any(not row.get(k) or snapshot.get(k) != row[k] for k in ("headRefOid", "baseRefOid")):
+            return False
+        if any(k not in snapshot for k in query_fields) or not isinstance(snapshot["reviews"], list):
+            return False
+        if "comments" in query_fields and not isinstance(snapshot["comments"], list):
+            return False
+        details = snapshot
+        if (row.get("state") != "OPEN" or row.get("isDraft") is True
+                or all(str(details[k] or "").upper() not in {"", "UNKNOWN"}
+                       for k in ("mergeStateStatus", "mergeable"))):
+            break
+    if details is None:
+        return False
     detail_files = details["files"]
     if not isinstance(detail_files, list):
         return False
@@ -818,8 +782,9 @@ def attach_pr_review_details(
             return False
         if row.get("reviews_complete") is not False:
             break
-    for key in detail_fields:
+    for key in query_fields:
         row[key] = details[key]
+    row.pop("source_read_valid")
     return not (model_history_required and row.get("reviews_complete") is False)
 
 

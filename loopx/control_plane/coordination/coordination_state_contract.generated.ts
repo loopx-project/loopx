@@ -393,7 +393,7 @@ export const COORDINATION_STATE_CONTRACT = deepFreeze({
     "fence_file_prefix": "legacy-writer-fence",
     "todo_lock_key": "legacy-todo-writer",
     "lease_lock_key": "legacy-task-lease-writer",
-    "fenced_remediation_template": "legacy coordination writer is fenced; use the promoted canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed"
+    "fenced_remediation_template": "legacy coordination writer is fenced; verify the canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed"
   },
   "todo_resume_grammar": {
     "kinds": [

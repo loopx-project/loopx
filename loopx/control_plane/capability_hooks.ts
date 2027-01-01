@@ -698,7 +698,9 @@ export function repeatableTurnStart(
     // the observation on fresh admission without treating it as task progress.
     if (row.status === "partial")
       return readback.degraded === true && row.agent_read_required === false && row.has_error === true;
-    return row.status === "observed" && row.error_code == null && row.has_error !== true;
+    if (row.error_code != null || row.has_error === true) return false;
+    return row.status === "observed"
+      || (row.status === "empty" && row.observation_count === 0 && row.agent_read_required === false);
   });
 }
 

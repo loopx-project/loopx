@@ -5,7 +5,7 @@
 - **Delivery maturity:** Partial implementation; bounded Turn settlement recovery is implemented, while full M2 cross-domain composition and Verify Tree runtime gating remain staged proposals
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
-- **Last normative revision:** 2026-12-23
+- **Last normative revision:** 2026-12-30
 - **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
 - **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
 - **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
@@ -21,6 +21,20 @@ verification framework. Add dated evidence to the existing domain RFC ledgers
 when a slice ships; do not create a second task ledger.
 
 ## 1. Decision summary
+
+[Atomic kernel verification](atomic-kernel-verification-v0.md) §5 defines the four
+command observations. Verify Tree binds those observations to executable checks.
+The target is a single registry in
+[`pack_loopx.ts`](../../../loopx/control_plane/verify_tree/pack_loopx.ts).
+Register every `regression/*.lean` and `regression/*Parity.mjs` leaf against its
+applicable SYS-1 through SYS-9 obligation. CI must select checks from this registry.
+Require `drift_guard.ts` to reject any unregistered file.
+
+Reserve `production_parity` for comparisons that exercise the actual production
+path. Classify an isolated model as `spec_prototype`. Even real SQLite in such a
+fixture cannot qualify the production implementation. Keep coverage gaps and
+subsequent phase timings in the [execution ledger](ledger/atomic-kernel-verification-v0/2026-12-30-kernel-registration.md).
+
 
 Establish **Verify Tree** as LoopX's living verification and evolution contract
 across cooperating semantic state machines and domain capabilities:

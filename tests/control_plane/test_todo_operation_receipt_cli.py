@@ -96,6 +96,18 @@ def test_ambiguous_validated_completion_returns_exact_receipt_lookup(
     display = state.read_bytes()
     dispatch = provider_terminal_lifecycle.effect_runtime_result
 
+    def inspect_trigger(*options):
+        assert main([*selectors, "todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id, *options]) == 0
+        detail = json.loads(capsys.readouterr().out)
+        assert detail["todo"]["completion_validation_required"] is True
+        assert validator not in json.dumps(detail) and "validation_command_argv" not in detail["todo"]
+        return detail["todo_detail_projection"].get("completion_validation_trigger")
+
+    assert inspect_trigger() == "todo_complete"
+    assert inspect_trigger("--limit", "1") == "todo_complete"
+    assert not calls.exists()
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
+
     def lose_validation_response(method, request, **kwargs):
         receipt = request.get("validation_receipt")
         if receipt and receipt["passed"]:
@@ -133,6 +145,7 @@ def test_ambiguous_validated_completion_returns_exact_receipt_lookup(
     if not committed:
         assert main([*selectors, *command]) == 1
         assert json.loads(capsys.readouterr().out)["validation_blocked_completion"] is True
+        assert inspect_trigger() == "todo_complete"
         assert calls.read_text() == "xx"
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
         permission.touch()
@@ -140,6 +153,7 @@ def test_ambiguous_validated_completion_returns_exact_receipt_lookup(
     retry = json.loads(capsys.readouterr().out)
     assert retry["provider_status"] == ("replayed" if committed else "applied")
     assert retry["projection_delivery"] == "delivered"
+    assert inspect_trigger() is None
     assert calls.read_text() == ("x" if committed else "xxx")
 
 

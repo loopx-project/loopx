@@ -274,6 +274,12 @@ class RuntimeBundleBuildTests(unittest.TestCase):
     def test_workbench_is_bundled_without_visual_evidence_and_materializes_bin_symlinks(self):
         from loopx.cli_commands.update_artifact import PUBLIC_DEFAULT_CONTRACT
 
+        # Vite follows the shared Lark project's extends path during local Desktop setup.
+        base = self.root / "tsconfig.control-plane.json"
+        committed = b'{"compilerOptions":{"target":"ES2022"}}'
+        base.write_bytes(committed)
+        lark = self.root / "packages/loopx-lark/tsconfig.json"
+        lark.write_text('{"extends":"../../tsconfig.control-plane.json"}', encoding="utf-8")
         wb = self.root / "apps/workbench"
         (wb / "packages/daemon/bin").mkdir(parents=True)
         (wb / "visual-evidence").mkdir(parents=True)
@@ -292,10 +298,11 @@ class RuntimeBundleBuildTests(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
         for args in (
-            ("add", "--", "apps/workbench"),
+            ("add", "--", "apps/workbench", base.name, "packages/loopx-lark/tsconfig.json"),
             ("-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Add workbench"),
         ):
             subprocess.run(["git", *args], cwd=self.root, env=env, check=True, capture_output=True)
+        base.write_bytes(b"uncommitted")
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
         (self.root / "loopx/web/chat/bundle-manifest.json").write_text(
             json.dumps({"source_revision": revision, "source_files": {}}), encoding="utf-8"
@@ -307,6 +314,7 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         with tarfile.open(archive, "r:gz") as packed:
             names = set(packed.getnames())
             self.assertIn("apps/workbench/package-lock.json", names)
+            self.assertEqual(packed.extractfile(base.name).read(), committed)
             self.assertIn("apps/workbench/packages/daemon/bin/limi", names)
             self.assertFalse(any(name.startswith("apps/workbench/visual-evidence") for name in names))
             limi = packed.getmember("apps/workbench/packages/daemon/bin/limi")

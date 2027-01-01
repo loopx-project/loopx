@@ -51,6 +51,7 @@ from .runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous as EffectRuntimeResponseAmbiguous,
     EffectRuntimeStartupError as EffectRuntimeStartupError,
     EffectRuntimeTransientIOError as EffectRuntimeTransientIOError,
+    JOURNAL_HISTORY_READS,
     LOCAL_CONTROL_READS,
     _remote_runtime_error,
 )
@@ -141,6 +142,9 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 # turns an in-flight write into an avoidable ambiguous response.
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
+# A full history scan validates every journal to distinguish absence from
+# ambiguity. Its reply can outlast a single writer's lock window on cold reads.
+JOURNAL_HISTORY_RESPONSE_SECONDS = 180.0
 
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
 _RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
@@ -560,7 +564,12 @@ def _runtime_environment(token: str) -> dict[str, str]:
 
 
 def _uses_stdio_runtime() -> bool:
-    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    # Network-disabled Codex tools can deny even loopback. Keep the existing
+    # explicit transport override and avoid a failed dispatch before using pipes.
+    transport = os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT")
+    if transport is None:
+        return (os.name == "posix" and bool(os.environ.get("CODEX_THREAD_ID"))
+                and os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1")
     if transport == "tcp":
         return False
     if transport != "stdio":
@@ -900,7 +909,7 @@ def _request_with_info(
             if response_timeout is not None and elapsed >= 5.0:
                 with suppress(Exception):
                     logging.getLogger(__name__).warning(
-                        "Slow local Effect read method=%s elapsed_ms=%d", label, elapsed * 1000,
+                        "Slow local Effect response method=%s elapsed_ms=%d", label, elapsed * 1000,
                     )
         timeout = response_timeout or timeout
         try:
@@ -1782,10 +1791,13 @@ def effect_runtime_request(
     response_timeout = None
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
-        # Inbox can record deliveries under the Goal lock. Wait for the
-        # original reply like other local observers queued behind a writer,
-        # without classifying the transaction as a side-effect-free read.
-        if method in LOCAL_CONTROL_READS or method == "collaboration.inbox.read":
+        if method in JOURNAL_HISTORY_READS:
+            response_timeout = JOURNAL_HISTORY_RESPONSE_SECONDS
+        # A journal commit and its exact confirmation can queue behind
+        # the same writer. Extend only the response, never replay permission.
+        elif method in LOCAL_CONTROL_READS or method in (
+            "collaboration.inbox.read", "quota.settlement.read", "turn_journal.write", "turn_journal.confirm",
+        ):
             response_timeout = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     use_stdio = _uses_stdio_runtime()
     fingerprint = _runtime_fingerprint_for_request()

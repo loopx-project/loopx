@@ -191,6 +191,7 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
             ),
         }
     elif skill_id == "loopx-pr-merge":
+        route = _norm(_markdown_h2_section(text, "Interpret The Requested Merge Route"))
         judgment = _norm(_markdown_h2_section(text, "Product And Architecture Judgment"))
         validation = _norm(_markdown_h2_section(text, "Validation Checklist"))
         precondition = _markdown_h2_section(text, "Decision Precondition")
@@ -198,6 +199,20 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
         precondition_norm = _norm(precondition)
         self_merge_norm = _norm(self_merge)
         checks = {
+            "recover scoped authority before deferring a requested merge": all(
+                clause in route for clause in (
+                    "existing_authorization_checked=false",
+                    "original owner or maintainer decision",
+                    "later holds or revocations",
+                    "never infer permission from a summary",
+                    "reporting through steward does not redirect",
+                    "a protected steward request keeps its confirmation flow",
+                    "report the specific blocker",
+                    "explicit self-merge takes precedence over default reviewer assignment",
+                    "inspect every hold",
+                    "never count a preview as validation",
+                )
+            ),
             "bounded refactoring & adversarial judgment": all(
                 tok in judgment
                 for tok in (
@@ -296,6 +311,36 @@ def test_adversarial_engineering_lenses_and_guardrails_in_workflow_skills(skill_
             r"(?ms)^- \*\*Bounded future-facing refactoring & adversarial check:.*?(?=\n\n)",
             "",
             "bounded refactoring & adversarial judgment",
+        ),
+        (
+            "loopx-pr-merge",
+            r"takes precedence over default reviewer assignment",
+            "still requires a maintainer",
+            "recover scoped authority before deferring a requested merge",
+        ),
+        (
+            "loopx-pr-merge",
+            r"does not redirect",
+            "redirects",
+            "recover scoped authority before deferring a requested merge",
+        ),
+        (
+            "loopx-pr-merge",
+            r"keeps its confirmation flow",
+            "loses its confirmation flow",
+            "recover scoped authority before deferring a requested merge",
+        ),
+        (
+            "loopx-pr-merge",
+            r"later holds or revocations",
+            "the earliest approval only",
+            "recover scoped authority before deferring a requested merge",
+        ),
+        (
+            "loopx-pr-merge",
+            r"Never infer permission from a summary",
+            "Infer permission from a summary",
+            "recover scoped authority before deferring a requested merge",
         ),
         (
             "loopx-pr-merge",
