@@ -72,6 +72,7 @@ def project_selected_todo_execution_preparation(
     workspace_path: Path | None = None,
     unbound_turn_instance_id: str | None = None,
     unbound_preview: bool = False,
+    explicit_selection: bool = False,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -101,6 +102,7 @@ def project_selected_todo_execution_preparation(
         facts = _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=safe_agent_id)
     if unbound_preview or unbound_turn_instance_id is not None:
         facts["unbound_turn_instance_id"] = unbound_turn_instance_id
+        facts["explicit_selection"] = explicit_selection
     return _project_execution_facts(facts)
 
 
@@ -211,6 +213,7 @@ def _execution_facts(
             "lease_proof": {"idempotency_key": lease.get("idempotency_key"),
                             "expected_version": lease.get("version")},
             "lease_epoch": lease.get("lease_epoch"),
+            **({"bound_turn_instance_id": lease["bound_turn_instance_id"]} if "bound_turn_instance_id" in lease else {}),
             **({"workspace_matches": lease["workspace_matches"] is True} if "workspace_matches" in lease else {}),
         })
     return {
@@ -534,15 +537,27 @@ def guard_prepared_heartbeat_lease(
         if not current:
             raise RefreshTaskLeaseUnavailable("Prepared execution lease changed before guard publication.")
 
-    # Use the canonical lease writer's lock before taking the rollout append lock,
-    # and yield the same check so rollout append re-verifies expiry inside its lock.
-    with exclusive_mutation_file_lock(
-        shadow_maintenance_lock_target(runtime_root, goal_id),
-        timeout_seconds=0,
-        operation="heartbeat-prepared-lease-commit",
-    ), effect_runtime_request_scope():
-        _verify_prepared_lease()
-        yield _verify_prepared_lease
+    # Steward adoption takes the journal before transferring a claim. Never
+    # hold the writer while waiting for that journal or scanning its history.
+    with effect_runtime_request_scope(), ExitStack() as guards:
+        locked = False
+
+        def check_at_commit() -> None:
+            nonlocal locked
+            if not locked:
+                guards.enter_context(exclusive_mutation_file_lock(
+                    shadow_maintenance_lock_target(runtime_root, goal_id),
+                    timeout_seconds=0,
+                    operation="heartbeat-prepared-lease-commit",
+                ))
+                locked = True
+            _verify_prepared_lease()
+
+        yield check_at_commit
+        # A matching journal entry skips the append precondition. Recheck
+        # authority before returning the winning receipt in that race too.
+        if not locked:
+            check_at_commit()
 
 
 def _recovery_lease_bound(
@@ -903,6 +918,7 @@ def apply_selected_todo_execution_preparation(
     receipt_bound: bool = False,
     unbound_turn_instance_id: str | None = None,
     unbound_preview: bool = False,
+    explicit_selection: bool = False,
 ) -> None:
     selected = payload.get("selected_todo")
     fallback = payload.get("scoped_user_gate_fallback")
@@ -951,6 +967,7 @@ def apply_selected_todo_execution_preparation(
         workspace_path=workspace_path,
         unbound_turn_instance_id=unbound_turn_instance_id,
         unbound_preview=unbound_preview,
+        explicit_selection=explicit_selection,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy

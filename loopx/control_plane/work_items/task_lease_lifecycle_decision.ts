@@ -4,7 +4,7 @@ import {leaseOwnerRejection as ownerRejection, type LeaseEligibilityTodo} from "
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { type JsonObject } from "../effect_program.ts";
 import { requireJsonObject, requireStringLiteral } from "../runtime_decode.ts";
-import {leaseEventTimestamp} from "./task_lease_record.ts";
+import {isPreparationLeaseKey, leaseEventTimestamp} from "./task_lease_record.ts";
 import {leaseEpoch, utcIsoformat, type LeaseRecord} from "./task_lease_acquire.ts";
 import {normalizeTodoRepository} from "../todos/work_requirements.ts";
 import {leaseWriteRepository, leaseRepositoryRejection} from "./task_lease_repository.ts";
@@ -321,11 +321,16 @@ export function materializeTaskLeaseLifecycle(lease: LeaseRecord,
   }
   if (command.operation === "release") return releasedTaskLeaseRecord(lease, at);
   const next = decision.next_lease;
-  return {...lease,
-    ...(command.operation === "transfer" ? {owner: next.owner,
-      idempotency_key: next.idempotency_key, lease_epoch: next.lease_epoch} : {}),
-    version: next.version, updated_at: leaseEventTimestamp(at),
+  const record = {...lease, version: next.version, updated_at: leaseEventTimestamp(at),
     expires_at: utcIsoformat(new Date(at.valueOf() + command.ttl_seconds! * 1000))};
+  if (command.operation !== "transfer") return record;
+  // Only adoption converts a preparation key into a Turn identity. Renewals
+  // keep that binding. A later transfer starts a different generation.
+  delete record.bound_turn_instance_id;
+  if (next.owner === lease.owner && isPreparationLeaseKey(lease.idempotency_key, lease.bound_turn_instance_id)) {
+    record.bound_turn_instance_id = next.idempotency_key!;
+  }
+  return {...record, owner: next.owner, idempotency_key: next.idempotency_key, lease_epoch: next.lease_epoch};
 }
 
 export function evaluateTaskLeaseLifecycleDecision(

@@ -1799,7 +1799,7 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
 
     calls: list[list[str]] = []
 
-    def fake_native_command(_controller, argv: list[str]) -> dict[str, object]:
+    def fake_native_command(_controller, argv: list[str], *, bound_turn_instance_id=None) -> dict[str, object]:
         calls.append(list(argv))
         if argv[:2] == ["task-lease", "inspect"]:
             return {
@@ -1812,7 +1812,7 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
                     "idempotency_key": "advancement.same-instance",
                 },
             }
-        assert argv[:2] == ["task-lease", "acquire"]
+        assert argv[:2] == ["task-lease", "acquire"] and bound_turn_instance_id == "advancement.same-instance"
         return {
             "ok": True,
             "lease": {

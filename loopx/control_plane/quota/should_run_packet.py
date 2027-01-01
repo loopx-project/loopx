@@ -1528,7 +1528,8 @@ def _build_quota_should_run_payload(
             prepared.item, selected_todo, project_asset=prepared.project_asset,
             captured_local_workspace=prepared.captured_local_workspace,
         )
-    unbound = not (prepared.receipt_bound_todo_id or prepared.requested_action_todo_id)
+    # Explicit selection identifies a Todo, not the Turn that adopted it.
+    unbound = prepared.receipt_bound_todo_id is None
     lease_turn = turn_instance_id if turn_instance_id is not None else execution_turn_instance_id
     apply_selected_todo_execution_preparation(
         payload,
@@ -1548,6 +1549,7 @@ def _build_quota_should_run_payload(
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
         unbound_turn_instance_id=lease_turn if unbound else None,
+        explicit_selection=prepared.requested_action_todo_id is not None,
         unbound_preview=(
             unbound and lease_turn is None
             and (quota_preview or prepared.resolved_scheduler_context.turn_driver_owned)

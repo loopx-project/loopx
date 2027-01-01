@@ -22,7 +22,7 @@ import {
   settlementIdentity,
   type JsonObject,
 } from "../effect_program.ts";
-import { requireJsonObject } from "../runtime_decode.ts";
+import { requireNonEmptyString, requireJsonObject } from "../runtime_decode.ts";
 import {
   decodeLocalAuthorityShadowBinding,
   type LocalAuthorityShadowBinding,
@@ -84,6 +84,7 @@ interface AcquireRequest {
   owner: string;
   todo_id: string;
   idempotency_key: string;
+  bound_turn_instance_id?: string;
   write_scopes: readonly string[];
   ttl_seconds: number;
   expected_version: number | null;
@@ -346,7 +347,7 @@ function decodeRequest(value: unknown): AcquireRequest {
   // CLI: a missing authority projection is reported before unrelated fields.
   if (canonical) {
     const allowed = new Set(["schema_version", "runtime_root", "goal_id", "todo_id", "owner", "idempotency_key",
-      "ttl_seconds", "write_scopes", "write_worktree", "expected_version", "authority"]);
+      "ttl_seconds", "write_scopes", "write_worktree", "expected_version", "authority", "bound_turn_instance_id"]);
     const unsupported = Object.keys(request).find(key => !allowed.has(key));
     if (unsupported) throw new TaskLeaseAcquireError(`canonical acquire does not accept ${unsupported}`, "invalid_canonical_acquire_request");
   }
@@ -360,6 +361,8 @@ function decodeRequest(value: unknown): AcquireRequest {
     owner: normalizeOwner(request.owner),
     todo_id: normalizeTodoId(request.todo_id),
     idempotency_key: normalizeIdempotencyKey(request.idempotency_key),
+    ...(canonical && request.bound_turn_instance_id !== undefined
+      ? {bound_turn_instance_id: requireNonEmptyString(request.bound_turn_instance_id, "bound_turn_instance_id")} : {}),
     write_scopes: requireWriteScopes(request.write_scopes),
     ttl_seconds: normalizeTtl(request.ttl_seconds),
     expected_version: optionalInteger(request.expected_version, "expected_version"),
