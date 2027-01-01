@@ -764,25 +764,20 @@ def build_turn_settlement_callbacks(
         return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
+        retry = True
         try:
             spent = spend_once(effect_ref)
         except LockAcquireTimeoutError as timeout:
-            # The index/source lock is taken before the debit writer. A
-            # timeout alone says nothing about another writer or a lost reply.
-            if (not todo or not timeout.waited_for("quota_spend_commit")
-                    or effect_ref != work.effect_id + "#quota_spend"):
+            # A task and a no-Todo review both carry an exact debit identity.
+            # A lock miss proves neither absence nor ownership of the debit.
+            if (not (todo or work.replan_obligation_id) or not timeout.waited_for("quota_spend_commit")
+                    or effect_ref != work.effect_id + "#quota_spend"
+                    or not original_settlement().pending_spend_for(work)):
                 raise
-            original = original_settlement()
-            if not original.pending_spend_for(work):
-                raise
-            retry = True
         except QuotaRunIndexConflict as conflict:
             if conflict.settlement_identity is not None and conflict.settlement_identity != work:
                 raise
-            retry = True
         else:
-            # Quota can also reject the snapshot before entering the debit
-            # writer. Require its exact typed refusal for this original effect.
             retry = native_task and stale_spend_preview(spent, work.as_dict(), effect_ref)
         if retry:
             # One shared budget across refusal kinds. Rebuild status and
@@ -823,6 +818,7 @@ def build_turn_settlement_callbacks(
 
     def bind_heartbeat_settlement_receipt(
         *, host_dispatch_turn_key: str | None = None, progress_writeback_only: bool = False,
+        host_attempt_turn_key: str | None = None,
         before_bind: Callable[[], bool] | None = None,
     ) -> None:
         replan_packet = execution_context["replan_action_packet"]
@@ -848,6 +844,7 @@ def build_turn_settlement_callbacks(
             decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
+            host_attempt_turn_key=host_attempt_turn_key,
             progress_writeback_only=progress_writeback_only,
             before_bind=before_bind,
         )

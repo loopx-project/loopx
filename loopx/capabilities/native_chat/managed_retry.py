@@ -467,6 +467,8 @@ def _retry_observation(
     observed["response"] = {"native_loopx": projected} if projected is not None else None
     # Retaining an ambiguous wait and authorizing a retry require
     # different evidence. Do not infer automatic origin from a caller ID.
+    if "_managed_source_thread_id" in prior:
+        observed["accepted_thread_id"] = prior["_managed_source_thread_id"]
     if "_automatic_continuation" in prior:
         observed["automatic_advancement"] = prior["_automatic_continuation"] is True
     return observed
@@ -751,7 +753,8 @@ def quota_recovery_probe(
 ) -> QuotaRecover:
     """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
-        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, turn_journal_path
+        from ...paths import validate_goal_id_path_segment
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
@@ -794,6 +797,8 @@ def quota_recovery_probe(
             source = _retry_observation(first)
         native = native or {}
         key = native.get("resume_turn_key")
+        key = key if isinstance(key, str) and key else None
+        quota_worker = quota and not choices
         inspection = None
         if restart_probe:
             events = service.store.recovery_events(
@@ -813,15 +818,19 @@ def quota_recovery_probe(
                 except (OSError, ValueError, RuntimeError):
                     return None
         else:
-            journal = _inspect_turn_native_journals(
-                # Check both the slot and its retry in one journal lookup.
-                root, actor=actor, turn=prior,
-                attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
-                primary_resume_keys=[key] if isinstance(key, str) and key else [],
-                replan_resume_keys=[], exact_attempt=True,
-            )
-            if quota and not choices:
-                if not isinstance(key, str) or not key or journal != "zero_write":
+            # Only a quota worker can retry with an existing journal. A file can
+            # rule out absence, but a miss cannot exclude a sibling or replan.
+            if key and not quota_worker:
+                try:
+                    goal = validate_goal_id_path_segment(actor["goal_id"])
+                    if turn_journal_path(root, goal_id=goal, turn_key=key).is_file():
+                        return None
+                except (OSError, ValueError):
+                    return None
+            attempt = {**request, "turn_instance_id": "managed-session." + slot} if source else request
+            journal = _attempt_journal(root, attempt, prior, key)
+            if quota_worker:
+                if not key or journal != "zero_write":
                     return None
                 inspection = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
@@ -835,7 +844,7 @@ def quota_recovery_probe(
             )
             selection_trace = (_only_selection_or_preparation(events, native)
                                and events[-1].get("payload") == {"response": prior.get("response")})
-        projected = _retry_result(native, quota_worker=quota and not choices)
+        projected = _retry_result(native, quota_worker=quota_worker)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
             if reset is not None:
@@ -1336,8 +1345,8 @@ def _journal_observation(
         if execution.get("result_kind") == "wait" and isinstance(receipt, Mapping):
             from ...control_plane.turn_driver.host_candidate import stopped_result_reason
 
-            if stopped_result_reason(journal, receipt) not in (None, "wait"):
-                facts["incomplete_result"] = True
+            if (reason := stopped_result_reason(journal, receipt)) not in (None, "wait"):
+                facts["incomplete_result"] = reason
         if "status" not in execution:
             facts["inspection"].update(recovery_decision=proof["recovery_decision"], completed_phases=journal["completed_phases"])
         if isinstance(journal.get("host"), Mapping):
@@ -1761,6 +1770,7 @@ def held_choice_ids(
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
+    from .managed_route import reviewed_after_wait
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
@@ -1787,6 +1797,9 @@ def held_choice_ids(
             continue
         if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
+            if (controller is not None and proof and execution.get("result_kind") == "host_failure"
+                    and reviewed_after_wait(store, controller, actor, index, turn, tid)):
+                proof["reviewed_todo"] = tid
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
             if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":

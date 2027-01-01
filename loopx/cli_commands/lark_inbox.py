@@ -392,7 +392,7 @@ def build_lark_turn_start_inbox_hook(
                 if joined_pending > 0:
                     observation_count += joined_pending
         observation_count = max(0, min(observation_count, 10_000))
-        return {
+        payload: dict[str, object] = {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",
             "capability_id": "lark-event-inbox",
@@ -405,16 +405,34 @@ def build_lark_turn_start_inbox_hook(
             "external_reads_performed": (
                 result.get("external_reads_performed") is True
             ),
-            "external_writes_performed": (
-                result.get("external_writes_performed") is True
-            ),
-            "local_private_state_mutated": (
-                result.get("local_private_state_mutated") is True
-            ),
+            "external_writes_performed": result.get("external_writes_performed") is True,
+            "local_private_state_mutated": result.get("local_private_state_mutated") is True,
             "private_content_returned": False,
             "provider_payload_returned": False,
             "error_code": error_code,
         }
+        # Local pending rows can change the displayed status. Certify only
+        # the original sync, including cursor advances without new messages.
+        if (
+            result.get("ok") is True
+            and result.get("error_code") is None
+            and result.get("local_private_state_mutated") is True
+            and result.get("external_writes_performed") is False
+            and (
+                result.get("status") == "observed"
+                or (
+                    result.get("status") == "empty"
+                    and result.get("observation_count") == 0
+                    and result.get("agent_read_required") is False
+                )
+            )
+        ):
+            payload["readback"] = {
+                "ok": True,
+                "state_written": True,
+                "todo_write_performed": False,
+            }
+        return payload
 
     return TurnStartHookRegistration(
         hook_id="lark.turn_start_inbox_sync",

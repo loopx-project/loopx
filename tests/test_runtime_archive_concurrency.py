@@ -19,6 +19,7 @@ from loopx.control_plane.effect_runtime import (
     effect_runtime_result as actual_effect_runtime_result,
 )
 from loopx.control_plane import effect_runtime as effect_runtime_module
+from loopx.control_plane.goals import turn_publication
 from loopx.control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
 )
@@ -231,6 +232,39 @@ def _run_archive_race(
     return writer_results[0], archive_results[0]
 
 
+def _pause_exact_writer(
+    monkeypatch: pytest.MonkeyPatch, root: Path, paused: threading.Event, resume: threading.Event, *, contended: bool,
+) -> None:
+    target = shadow_maintenance_lock_target(root, GOAL_ID)
+
+    @contextmanager
+    def probe(path: Path, **kwargs: Any) -> Iterator[Path | None]:
+        assert path == target
+        if contended:
+            with actual_cross_runtime_file_lock(target):
+                with file_lock_module.try_execution_file_lock(path, **kwargs) as lock:
+                    assert lock is None
+                    yield lock
+            return
+        paused.set()
+        assert resume.wait(timeout=10)
+        with file_lock_module.try_execution_file_lock(path, **kwargs) as lock:
+            yield lock
+
+    @contextmanager
+    def wait(path: Path, **kwargs: Any) -> Iterator[Path]:
+        if path == target and kwargs.get("deadline") is not None:
+            # Pause after releasing the source guard, before reacquiring maintenance.
+            paused.set()
+            assert resume.wait(timeout=10)
+        with actual_cross_runtime_file_lock(path, **kwargs) as held:
+            yield held
+
+    monkeypatch.setattr(turn_publication, "try_execution_file_lock", probe)
+    if contended:
+        monkeypatch.setattr(turn_publication, "exclusive_cross_runtime_file_lock", wait)
+
+
 @pytest.mark.parametrize(
     ("exact_source", "global_route"),
     [(False, False), (True, True), (True, False)],
@@ -279,26 +313,7 @@ def test_archive_waits_for_quota_writer_before_moving_goal(
             "goal_instance_id": GOAL_INSTANCE_ID,
         }
 
-        @contextmanager
-        def paused_maintenance_lock(
-            path: Path,
-            **kwargs: Any,
-        ) -> Iterator[Path]:
-            if path != shadow_maintenance_lock_target(runtime_root, GOAL_ID):
-                with actual_cross_runtime_file_lock(path, **kwargs) as lock_path:
-                    yield lock_path
-                return
-            writer_paused.set()
-            if not continue_writer.wait(timeout=10):
-                raise TimeoutError("exact quota writer barrier was not released")
-            with actual_cross_runtime_file_lock(path, **kwargs) as lock_path:
-                yield lock_path
-
-        monkeypatch.setattr(
-            spend_commit,
-            "exclusive_cross_runtime_file_lock",
-            paused_maintenance_lock,
-        )
+        _pause_exact_writer(monkeypatch, runtime_root, writer_paused, continue_writer, contended=False)
     else:
         source_registry = None
         registry_path = tmp_path / "registry.json"
@@ -376,26 +391,7 @@ def test_archive_timeout_keeps_unrouted_exact_quota_settlement_together(
     writer_results: list[dict[str, Any]] = []
     writer_errors: list[BaseException] = []
 
-    @contextmanager
-    def paused_maintenance_lock(
-        path: Path,
-        **kwargs: Any,
-    ) -> Iterator[Path]:
-        if path != shadow_maintenance_lock_target(runtime_root, GOAL_ID):
-            with actual_cross_runtime_file_lock(path, **kwargs) as lock_path:
-                yield lock_path
-            return
-        writer_paused.set()
-        if not continue_writer.wait(timeout=10):
-            raise TimeoutError("exact quota writer barrier was not released")
-        with actual_cross_runtime_file_lock(path, **kwargs) as lock_path:
-            yield lock_path
-
-    monkeypatch.setattr(
-        spend_commit,
-        "exclusive_cross_runtime_file_lock",
-        paused_maintenance_lock,
-    )
+    _pause_exact_writer(monkeypatch, runtime_root, writer_paused, continue_writer, contended=False)
     monkeypatch.setattr(
         effect_runtime_module,
         "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS",
@@ -490,7 +486,9 @@ def test_archive_waits_for_turn_journal_writer_before_moving_goal(
     )["goal_id"] == GOAL_ID
 
 
+@pytest.mark.parametrize("contended", [False, True])
 def test_archive_waits_for_unrouted_exact_turn_journal_writer(
+    contended: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -523,33 +521,10 @@ def test_archive_waits_for_unrouted_exact_turn_journal_writer(
     writer_paused = threading.Event()
     continue_writer = threading.Event()
 
-    @contextmanager
-    def paused_maintenance_lock(
-        path: Path,
-        **kwargs: Any,
-    ) -> Iterator[Path]:
-        writer_paused.set()
-        if not continue_writer.wait(timeout=10):
-            raise TimeoutError("exact Turn writer barrier was not released")
-        with actual_cross_runtime_file_lock(path, **kwargs) as lock_path:
-            yield lock_path
-
-    monkeypatch.setattr(
-        journal_store,
-        "exclusive_cross_runtime_file_lock",
-        paused_maintenance_lock,
-    )
+    _pause_exact_writer(monkeypatch, runtime_root, writer_paused, continue_writer, contended=contended)
 
     def write() -> None:
-        with admission.source_journal_admission(
-            runtime_root=runtime_root,
-        ) as source_admission:
-            assert source_admission is not None
-            journal_store.write_turn_journal_checkpoint(
-                journal_path,
-                _turn_journal(),
-                source_admission=source_admission,
-            )
+        journal_store.write_turn_journal_checkpoint(journal_path, _turn_journal(), goal_admission=admission)
 
     _, archive_result = _run_archive_race(
         registry_path=registry_path,

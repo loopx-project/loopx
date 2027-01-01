@@ -869,16 +869,20 @@ def test_model_queue_does_not_treat_unknown_approval_as_matching(author_only, de
 def test_matching_model_request_changes_stays_blocking_without_repeating_work(author_owned):
     from loopx.pr_review import build_pr_review_packet
 
-    dissent = _github_model_review(
-        10, login="shared-review-account" if author_owned else "independent",
-        family="gpt-6.2-sol", state="CHANGES_REQUESTED", source="runtime_reported",
-    )
-    if author_owned:
-        dissent["state"] = "COMMENTED"
-        dissent["body"] = dissent["body"].replace(
-            "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)",
-            "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)",
+    def objection(number, family):
+        review = _github_model_review(
+            number, login="shared-review-account" if author_owned else "independent",
+            family=family, state="CHANGES_REQUESTED", source="runtime_reported",
         )
+        if author_owned:
+            review["state"] = "COMMENTED"
+            review["body"] = review["body"].replace(
+                "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)",
+                "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)",
+            )
+        return review
+
+    dissent = objection(10, "gpt-6.2-sol")
     pr = _github_model_pr([dissent], reviewDecision="CHANGES_REQUESTED")
     row = _model_queue_row(pr)
     assert row["review_conclusion"] == _model_queue_row(pr, family=None)["review_conclusion"]
@@ -897,6 +901,24 @@ def test_matching_model_request_changes_stays_blocking_without_repeating_work(au
     reopened = _model_queue_row(_github_model_pr([dissent, concern]))
     assert reopened["review_action_kind"] == "rereview_pull_request_exact_head"
     assert reopened["review_conclusion"]["reviewer"] == "other"
+
+    # Two models using the same account can agree on an objection. The
+    # second publication must not send the unchanged head back to the first.
+    peer = objection(11, "Gemini")
+    both = _github_model_pr([dissent, peer], reviewDecision="CHANGES_REQUESTED")
+    blocking = _model_queue_row(both, family=None)["review_conclusion"]
+    assert blocking["valid"] and blocking["verdict"] == "REQUEST_CHANGES"
+    for family in ("gpt", "gemini"):
+        covered = _model_queue_row(both, family=family)
+        assert covered["review_action_kind"] is None and covered["review_plan"] is None
+        assert covered["review_conclusion"] == blocking
+
+    for invalid in (
+        dict(dissent, state="DISMISSED"),
+        dict(dissent, body=dissent["body"].replace("runtime_reported", "self_reported")),
+    ):
+        retired = _github_model_pr([invalid, peer])
+        assert _model_queue_row(retired)["review_action_kind"] == "rereview_pull_request_exact_head"
 
 
 @pytest.mark.parametrize("boundary", ["bot", "association", "unknown", "dismissed", "old", "predates"])

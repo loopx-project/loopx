@@ -42,56 +42,31 @@ function prMergeProposal(overrides: Record<string, unknown> = {}, contextOverrid
   };
 }
 
-test("authorizeStewardCreation admits pr.merge only for an authorized repository and audience within expiry", () => {
-  const result = authorizeStewardCreation({
+test("Steward rechecks repository access and audience when confirming a preview", () => {
+  const preview = {
     context: stewardContext(),
     proposal: prMergeProposal(),
     now: "2030-01-01T09:05:00Z",
-    operation: "confirm",
+    operation: "preview",
     repository_authorized: true,
-  });
-  assert.deepEqual(result, {authorized: true});
+  };
+  const confirm = {...preview, operation: "confirm"};
+  for (const request of [preview, confirm]) {
+    assert.deepEqual(authorizeStewardCreation(request), {authorized: true});
+    for (const repository_authorized of [false, null, "true"]) {
+      assert.throws(() => authorizeStewardCreation({...request, repository_authorized}));
+    }
+    for (const field of ["binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref"]) {
+      const proposal = prMergeProposal({}, {[field]: "f".repeat(24)});
+      assert.throws(() => authorizeStewardCreation({...request, proposal}), field);
+    }
+  }
 
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal(),
-    now: "2030-01-01T09:05:00Z",
-    operation: "confirm",
-    repository_authorized: false,
-  }));
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal(),
-    now: "2030-01-01T09:05:00Z",
-    operation: "stop",
-    repository_authorized: true,
-  }));
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal(),
-    now: "2030-01-01T09:05:00Z",
-    operation: "resume",
-    repository_authorized: true,
-  }));
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal({}, {operator_ref: "f".repeat(24)}),
-    now: "2030-01-01T09:05:00Z",
-    operation: "confirm",
-    repository_authorized: true,
-  }));
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal(),
-    now: "2030-01-01T09:16:00Z",
-    operation: "confirm",
-    repository_authorized: true,
-  }));
-  assert.throws(() => authorizeStewardCreation({
-    context: stewardContext(),
-    proposal: prMergeProposal({pr_number: 0}),
-    now: "2030-01-01T09:05:00Z",
-    operation: "confirm",
-    repository_authorized: true,
-  }));
+  for (const operation of ["stop", "resume"]) {
+    assert.throws(() => authorizeStewardCreation({...confirm, operation}), operation);
+  }
+  for (const target of [{pr_number: 0}, {pr_number: "42"}, {repository: ""}]) {
+    assert.throws(() => authorizeStewardCreation({...confirm, proposal: prMergeProposal(target)}));
+  }
+  assert.throws(() => authorizeStewardCreation({...confirm, now: "2030-01-01T09:16:00Z"}));
 });

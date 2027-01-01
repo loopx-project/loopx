@@ -179,7 +179,7 @@ def main() -> int:
         "--check-merge-readiness NUMBER@HEAD_OID",
         "Record the readiness result",
         "completion_gate",
-        "admin bypass may override a readiness or GitHub policy hold",
+        "authority.admin_bypass_overrides_this_gate=true",
         "A merge decision without this evidence is not authorized",
     ):
         assert phrase in merge_text, phrase
@@ -409,7 +409,7 @@ def main() -> int:
         standalone = json.loads(run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}",
         ).stdout)
         assert standalone["ready"] is True, standalone
         assert standalone["local_goal_observation_write_performed"] is False, standalone
@@ -428,7 +428,7 @@ def main() -> int:
                 "test-goal",
                 "--fixture",
                 str(merge_fixture_path),
-                "--check-merge-readiness",
+                "--self-merge-authorization", "unknown", "--check-merge-readiness",
                 f"4110@{merge_head}",
             ).stdout
         )
@@ -477,7 +477,7 @@ def main() -> int:
             "test-goal",
             "--fixture",
             str(merge_fixture_path),
-            "--check-merge-readiness",
+            "--self-merge-authorization", "unknown", "--check-merge-readiness",
             f"4110@{merge_head}",
             check=False,
         )
@@ -490,7 +490,7 @@ def main() -> int:
         standalone_blocked = run_cli(
             "--runtime-root", str(runtime_root), "--registry", str(registry_path),
             "--format", "json", "pr-review", "--fixture", str(merge_fixture_path),
-            "--check-merge-readiness", f"4110@{merge_head}", check=False,
+            "--self-merge-authorization", "unknown", "--check-merge-readiness", f"4110@{merge_head}", check=False,
         )
         assert standalone_blocked.returncode == 1, standalone_blocked
         standalone_hold = json.loads(standalone_blocked.stdout)
@@ -622,7 +622,7 @@ def main() -> int:
                     "test-goal",
                     "--fixture",
                     str(approval_fixture_path),
-                    "--check-merge-readiness",
+                    "--self-merge-authorization", "unknown", "--check-merge-readiness",
                     f"{number}@{approval_head}",
                     check=not expected_blockers,
                 ).stdout
@@ -1169,8 +1169,7 @@ def main() -> int:
         "silent behavior changes" in requirements["behavior_change_disclosure"]["rule"]
     )
     assert "must_attempt_work" in requirements["guidance_vs_obligation"]["rule"]
-    assert "real, durable value" in requirements["durable_smoke_value"]["rule"]
-    assert "same-shape batch farming" in requirements["durable_smoke_value"]["rule"]
+    assert "repository_local_case_ids" in requirements["durable_smoke_value"]["fields"]
     assert execution["completion_gate"]["metadata_only_verdict_allowed"] is False
     assert execution["completion_gate"]["stale_head_verdict_allowed"] is False
     assert execution["completion_gate"]["blocking_evidence_verdicts"] == {

@@ -5,7 +5,7 @@
 - **交付成熟度：** 部分实现；有界 Turn 结算恢复已落地，跨领域 M2 组合与 Verify Tree 运行时门禁仍按阶段推进
 - **作者 / 负责人：** 控制面领域维护者与测试维护者
 - **创建：** 2026-10-01
-- **最近规范修订：** 2026-12-23
+- **最近规范修订：** 2026-12-30
 - **实现基线：** `82edec25e82fbf50781721f9334918117e578a99`
 - **相关契约：** [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[Verifier Hook](verifier-hook-co-design-v0.zh-CN.md)、[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md)、[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md)、[Target/Yardstick/Stride 决策](target-yardstick-stride-decisions-v0.zh-CN.md)、[长程评测研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)、[TS 迁移](typescript-control-plane-migration-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[质量分层](../../development/testing-and-quality.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)
 - **语言镜像：** [English](verify-tree-v0.md)
@@ -15,6 +15,17 @@
 第 1–10 节定义设计与验收合同，第 11 节定义交付里程碑，第 12 节记录未决事项。接受设计不等于实现合格、修改默认值或授权晋升。中英文互为语义镜像并同步维护。本文采用 `verify-tree-v0` 文件名，定义 **Verify Tree（验收树）** 作为语义状态转换、分层形式化验证与三层系统演化闭环的统一框架。切片交付后的日期证据写入现有领域 RFC ledger，不另建任务账本。
 
 ## 1. 决策摘要
+
+[原子内核验证](atomic-kernel-verification-v0.zh-CN.md)第 5 节定义命令的四项观测。
+Verify Tree 负责将这些观测绑定到可执行检查。目标是由
+[`pack_loopx.ts`](../../../loopx/control_plane/verify_tree/pack_loopx.ts)
+统一注册每个 `regression/*.lean` 和 `regression/*Parity.mjs` 叶节点并绑定 SYS-1 至 SYS-9 中的对应义务。
+CI 从该注册表选择检查，`drift_guard.ts` 发现未注册文件即失败。
+
+只有执行实际生产路径的对照才可标记为 `production_parity`。
+独立模型标记为 `spec_prototype`，即使使用真实 SQLite 也不能证明生产代码符合契约。
+覆盖缺口和后续分阶段耗时记录在[执行账本](ledger/atomic-kernel-verification-v0/2026-12-30-kernel-registration.zh-CN.md)。
+
 
 将 **Verify Tree** 确立为 LoopX 跨语义状态机与领域能力的可演化验证契约：
 

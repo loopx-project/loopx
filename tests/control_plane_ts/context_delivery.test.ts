@@ -828,6 +828,49 @@ test("grouped literals carry current controls without interpreting object data a
   assert.deepEqual((baseline.context as typeof value).second, value.second);
 });
 
+test("a stable acceptance basis can fail, recover and fail again across openings", () => {
+  const advice = "repair_prerequisite_gates_before_metric_optimization";
+  const contract = ["interaction_contract", "agent_channel", "work_context", "sources", 0,
+    "content", "goal_acceptance_contract", "acceptance_tree"];
+  const task = (revision: number, failed: boolean, status = "loaded") => ({
+    goal_id: "goal", agent_identity: {agent_id: "agent"}, selected_todo: {todo_id: "work"},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0", agent_channel: {work_context: {
+      sources: [{source: "goal_acceptance", ordering: "before_work", content: {status,
+        goal_acceptance_contract: {acceptance_tree: {
+          digest: "same-checks", revision, pending_owner_gate: null, gates: [{history: long}],
+          milestone_status: failed ? "blocked_m1_prerequisite" : "ratchet_promoted",
+          ...(failed ? {turn_guidance: {recommended_action: advice, failing_gates: [{id: "gate.rows"}]}} : {}),
+        }}}}],
+    }}},
+  });
+  const tree = "/" + contract.join("/") + "/";
+  const keys = (context: JsonObject) => initialContextReadPointers(context, [])
+    .filter(key => key.startsWith(tree)).map(key => key.slice(tree.length)).sort();
+  const stable = ["milestone_status", "pending_owner_gate", "revision"];
+  assert.deepEqual(keys(task(2, true)), [...stable, "turn_guidance/recommended_action"]);
+  assert.deepEqual(keys(task(3, false)), stable);
+  assert.deepEqual(keys(task(4, true, "unavailable")), ["pending_owner_gate"]);
+  for (const surface of ["quota_packet", "complete_turn", "managed_model_input"]) {
+    const managed = surface === "managed_model_input";
+    const path = managed ? ["request", "task_context", ...contract] : contract;
+    const wrap = (value: JsonObject) => managed ? {instructions: long, request: {task_context: value}} : value;
+    let baseline = packetFull(wrap(task(2, true)), "initial", surface);
+    for (const [id, revision, failed] of [["same", 2, true], ["fixed", 3, false], ["again", 4, true]] as const) {
+      const context = wrap(task(revision, failed));
+      const current = packetFull(context, id, surface);
+      const delta = prepareContextDelivery({scope, surface, context, capture_id: id, baseline,
+        continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
+      assert.equal(delta.mode, "delta");
+      assert.equal(inline(delta, [...path, "revision"]), revision);
+      assert.equal(inline(delta, [...path, "milestone_status"]), failed ? "blocked_m1_prerequisite" : "ratchet_promoted");
+      assert.equal(inline(delta, [...path, "turn_guidance", "recommended_action"]), failed ? advice : undefined);
+      assert.ok(!JSON.stringify(delta).includes(long));
+      assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current}).context, context);
+      baseline = current;
+    }
+  }
+});
+
 test("current Goal and scoped outcome stay literal across file and model deltas", () => {
   const goal = "Deliver the accepted result.", selected = "Resume on the original turn.";
   const source = {source: "goal_acceptance", ordering: "before_work", content: {

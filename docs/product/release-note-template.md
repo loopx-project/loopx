@@ -7,6 +7,9 @@ upgrade, highlights with usage posture, replan fixes, contributors). The
 detailed groups and the bilingual Release Decision come after, so a reader who
 only wants "what changed and how to use it" never has to scroll.
 
+Before linking the guide, follow release-readiness.md#personal-feishu-release-guide
+to select PR illustrations and check the embedded images alongside release captures.
+
 The headings, decision fields, usage fields, and no-change declarations below
 are asserted by `examples/release/release-readiness-doc-smoke.py`; do not
 rename or remove them.

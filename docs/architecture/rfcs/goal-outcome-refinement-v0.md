@@ -263,6 +263,22 @@ independent verification and owner approval. A configured criterion cannot be
 bypassed by self-assessment; matching current checks and work coverage still
 supply its result. Todo closure alone supplies neither result.
 
+**Interpreting a requirement across views**
+
+In the full CLI and Chat API acceptance readback, a requirement that passes
+its configured check carries `verification_layer: "formal_verified"`. This
+records what the check established for the current work and observed artifacts.
+A real-use claim or user approval requires its own evidence. Older responses
+and compact planning reads can omit the field. Its absence conveys no approval.
+
+For example, two outcomes can both require an `export` check. When a validator
+covers only the first outcome, passing it leaves the second unresolved. Join
+on the Goal lifetime, outcome ID and requirement ID within one read. Use the
+requirement's projected status instead of looking up a global criterion by ID.
+Keep the receipt revision and digest with the check. An artifact can change
+without a new Goal revision, so refresh its observed state before reusing proof.
+An inherited review retains its original attribution and freshness separately.
+
 Review binds the cumulative requirements and linked work declarations. Changing
 these invalidates its basis. Evidence references are Agent assertions: v0 does
 not resolve or fingerprint the cited artifacts, so editing an artifact requires
@@ -357,6 +373,20 @@ triggers, while retaining separate held-Todo evidence. This suppresses duplicate
 review, not unresolved requirements, existing wait/stop rules or authorized work.
 Agent-supplied artifact references remain assertions; only the existing pinned
 oracle path supplies host-observed file versions.
+
+When a Goal with declared outcomes runs consecutive full checks against the
+same contract and work, a criterion that passes and then fails needs a new
+review even if its exit code matches an earlier failure. The verification
+receipt carries an optional `regression_refs` map for these failed criteria.
+Each reference identifies the intervening pass. Repeating the failure keeps
+the reference stable. A subsequent pass clears it. Only the affected checks
+contribute their references to an outcome checkpoint. This opens a review
+opportunity without granting execution or prescribing a route.
+
+Existing receipts need no migration. Upgrade readers before enabling writers
+that record these references. Older strict readers reject the extended
+receipt. Retain a compatible reader on rollback and preserve the evidence.
+Partial and task-scoped checks cannot establish this full-check sequence.
 
 Status and refresh observe those configured pins from the same canonical snapshot
 as their Todos and checks, using the current source Goal's workspace. A stale

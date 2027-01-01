@@ -894,6 +894,10 @@ def build_result(
     """Shape a host model result block into a valid loopx_turn_result_v0."""
 
     turn_key = str(request.get("turn_key") or "")
+    # Omitted keys inherit the dispatch. Keep a conflict invalid for the executor
+    # without forwarding an untrusted key to receipt or correction lookups.
+    if candidate is not None and candidate.get("turn_key", turn_key) != turn_key:
+        turn_key = ""
     if candidate is None:
         # Fail closed: no typed material claim means a stop, never fabricated
         # progress. This spends no quota.

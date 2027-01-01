@@ -345,3 +345,67 @@ def test_chat_worker_yields_to_interactive_reads_and_restores_on_failed_start(in
         assert sys.getswitchinterval() == pytest.approx(initial)
     finally:
         sys.setswitchinterval(previous)
+
+
+@pytest.mark.parametrize("start", [b"I", b"F"])
+def test_retirement_waits_for_unvisited_queue_without_blocking_control(monkeypatch, start):
+    from queue import SimpleQueue
+    from threading import Event, Lock
+    from types import SimpleNamespace
+    from loopx.hosts import chat_generation as generation
+
+    scanning, release = Event(), Event()
+    hints = SimpleQueue()
+    controller = SimpleNamespace(
+        lock=Lock(), queue_claims=None, turn_done_events={}, session_queue_threads={},
+        retire_session_queues=lambda: hints,
+    )
+    server = SimpleNamespace(
+        runtime_controller=controller, runtime_identity={},
+        chat_store=SimpleNamespace(_recover_turn_completions=lambda: None),
+        background_services=SimpleNamespace(supervise=lambda: None),
+    )
+
+    def recover(_):
+        scanning.set()
+        assert release.wait(10)
+        hints.put("late")
+
+    monkeypatch.setattr(generation, "_recover_queues", recover)
+    monkeypatch.setattr(generation, "_stop_background", lambda _, stopped: stopped.set())
+    control, worker = socket.socketpair()
+    control.settimeout(5)
+
+    def command(code):
+        control.sendall(code)
+        return generation.receive(control)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, control, worker:
+        run = pool.submit(generation.serve_generation, server, worker.detach(), lambda: None)
+        try:
+            assert generation.receive(control)["protocol"] == 1
+            command(start)
+            assert scanning.wait(5)
+            # An in-flight callback can hold the controller lock while
+            # stopping. The listener must still be able to route connections.
+            with controller.lock:
+                command(b"D")
+                until(lambda: command(b"S")["background_stopped"])
+            state = command(b"R")
+            assert state["owned"] == state["wake"] == []
+            assert state["busy"]
+            release.set()
+            wakes = []
+
+            def drained():
+                state = command(b"S")
+                wakes.extend(state["wake"])
+                return not state["busy"]
+
+            until(drained)
+            assert wakes == ["late"]
+            assert command(b"S")["wake"] == []
+        finally:
+            release.set()
+            control.shutdown(socket.SHUT_RDWR)
+        run.result(timeout=5)

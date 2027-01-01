@@ -197,20 +197,26 @@ export function quotaCooldownRequest(params: JsonObject): number | null {
     ? Number((failure.retry as JsonObject).backoff_seconds) : null;
 }
 
-function waitRecheckSeconds(attempt: number): number {
-  return 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
+function waitRecheckSeconds(attempt: number, unitSeconds = 60): number {
+  return unitSeconds * Math.min(60, 2 ** Math.min(attempt - 1, 6));
 }
 
 /** A stopped task can yield to planning or request a fresh check. Neither
- * grants execution. Only malformed replies exhaust automatic retries. */
+ * grants execution. A missing answer can outlast a provider outage. */
 export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: number, waits: number): JsonObject | undefined {
   if (kind === "user_action_required") return {review_if_idle: true};
-  if (proof.delivered_live_steer === true || (!incomplete && waits < 2)) return;
-  if (incomplete === 1) return {recheck: true};
+  if (proof.delivered_live_steer === true) return {recheck: true};
+  if (!incomplete && !waits) return;
+  // The first verified wait also needs its own nomination when the
+  // preferred task cannot run. Scheduled followup still checks cadence.
+  if (incomplete === 1 || waits === 1) return {recheck: true};
   const now = proof.observed_at_ms;
-  if (incomplete > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
+  // Only a journal-confirmed absence can keep cooling down after four
+  // incomplete replies. Malformed claims still need intervention.
+  if (incomplete > 4 && proof.incomplete_result !== "no_typed_host_result") return {};
+  if (typeof now !== "number" || !Number.isSafeInteger(now)
       || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
-  const seconds = incomplete ? 300 * 2 ** (incomplete - 2) : waitRecheckSeconds(waits);
+  const seconds = incomplete ? waitRecheckSeconds(incomplete - 1, 300) : waitRecheckSeconds(waits);
   const due = Date.parse(proof.stop) + seconds * 1000;
   if (!Number.isSafeInteger(due)) return {};
   if (now >= due) return {recheck: true};

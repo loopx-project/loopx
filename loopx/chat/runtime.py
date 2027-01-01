@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -37,7 +37,7 @@ from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
-from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous
 from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
 from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
@@ -186,7 +186,7 @@ class _TurnEventBuffer:
     def _flush_loop(self) -> None:
         while not self.stop_event.wait(self.event_flush_interval_sec):
             try:
-                self.store.flush_events(self.session_id, self.turn_id)
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
             except Exception:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
@@ -199,15 +199,21 @@ class _TurnEventBuffer:
             return
         progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
         try:
-            saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
+            # Only close joins the queue writers. Start must still publish
+            # the upstream identity, and optional progress can defer.
+            with self.store._session_dispatch_lock(self.session_id) if self.closed else nullcontext():
+                saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
         except EffectRuntimeResponseAmbiguous:
             if force:
                 raise
             # A missing progress acknowledgement cannot invalidate a host reply.
             # Keep the snapshot dirty, never resend the upstream invocation.
             saved = False
-        if not saved:
-            self.store.flush_events(self.session_id, self.turn_id)
+        if not saved and not force:
+            # The store keeps the same append IDs even if the acknowledgement
+            # was lost after publication. Mandatory close still drains the queue.
+            with suppress(EffectRuntimeLockTimeout, EffectRuntimeResponseAmbiguous):
+                self.store.flush_events(self.session_id, self.turn_id, defer_if_busy=True)
         self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
@@ -565,7 +571,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     def _start_accepted_turn_worker(
         self, *, session_id: str, turn_id: str, message: str,
-        attachments: list[AttachmentPayload], adapter: ChatRuntimeAdapter, loopx_execution: bool,
+        attachments: list[AttachmentPayload], loopx_execution: bool, adapter: ChatRuntimeAdapter | None = None,
+        prepare_adapter: Callable[[], ChatRuntimeAdapter] | None = None,
     ) -> bool:
         key = (session_id, turn_id)
         done_event = threading.Event()
@@ -579,13 +586,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if self.queue_claims:
                 lease.enter_context(session_owner(self, session_id))
                 target = leased_worker(lease, target)
+            if prepare_adapter is not None:
+                # Publish ownership before slow preparation so a concurrent
+                # queue drain cannot claim the same queued Turn.
+                adapter = prepare_adapter()
+            if adapter is None:
+                raise ValueError("accepted Turn requires an adapter")
             worker = threading.Thread(target=target, kwargs={
                 "session_id": session_id, "turn_id": turn_id, "message": message, "attachments": attachments,
                 "adapter": adapter, "loopx_execution": loopx_execution, "done_event": done_event}, daemon=True)
             worker.start()
-        except Exception:
-            lease.close()
-            self._release_done_event(key, done_event, drop_before_notify=True)
+        except Exception as exc:
+            try:
+                if prepare_adapter is not None:
+                    self._fail_queue_preparation(session_id, turn_id, exc)
+            finally:
+                lease.close()
+                self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
 
@@ -1358,7 +1375,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             error_code="host_gate", gate=None,
                         )
                     retry_binding["sha256"] = binding
-                    if (session.get("project_context") is not None
+                    if ((session.get("project_context") is not None or session.get("steward_context") is not None)
                             and self.project_contexts.conversation_bindings is not None):
                         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
                         message = ChatExternalConversations.for_controller(self).prepare_continuation_input(

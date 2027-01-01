@@ -184,11 +184,29 @@ Cells show passes out of 24 and tokens per success (input including cache once p
 
 Automatic snippets minimized tokens per success on this template for both families. Full receipts also changed metadata. Pass differences versus snippets were inconclusive. Independent single-turn repairs (six opposing policy pairs sharing one baseline generation each) moved Astra from 6/12 to 11/12 and 30B from 1/12 to 0/12. Scoring required regression and target behavior without citation credit. Cross-task transfer and §9 qualification remain unproven.
 
-The command below selects only A0 and auto_short, serially. The full panel shuffles all 24 permutations with seed 530, sharing each mapping across arms with fixed display order. Request-scoped locate precedes one probe search, capped at 420 characters per snippet and 3400 overall. Sentinels skip prefetch. Harness queries do not establish model adoption. The historical experiment constrained model actions. The live executor reproduces the comparison design and requires fresh timing and token measurements.
+### Automatic excerpt comparisons
+
+Record which component supplied `auto_short` before comparing runs.
+
+| Path | Read and accounting unit |
+| --- | --- |
+| M4 harness, [`_short_history`](../../../benchmark/microbench/m4_live_replay.py) | Request-scoped `locate`, then one `search --query probe --compact` on the first binding if available. Python slices each returned snippet to 420 Unicode code points and the newline-joined text to 3,400 code points, including separators. This command uses the provider’s default limit of five hits, so the joined text can be shorter. Sentinels skip prefetch. The executor receives the text without retrieval credentials. |
+| [Workbench Goal prompt](worker-session-retrieval-v0.md#workbench-automatic-excerpts), #12991 at `026ac62c39` | One authorized timeline on a matching signal and at most one relevant clipped-row read. Up to 800 UTF-16 code units of excerpt bodies, plus references and framing. A supplementary character such as `U+20000` uses two units here and one Python code point. |
+
+The command below runs only the serial M4 pair `A0` / `auto_short`. Seed 530 shuffles all 24 candidate permutations with the same mapping per pair and fixed display order. Prefetch measures delivery. Model adoption requires separate evidence. The historical experiment constrained model actions, so remeasure timing and tokens for the live executor.
 
 ```sh
 uv run --extra test python -m benchmark.microbench.run --suite m4 --tier 1 --live --m4-pair-limit 24 --m4-permuted-comparison
 ```
+
+**Workbench evaluation still open.** #12991 reports an exploratory three-pair replay on an earlier build. Its seeded worker reports and synthetic slice tests establish boundary behavior only. The following product comparison has **not run** as part of this documentation update.
+
+| Paired inputs with identical authorization and cutoff | Compare `off` with `auto_short` on the same build |
+| --- | --- |
+| First lightweight fork, repeated failure, worker awaiting verification | Record source and cutoff fidelity, timeline and slice calls, evidence use, repeated dead ends and independently verified success. |
+| Ordinary turn, recovered retry, stale Goal instance | Check for zero automatic reads and unchanged prompt text where applicable. Count local checks, wall time and full token cost, including failures and cache usage. |
+
+Keep the §9 two-family gate separate. Neither the M4 pair nor this proposed comparison qualifies the full `A0`, `A1/T_gated`, `A1/T_passive`, `D_oracle`, `A3` matrix with sentinels. Keep `promptMode=off` as the default.
 
 ## Appendix B. Rejected alternatives
 

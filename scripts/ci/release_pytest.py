@@ -69,5 +69,8 @@ if __name__ == "__main__":
     partition = Partition()
     result = pytest.main(plugins=[partition])
     if result == pytest.ExitCode.OK:
-        partition.write(destination)
+        if "--collect-only" in sys.argv:
+            destination.write_text(json.dumps(sorted(partition.collected)), encoding="utf-8")
+        else:
+            partition.write(destination)
     sys.exit(result)

@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 from ...extensions.background_runtime import HostedWorker
 
+from ..issue_fix.github_public import read_public_repository_delivery as _public_repository_read
 from . import _root, _read, _write, _hash, authority, target_authority
 from .tracking import _entry, _now
 from ...file_lock import (
@@ -231,6 +232,7 @@ def report(
     workspace=None,
     request_revision=None,
     remaining_work=None,
+    repository_delivery=None,
     private_return_only=False,
     expected_previous_result_key=None,
 ):
@@ -260,6 +262,7 @@ def report(
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
+                repository_delivery=repository_delivery,
                 private_return_only=private_return_only,
                 expected_previous_result_key=expected_previous_result_key,
             )
@@ -275,6 +278,11 @@ def report(
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
+    if repository_delivery is not None:
+        audience_text += "\n" + json.dumps(repository_delivery, ensure_ascii=False)
+        if (isinstance(repository_delivery, dict) and "patch_sha256" in repository_delivery
+                and route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]):
+            raise ValueError("blocked patch details require a private return")
     if (route["channel_id"] != "peer" and not conversation_scope(route)["private_conversation"]
             and not scan_public_boundary_text(audience_text)["ok"]):
         raise ValueError("reply contains private boundary material; write an audience-safe conclusion")
@@ -303,6 +311,8 @@ def report(
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,
+            repository_delivery=repository_delivery,
+            repository_reader=_public_repository_read,
             include_replay=private_return_only,
         ),
         "status": (

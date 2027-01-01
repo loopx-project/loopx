@@ -15,6 +15,7 @@ import {
 import {
   METRIC_POINT_STATUSES,
   readGoalAcceptanceTree,
+  projectGoalAcceptanceTree,
   METRIC_RUNNER_STRATEGIES,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
 import {
@@ -51,6 +52,32 @@ function buildSignedAttestation(overrides: Record<string, unknown> = {}): Record
   payload.attestation_sha256 = createHash("sha256").update(canonical).digest("hex");
   return payload;
 }
+
+test("explicit inspection distinguishes a missing default command from an unverified result", () => {
+  const input = { goal_id: "setup", objective: "Preserve the release behavior" };
+  const bare = bootstrapAcceptanceTree(input);
+  const inspect = (tree: typeof bare) =>
+    projectGoalAcceptanceTree({ goal_acceptance_tree: tree }, input.goal_id, { inspectTree: true });
+  const stored = structuredClone(bare);
+  const view = inspect(bare);
+  assert.match(String(view?.setup_hint), /evolve-tree.*update_gates.*check_argv/);
+  assert.equal(view?.turn_guidance, undefined);
+  assert.deepEqual(bare, stored);
+  assert.equal(projectGoalAcceptanceTree({goal_acceptance_tree: bare}, input.goal_id)?.setup_hint, undefined);
+  assert.equal(projectGoalAcceptanceTree({}, input.goal_id, {inspectTree: true}), null);
+  const gate = { id: bare.gates[0].id, title: "Existing check" };
+  for (const custom of [
+    { ...gate, check_argv: ["verify"] },
+    { ...gate, threshold: { operator: "<=", value: 1, unit: "ms" } },
+    { ...gate, external_pack_id: "external" },
+    { ...gate, added_by: "owner" },
+    { ...gate, id: "gate.manual" },
+  ]) {
+    const tree = bootstrapAcceptanceTree({ ...input, gates: [custom] });
+    assert.equal(tree.gates[0].verdict, "unverified");
+    assert.equal(inspect(tree)?.setup_hint, undefined);
+  }
+});
 
 test("cold-start bootstrapAcceptanceTree uses zero-regex deterministic skeleton and adapts climbing_curve vs compact_gates from structured metrics", () => {
   // Bare cold-start with numeric prose ("<= 15ms", "<=4 跳") never regex-guesses thresholds or metrics
@@ -493,6 +520,15 @@ test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryp
     "passed",
   );
   assert.equal(afterPass.metrics[0]!.ratchet.best_value, 33.5);
+
+  const pinned = bootstrapAcceptanceTree({
+    goal_id: "separate-checks", objective: "Require the local gate",
+    gates: [{ id: "gate.local", title: "Local", external_pack_id: "loopx-core-deep",
+      check_argv: ["check"], validation_files: [{ path: "policy", sha256: "a".repeat(64) }] }],
+  });
+  assert.throws(() => evaluateAcceptanceTree(pinned, {
+    external_attestations: [passAttestation],
+  }), /bind external attestations separately/);
 
   // Reject dry-run verify-only and tampered/path-leaking attestations
   assert.throws(
@@ -1640,3 +1676,27 @@ for (const provider of ["file", "sqlite"] as const) {
     }
   });
 }
+
+test("gate-only milestones require the latest passes to agree on the candidate", () => {
+  const base = bootstrapAcceptanceTree({
+    goal_id: "rollout", objective: "Preserve restart and follow future policy changes",
+    gates: [{ id: "gate.restart", title: "Restart" }, { id: "gate.policy", title: "Policy" }],
+  });
+  const restart = { gate_id: "gate.restart", passed: true };
+  const policy = { gate_id: "gate.policy", passed: true };
+  const first = evaluateAcceptanceTree(base, { candidate_ref: "a", gate_results: [restart] });
+  const split = evaluateAcceptanceTree(first, { candidate_ref: "b", gate_results: [policy] });
+  assert.deepEqual(split.gates.map(g => g.verdict), ["passed", "passed"]);
+  assert.equal(split.milestone_status, "cold_start_ready");
+  const same = evaluateAcceptanceTree(split, { candidate_ref: "b", gate_results: [restart] });
+  assert.equal(same.milestone_status, "gates_verified");
+  // A historical pass for B remains useful to metrics but is not the latest result.
+  const changed = evaluateAcceptanceTree(same, { candidate_ref: "c", gate_results: [policy] });
+  assert.equal(changed.milestone_status, "cold_start_ready");
+  const mixed = evaluateAcceptanceTree(base, {
+    gate_results: [{ ...policy, candidate_ref: "b" }, { ...restart, candidate_ref: "a" }],
+  });
+  assert.equal(mixed.milestone_status, "cold_start_ready");
+  assert.equal(evaluateAcceptanceTree(first, { gate_results: [policy] }).milestone_status, "cold_start_ready");
+  assert.equal(evaluateAcceptanceTree(base, { gate_results: [restart, policy] }).milestone_status, "gates_verified");
+});

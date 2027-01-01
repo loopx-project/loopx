@@ -197,8 +197,6 @@ def test_saved_pin_waits_only_for_one_active_observation(tmp_path, monkeypatch, 
 def test_pinned_login_rechecks_only_transient_reads(tmp_path, monkeypatch, case):
     import subprocess
 
-    from loopx_codex_provider_routing import native
-
     home = tmp_path / "native"
     owner = NativeAccounts(tmp_path / "state", clock=lambda: 100)
     owner.root.mkdir(parents=True, mode=0o700)

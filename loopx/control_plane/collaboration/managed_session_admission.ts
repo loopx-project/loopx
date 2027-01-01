@@ -13,7 +13,7 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
-import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
+import { unresolvedHostStart, unstartedHost } from "../turn_driver/turn_journal_effect_readback.ts";
 import {
   goalAgentConversationIdentity,
   resolveConversationScope,
@@ -223,11 +223,18 @@ function lastExecutorHandoff(session: JsonObject) {
   return {previous, source, at};
 }
 
+// Legacy attempts can lack both observations. Every recorded binding must agree.
+function matchesAttemptThread(prior: JsonObject, thread: unknown): boolean {
+  return [prior.accepted_thread_id, prior.source_thread_id].every(id =>
+    id === undefined || (typeof id === "string" && !!id && id === thread));
+}
+
 /** The immediately preceding executor may differ. Never change the
  * revision set, checkout or actor and never authorize a task replay. */
 function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
   const move = lastExecutorHandoff(session);
-  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  if (!move || !matchesAttemptThread(prior, move.previous.thread_id)
+      || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
   const {previous, source, at: cutover} = move;
   const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
@@ -419,6 +426,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
+  if (!moved && !matchesAttemptThread(prior, session.upstream_thread_id)) return false;
   if (basis.selection_event !== undefined) {
     const receiver = operation.endsWith(".precommit-retry");
     // An older untyped failure with a verified missing claim can use
@@ -618,7 +626,8 @@ function quotaRecoveryAttempt(
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
     return {retry_allowed: false};
   }
-  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request)
+    && matchesAttemptThread(prior, session.upstream_thread_id);
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
@@ -655,19 +664,18 @@ function quotaRecoveryAttempt(
     ? request.todo_id === null
     : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    // Stop is durable before Chat changes status. Even server_restarted can mask it.
-    if (!sameRequest || !validTarget || prior.interrupt_requested !== false
-        || (prior.source_thread_id !== undefined && (typeof prior.source_thread_id !== "string"
-            || !prior.source_thread_id || prior.source_thread_id !== session.upstream_thread_id))) {
+    // Neither a missing nor an earlier journal can clear a recorded Stop or upstream launch.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false || prior.upstream_turn_id !== null) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+    // A worker can finish externally after Chat restarts. Respect the original Turn decision.
+    const restartable = basis.journal === "absent" ? basis.inspection == null : (
       basis.journal === "present" && matchesTurnJournal(inspection)
-      && unresolvedHostStart(inspection)
+      && unstartedHost(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
-    if (!unspentRestartJournal) return {retry_allowed: false};
+    if (!restartable) return {retry_allowed: false};
     return afterDelay("server_restarted");
   }
   if (transientPrehost) {
@@ -756,7 +764,11 @@ function isValidManagedActor(
 
 function managedPermission(session: JsonObject, host: string) {
   if (host === "oar") return "unrestricted_explicit";
-  const mode = session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  return session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+}
+
+function requireManagedPermission(session: JsonObject, host: string) {
+  const mode = managedPermission(session, host);
   if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
   return mode;
 }
@@ -1128,7 +1140,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     // Managed work consumes the checked Core envelope. Other work kinds
     // retain their existing evidence contracts, including observation.
     defer_manager_status: request.work_kind === "native_turn",
-    ...(request.work_kind === "native_turn" ? {session_permission_mode: managedPermission(session, expectedHost)} : {}),
+    ...(request.work_kind === "native_turn" ? {session_permission_mode: requireManagedPermission(session, expectedHost)} : {}),
     ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 

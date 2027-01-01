@@ -18,12 +18,16 @@ from ..capabilities.native_chat.steward_turn_common import as_dict, as_mapping, 
 def _matching_lease(
     controller: Any, request: Mapping[str, object], lease: Mapping[str, object] | None,
 ) -> dict[str, Any] | None:
-    from ..capabilities.native_chat.steward_commands import native_command
+    from ..capabilities.native_chat.project_context import native_goal_source
+    from ..control_plane.work_items.task_lease import inspect_task_lease
 
-    actor = as_mapping(request["actor"])
-    observed = as_optional_dict(native_command(controller, [
-        "task-lease", "inspect", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"]),
-    ]).get("lease"))
+    # Use the CLI's typed reader directly so a busy read remains distinguishable
+    # from a refused lease. Mutations still use their original command path.
+    goal = str(as_mapping(request["actor"])["goal_id"])
+    registry, root = native_goal_source(controller, goal)
+    observed = as_optional_dict(inspect_task_lease(
+        registry_path=registry, runtime_root=root, goal_id=goal, todo_id=str(request["todo_id"]),
+    ).get("lease"))
     if not observed or not lease or any(
         observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version")
     ):

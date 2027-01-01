@@ -1343,6 +1343,10 @@ def cross_runtime_lock_witness(path: Path) -> dict[str, object]:
     return {"target": str(path.resolve()), **owner}
 
 
+class _MarkerBusy(Exception):
+    """An expected miss during nonblocking acquisition."""
+
+
 @contextmanager
 def exclusive_mutation_file_lock(
     path: Path,
@@ -1353,6 +1357,7 @@ def exclusive_mutation_file_lock(
     stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
+    _probe: bool = False,
 ) -> Iterator[Path]:
     """Hold the existing TypeScript mutation marker and its token/claim protocol."""
 
@@ -1396,6 +1401,8 @@ def exclusive_mutation_file_lock(
                     continue
                 now = time.monotonic()
             if now >= deadline:
+                if _probe:
+                    raise _MarkerBusy from None
                 raise _timeout_error(
                     path,
                     kernel_fence=False,
@@ -1446,12 +1453,12 @@ def try_execution_file_lock(
         try:
             stack.enter_context(exclusive_mutation_file_lock(
                 path, policy=LockAcquisitionPolicy.SINGLE_FLIGHT, timeout_seconds=0,
-                agent_id=agent_id, operation=operation,
+                agent_id=agent_id, operation=operation, _probe=True,
             ))
             ownership = stack.enter_context(try_exclusive_file_lock(
                 path, preserve_holder=preserve_holder, agent_id=agent_id, operation=operation,
             ))
-        except LockAcquireTimeoutError:
+        except (_MarkerBusy, LockAcquireTimeoutError):
             ownership = None
         if ownership is None:
             stack.close()
@@ -1468,15 +1475,19 @@ def exclusive_cross_runtime_file_lock(
     stale_probe_interval_seconds: float = 0.0,
     agent_id: str | None = None,
     operation: str | None = None,
+    deadline: float | None = None,
 ) -> Iterator[Path]:
     """Source writers retain their existing order: mutation marker, then kernel."""
+    def remaining() -> float | None:
+        return timeout_seconds if deadline is None else max(0.0, deadline - time.monotonic())
+
     with exclusive_mutation_file_lock(
-        path, policy=policy, timeout_seconds=timeout_seconds,
+        path, policy=policy, timeout_seconds=remaining(),
         poll_interval_seconds=poll_interval_seconds, stale_probe_interval_seconds=stale_probe_interval_seconds,
         agent_id=agent_id, operation=operation,
     ):
         with exclusive_file_lock(
-            path, policy=policy, timeout_seconds=timeout_seconds,
+            path, policy=policy, timeout_seconds=remaining(),
             poll_interval_seconds=poll_interval_seconds, agent_id=agent_id, operation=operation,
         ) as lock_path:
             yield lock_path

@@ -284,3 +284,31 @@ test("every backoff/reset interval respects the owner floor without a 60-minute 
   assert.throws(() => progression({progression: [1], min_interval_minutes: -1}));
   assert.throws(() => progression({progression: [1], min_interval_minutes: 1.5}));
 });
+
+test("resuming a named reservation reacquires only the displaced agent slot", async t => {
+  const root = await mkdtemp(join(tmpdir(), "cadence-displaced-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const scope = {runtime_root: root, goal_id: "fixture", agent_id: "a"};
+  const policy = {...scope, operation: "configure", owner_reference: "fixture-owner", execute: true};
+  await manage({...policy, expected_revision: 0, min_interval_minutes: 1});
+  await manage({...policy, expected_revision: 1, automation_id: "hourly", min_interval_minutes: 60});
+  const path = cadenceStorePath(root, scope.goal_id);
+  const start = (request_id: string, automation_id: string, now_ms: number) =>
+    admit({...scope, request_id, automation_id, now_ms, trigger_at_ms: now_ms});
+
+  await start("original", "hourly", 0);
+  assert.equal((await start("sibling", "other", 60_000)).admitted, true);
+  const before = await readFile(path, "utf8");
+  const wait = await start("original", "hourly", 119_999);
+  assert.equal(wait.admitted, false);
+  assert.equal(wait.next_eligible_at_ms, 120_000);
+  assert.equal(await readFile(path, "utf8"), before);
+
+  assert.equal((await start("original", "hourly", 120_000)).resumed, true);
+  assert.equal((await start("original", "hourly", 120_001)).resumed, true);
+  await confirm({...scope, automation_id: "hourly", request_id: "original"});
+  assert.equal((await start("early", "other", 179_999)).admitted, false);
+  assert.equal((await start("due", "other", 180_000)).admitted, true);
+  assert.equal((await start("early-next", "hourly", 3_599_999)).admitted, false);
+  assert.equal((await start("due-next", "hourly", 3_600_000)).admitted, true);
+});
