@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from loopx.control_plane import effect_runtime
+from loopx.control_plane.runtime import private_permissions
 from loopx.control_plane.runtime.private_permissions import (
     _WIN_ERROR_HANDLE_EOF,
     _WIN_ERROR_MORE_DATA,
@@ -65,9 +66,11 @@ def _hard_linked_leaf(tmp_path: Path) -> tuple[Path, Path, bytes]:
             pytest.skip("this host cannot create a hard link")
         raise
     protect_private_path(link)
-    info = link.lstat()
-    external = sentinel.lstat()
-    assert not stat.S_ISLNK(info.st_mode)
+    if os.name != "nt":
+        assert not stat.S_ISLNK(link.lstat().st_mode)
+    with link.open("rb") as opened, sentinel.open("rb") as original_file:
+        info = os.fstat(opened.fileno())
+        external = os.fstat(original_file.fileno())
     assert stat.S_ISREG(info.st_mode)
     assert info.st_ino == external.st_ino and info.st_dev == external.st_dev
     assert info.st_nlink == 2
@@ -81,10 +84,10 @@ def test_exclusive_private_leaf_is_admitted(tmp_path: Path) -> None:
     descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         require_private_path(leaf, descriptor=descriptor)
+        assert os.fstat(descriptor).st_nlink == 1
     finally:
         os.close(descriptor)
     assert leaf.read_bytes() == payload
-    assert leaf.stat().st_nlink == 1
 
 
 def test_private_directory_keeps_its_ordinary_link_count(tmp_path: Path) -> None:
@@ -130,7 +133,8 @@ def test_snapshot_read_rejects_a_hard_linked_leaf_without_changing_it(tmp_path: 
             timeout=10,
         )
     assert sentinel.read_bytes() == original
-    assert link.stat().st_nlink == 2
+    with link.open("rb") as opened:
+        assert os.fstat(opened.fileno()).st_nlink == 2
 
 
 def test_windows_exclusive_leaf_name_qualification_uses_verified_volume_root() -> None:
@@ -155,6 +159,9 @@ def test_windows_exclusive_leaf_name_qualification_uses_verified_volume_root() -
         [r"\tmp\loopx-effect-1\response.json", r"\tmp\outside\sentinel.json"],
         [r"\tmp\loopx-effect-1\response.json", r"\tmp\loopx-effect-10\sibling.json"],
         [r"\tmp\loopx-effect-1\response.json", r"\tmp\loopx-effect-1\sub\nested.json"],
+        # A case-sensitive directory can retain distinct names after long-name expansion.
+        [r"\tmp\loopx-effect-1\response.json", r"\tmp\LoopX-effect-1\sibling.json"],
+        [r"\tmp\loopx-effect-1\Response.json"],
         [r"relative\response.json"],
         [],
     ):
@@ -162,6 +169,19 @@ def test_windows_exclusive_leaf_name_qualification_uses_verified_volume_root() -
             _require_windows_exclusive_leaf_names(
                 bad_names, allowed_parent=parent, volume_root=vol_root, expected_leaf=leaf,
             )
+
+
+def test_windows_file_identity_needs_a_successful_full_width_read(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(private_permissions, "sys", SimpleNamespace(platform="win32"))
+    kernel = SimpleNamespace(
+        GetFileInformationByHandle=lambda *_: True,
+        GetFileType=lambda *_: 1,
+        GetFileInformationByHandleEx=lambda *_: False,
+    )
+    with pytest.raises(OSError):
+        private_permissions._win_read_handle_facts(kernel, 42, directory=False)
 
 
 def test_windows_file_name_enumeration_handles_more_data_and_handle_eof() -> None:
