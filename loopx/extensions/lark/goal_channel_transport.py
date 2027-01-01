@@ -19,7 +19,6 @@ from .identity_shapes import (  # noqa: F401
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
 from .cli_transport import CommandRunner
-from .outbound import lark_goal_channel_readback_matches
 
 SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 REQUIRED_GOAL_TOPIC_SCOPES = ("im:message", "im:message:readonly")
@@ -433,6 +432,8 @@ def message_readback_verified(
     if result.get("returncode") != 0:
         return False
     try:
+        from .outbound import lark_goal_channel_readback_matches
+
         return lark_goal_channel_readback_matches(
             payload=json_payload(result),
             message_id=message_id,
@@ -441,7 +442,7 @@ def message_readback_verified(
             expected_goal_id=expected_goal_id,
             allow_missing_chat_id=allow_missing_chat_id,
         )
-    except (OSError, RuntimeError, ValueError):
+    except (ImportError, OSError, RuntimeError, ValueError):
         # A local verifier failure must still let the caller persist the send.
         return False
 
