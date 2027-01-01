@@ -67,13 +67,32 @@ function normalizeArchiveInput(raw: CoordinationTodoArchiveInput): CoordinationT
   };
 }
 
-function archiveReceipt(input: CoordinationTodoArchiveInput, requestSha: string) {
+/** Replay and projection acknowledgement must verify the same historical result. */
+export function archiveReceipt(input: Omit<CoordinationTodoArchiveInput, "now">) {
+  const requestSha = canonicalAuthoritySha256({
+    goal_id: input.goal_id,
+    role: input.role,
+    max_active_done: input.max_active_done,
+    ...(input.todo_id === undefined ? {} : {todo_id: input.todo_id}),
+    dry_run: input.dry_run,
+    ...(input.expected_provider_revision === undefined ? {} : {
+      expected_provider_revision: input.expected_provider_revision,
+    }),
+  });
   return new CoordinationCommandReceipt({result_schema: COORDINATION_TODO_ARCHIVE_RESULT_SCHEMA,
     identity: {schema_version: COORDINATION_TODO_ARCHIVE_RECEIPT_SCHEMA,
       operation_id: input.operation_id, goal_id: input.goal_id, request_sha256: requestSha},
     failure: archiveFailure,
     decode(original) {
       const result = commandReceiptResult(original);
+      // A targeted no-op never writes a receipt. A committed selection must
+      // name exactly the requested Todo, even when the envelope matches.
+      const {todo_id, moved_count, moved_todo_ids} = result.fields;
+      if (input.todo_id !== undefined && (!result.changed || todo_id !== input.todo_id ||
+          moved_count !== 1 || !Array.isArray(moved_todo_ids) ||
+          moved_todo_ids.length !== 1 || moved_todo_ids[0] !== input.todo_id)) {
+        throw new AuthorityStoreProtocolError("archive receipt does not confirm the requested Todo");
+      }
       return {...result, fields: {...result.fields, operation_id: input.operation_id}};
     }});
 }
@@ -93,19 +112,9 @@ export async function executeCoordinationTodoArchiveCompleted(
       error instanceof Error ? error.message : "invalid Todo archive request",
     );
   }
-  const requestSha = canonicalAuthoritySha256({
-    goal_id: input.goal_id,
-    role: input.role,
-    max_active_done: input.max_active_done,
-    ...(input.todo_id === undefined ? {} : {todo_id: input.todo_id}),
-    dry_run: input.dry_run,
-    ...(input.expected_provider_revision === undefined ? {} : {
-      expected_provider_revision: input.expected_provider_revision,
-    }),
-  });
   // Preview observes the current snapshot without consuming or replaying a
   // durable operation identity. Historical receipts precede current-head CAS.
-  const receipt = archiveReceipt(input, requestSha);
+  const receipt = archiveReceipt(input);
   if (!input.dry_run) {
     const replay = await receipt.read(store);
     if (replay !== null) return replay;
@@ -207,12 +216,6 @@ export async function executeCoordinationTodoArchiveCompleted(
     projection: head.head,
     mutations,
   });
-  commit.receipts = [{
-    schema_version: COORDINATION_TODO_ARCHIVE_RECEIPT_SCHEMA,
-    operation_id: input.operation_id,
-    goal_id: input.goal_id,
-    request_sha256: requestSha,
-    result,
-  }];
-  return archiveReceipt(input, requestSha).commit(store, commit);
+  commit.receipts = [{...receipt.contract.identity, result}];
+  return receipt.commit(store, commit);
 }
