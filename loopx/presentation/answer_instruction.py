@@ -49,9 +49,11 @@ def conversation_answer_instruction() -> str:
 
 
 REPOSITORY_HANDOFF = (
-    "For an authorized public GitHub change, set brief.repository_delivery to the exact owner/repo on first handoff. "
-    "Acceptance text alone cannot retain that obligation. Require a reviewable PR and head or verified main adoption. "
-    "Check the actual change against the task before claiming success. "
+    "Only for an already authorized public GitHub change, set brief.repository_delivery=owner/repo on first handoff. "
+    "Verify PR + head or main adoption against task. No grant. "
+)
+REPOSITORY_HANDOFF_GUIDANCE = (
+    REPOSITORY_HANDOFF + "Acceptance text alone cannot retain that obligation. Require a reviewable PR and head or verified main adoption. "
     "Omit for advice, read-only, local-only, private, unchanged or unauthorized work. This grants no permissions. "
 )
 
@@ -59,7 +61,7 @@ REPOSITORY_HANDOFF = (
 def collaboration_brief_instruction() -> str:
     """Carry the reader contract with the original work, without new authority."""
     return (
-        REPOSITORY_HANDOFF + "When delegating, preserve the complete goal, relevant corrections, intended "
+        REPOSITORY_HANDOFF_GUIDANCE + "When delegating, preserve the complete goal, relevant corrections, intended "
         "reader, language and original result destination in the collaboration brief. "
         "Require a complete, useful answer for that reader through the original return "
         "path, with the outcome first, explained terms, meaningful comparisons, evidence, "

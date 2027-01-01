@@ -1483,7 +1483,7 @@ def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | 
                            execution_mode: bool, work_dir: Path | None = None,
                            agent_id: str | None = None) -> NativeRuntimeContextDict:
     """Compose the shared native adapter inputs in their construction owner."""
-    from ...chat.manager import MANAGER_AGENT_GOAL_ID, has_managed_manager_workspace, manager_skill_text
+    from ...chat.manager import MANAGER_AGENT_GOAL_ID, native_manager_guidance
 
     runtime_profile = str(manager_profile["runtime_profile"]) if manager_profile else "restricted"
     if (
@@ -1491,16 +1491,14 @@ def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | 
         and goal_id == MANAGER_AGENT_GOAL_ID
         and agent_id in {"codex", "antigravity"}
         and not execution_mode
-        and has_managed_manager_workspace(work_dir)
     ):
-        # Codex and Antigravity natively load work_dir/AGENTS.md into session context.
-        # In trusted_owner mode they can also read .agents/skills/loopx-manager/SKILL.md on demand.
-        deduped_objective = "" if runtime_profile == "trusted_owner" else manager_skill_text()
-        return {
-            "objective": deduped_objective,
-            "runtime_profile": runtime_profile,
-            "workspace_instructions_loaded": True,
-        }
+        guidance = native_manager_guidance(work_dir, runtime_profile=runtime_profile, objective=objective)
+        if guidance is not None:
+            inline, managed = guidance
+            if managed:
+                return {"objective": inline, "runtime_profile": runtime_profile, "workspace_instructions_loaded": True}
+            if not project_coordination:
+                return {"objective": inline, "runtime_profile": runtime_profile}
     return {
         "objective": controller._session_objective(
             goal_id=goal_id,
