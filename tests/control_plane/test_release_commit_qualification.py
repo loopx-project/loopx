@@ -970,6 +970,9 @@ def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Pat
     with pytest.raises(RuntimeError, match="@botiverse/oar"):
         main(args)
     assert not (out / "receipt-pytest.json").exists()
+    assert not (out / "pytest-shards-process-summary.json").exists()
+    assert not (out / "pytest-summary.json").exists()
+    assert (out / "pytest-shard-1-process-summary.json").is_file()
 
 
 def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
@@ -1001,6 +1004,12 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
     assert main([*args, "--preflight-since", "HEAD", "--finalize"]) == 0
     assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["passed_count"] == 3
     shards = out / "pytest-shards-process-summary.json"
+    aggregates = [out / "receipt-pytest.json", shards, out / "pytest-summary.json"]
+    previous = [path.read_bytes() for path in aggregates]
+    assert main([*args, "--preflight-since", "HEAD", "--only-preflight"]) == 0
+    assert [path.read_bytes() for path in aggregates] == previous
+    assert main([*args, "--preflight-since", "HEAD"]) == 0
+    assert not any(path.exists() for path in aggregates)
     for options, reused in (([], True), (["--no-resume"], False)):
         assert main([*args, *options]) == 0
         assert json.loads(shards.read_bytes())["shards"][0]["resumed"] is reused

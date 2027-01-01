@@ -1136,12 +1136,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_dir: Path) -> int:
-    # A full retry supersedes its aggregate even if preparation or preflight fails.
-    # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
     full_run = not args.only_verify_tree and (args.preflight_since is None or args.finalize)
     if not args.only_verify_tree and not args.only_preflight:
-        pytest_receipt.unlink(missing_ok=True)
+        # Invalidate the whole wave together, even if preparation fails.
+        # Individual shard evidence remains available for validated resume.
+        for path in (
+            pytest_receipt, output_dir / "pytest-shards-process-summary.json", output_dir / "pytest-summary.json",
+        ):
+            path.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     previous = None
     reviewed_revision = args.verify_tree_revision or ""
