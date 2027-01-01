@@ -37,37 +37,9 @@ def run_json_cli(
     cwd: Path | None = None,
     include_returncode: bool = True,
 ) -> dict[str, Any]:
-    command = [
-        sys.executable,
-        "-m",
-        "loopx.cli",
-        "--registry",
-        str(registry_path),
-        "--format",
-        "json",
-        *args,
-    ]
-    if runtime_root is not None:
-        command[5:5] = ["--runtime-root", str(runtime_root)]
-    result = subprocess.run(
-        command,
-        cwd=cwd or REPO_ROOT,
-        check=False,
-        # This helper consumes machine JSON. Keep model-facing transport in
-        # the parent; native-context fixtures declare it explicitly in argv.
-        env={**os.environ, "LOOPX_CONTEXT_DELIVERY": "off"},
-        text=True, encoding="utf-8", errors="replace",
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        raise AssertionError(result.stdout + result.stderr)
-    if not result.stdout.strip():
-        raise AssertionError(f"empty CLI output for {command!r}: {result.stderr}")
-    payload = json.loads(result.stdout)
-    if not isinstance(payload, dict):
-        raise AssertionError(f"expected JSON object for {command!r}: {payload!r}")
+    code, payload = _invoke_json_cli(args, registry_path, runtime_root, cwd, require_success=True)
     if include_returncode:
-        payload["_returncode"] = result.returncode
+        payload["_returncode"] = code
     return payload
 
 
@@ -82,6 +54,17 @@ def run_json_cli_result(
     Callers can validate or replay the returned wire without test metadata
     changing content commitments or overwriting a producer-owned field.
     """
+    return _invoke_json_cli(args, registry_path, runtime_root, cwd, require_success=False)
+
+
+def _invoke_json_cli(
+    args: tuple[str, ...],
+    registry_path: Path,
+    runtime_root: Path | None,
+    cwd: Path | None,
+    *,
+    require_success: bool,
+) -> tuple[int, dict[str, Any]]:
     command = [
         sys.executable,
         "-m",
@@ -98,12 +81,15 @@ def run_json_cli_result(
         command,
         cwd=cwd or REPO_ROOT,
         check=False,
-        # Match run_cli: machine consumers need the raw projection, not the
-        # model-facing navigation wrapper. Explicit argv can still opt in.
-        env={**os.environ, "LOOPX_CONTEXT_DELIVERY": "off"},
+        # Run this harness's CLI even when a release or the fixture cwd
+        # contains another copy. Machine callers opt into navigation via argv.
+        env={**os.environ, "PYTHONSAFEPATH": "1", "PYTHONPATH": str(REPO_ROOT),
+             "LOOPX_CONTEXT_DELIVERY": "off"},
         text=True, encoding="utf-8", errors="replace",
         capture_output=True,
     )
+    if require_success and result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
     if not result.stdout.strip():
         raise AssertionError(f"empty CLI output for {command!r}: {result.stderr}")
     payload = json.loads(result.stdout)
