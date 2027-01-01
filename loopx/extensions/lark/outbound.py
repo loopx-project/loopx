@@ -188,6 +188,7 @@ def lark_readback_matches_outbound(
 def lark_goal_channel_readback_matches(
     *, payload: Mapping[str, Any], message_id: str, expected_text: str,
     expected_chat_id: str | None, expected_goal_id: str | None,
+    allow_missing_chat_id: bool = False,
 ) -> bool:
     return invoke_ts_module_export(
         _TS_OUTBOUND_MODULE,
@@ -198,5 +199,6 @@ def lark_goal_channel_readback_matches(
             "expectedText": expected_text,
             "expectedChatId": expected_chat_id,
             "expectedGoalId": expected_goal_id,
+            "allowMissingChatId": allow_missing_chat_id,
         },
     ) is True

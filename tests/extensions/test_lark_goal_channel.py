@@ -2071,11 +2071,17 @@ def _write_bound_kanban(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.mark.parametrize(
-    ("marker", "pinned", "verified"),
-    [(GOAL_ID, False, False), (GOAL_ID, True, True), (GOAL_ID + "-other", True, False)],
+    ("marker", "chat_id", "pinned", "verified"),
+    [
+        (GOAL_ID, CHAT_ID, False, False),
+        (GOAL_ID, CHAT_ID, True, True),
+        (GOAL_ID, None, True, True),
+        (GOAL_ID, "oc_other", True, False),
+        (GOAL_ID + "-other", CHAT_ID, True, False),
+    ],
 )
 def test_doctor_requires_live_control_message_and_pin(
-    tmp_path: Path, marker: str, pinned: bool, verified: bool,
+    tmp_path: Path, marker: str, chat_id: str | None, pinned: bool, verified: bool,
 ) -> None:
     registry_path, binding_path = _write_bound_kanban(tmp_path)
     calls: list[list[str]] = []
@@ -2092,7 +2098,10 @@ def test_doctor_requires_live_control_message_and_pin(
                 "message_id": CONTROL_MESSAGE_ID,
                 "body": {"content": f"LoopX Goal: {marker}\nObjective: demo"},
             }
-            return _result({"data": {"items": [message]}})
+            if chat_id is not None:
+                message["chat_id"] = chat_id
+            sibling = {**message, "message_id": "om_other", "chat_id": CHAT_ID}
+            return _result({"data": {"items": [message, sibling]}})
         if "pins" in args and "list" in args and not pinned:
             calls.append(args)
             return _result({"ok": True, "data": {"items": []}})

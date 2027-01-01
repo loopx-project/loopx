@@ -410,6 +410,7 @@ def message_readback_verified(
     expected_text: str,
     expected_chat_id: str | None = None,
     expected_goal_id: str | None = None,
+    allow_missing_chat_id: bool = False,
 ) -> bool:
     result = call(
         runner,
@@ -438,6 +439,7 @@ def message_readback_verified(
             expected_text=expected_text,
             expected_chat_id=expected_chat_id,
             expected_goal_id=expected_goal_id,
+            allow_missing_chat_id=allow_missing_chat_id,
         )
     except (OSError, RuntimeError, ValueError):
         # A local verifier failure must still let the caller persist the send.
