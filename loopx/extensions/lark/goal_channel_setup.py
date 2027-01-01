@@ -39,6 +39,7 @@ from .goal_channel_transport import (
     call,
     chat_verified,
     command_failed,
+    command_not_started,
     chat_response_ids,
     ensure_bot_chat_membership,
     find_first_string,
@@ -371,10 +372,7 @@ def setup_lark_goal_channel(
             command_failed(create, response) or not ids or not isinstance(ids[0], str)
             or not CHAT_ID_PATTERN.fullmatch(ids[0]) or any(value != ids[0] for value in ids)
         ):
-            not_started = (
-                create.get("spawn_failed") is True and create.get("timed_out") is not True
-                and not create.get("stdout") and not json_payload({"stdout": create.get("stderr")})
-            )
+            not_started = command_not_started(create)
             if not_started:
                 write_goal_channel_binding(binding_path, bindings_payload)
             return operation_packet(
@@ -417,6 +415,7 @@ def setup_lark_goal_channel(
 
     if execute:
         membership_result = ensure_bot_chat_membership(
+            binding_path=binding_path,
             runner=runner,
             cli_bin=effective_cli_bin,
             bot_profile=effective_profile or None,
@@ -676,10 +675,7 @@ def setup_lark_goal_channel(
         if command_failed(pin, response):
             # A failed command may have reached Lark. Only the launcher can
             # rule that out. Keep the aggregate flag conservative for attach.
-            not_started = (
-                pin.get("spawn_failed") is True and pin.get("timed_out") is not True
-                and not pin.get("stdout")
-            )
+            not_started = command_not_started(pin)
             return operation_packet(
                 ok=False,
                 goal_id=goal_id,

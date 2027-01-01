@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections.abc import Mapping
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 # Re-exported for the existing callers of this module; the shapes themselves are
@@ -19,6 +20,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
 from .cli_transport import CommandRunner
+from .goal_channel_contracts import semantic_key
 from .outbound import lark_goal_channel_readback_matches
 
 SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
@@ -243,6 +245,14 @@ def verified_app_id(
     return app_id
 
 
+def command_not_started(result: Mapping[str, Any]) -> bool:
+    """Only trust launcher evidence when no provider response contradicts it."""
+    return (
+        result.get("spawn_failed") is True and not result.get("timed_out")
+        and not result.get("stdout") and not json_payload({"stdout": result.get("stderr")})
+    )
+
+
 def command_failed(result: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
     """Check the command and API envelope before consuming provider output."""
     return (
@@ -410,6 +420,7 @@ def _invite_bot(
 
 def ensure_bot_chat_membership(
     *,
+    binding_path: Path,
     runner: CommandRunner,
     cli_bin: str,
     bot_profile: str | None,
@@ -424,10 +435,20 @@ def ensure_bot_chat_membership(
     )
     if present is None:
         return BotChatMembershipResult.ALREADY_UNVERIFIED
+    # Both callers hold the binding lock. Reserve this chat/App before the
+    # non-idempotent call. A complete but stale list cannot disprove dispatch.
+    # Keep the reservation separate from the last verified binding and its routes.
+    key = semantic_key(binding_path.name, chat_id, app_id).removeprefix("sha256:")
+    pending = binding_path.expanduser().with_name(f".lark-invite-{key}.pending")
     if not present:
+        try:
+            pending.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return BotChatMembershipResult.ALREADY_UNVERIFIED
         invitation = _invite_bot(runner=runner, cli_bin=cli_bin, chat_id=chat_id, app_id=app_id)
         response = json_payload(invitation)
-        if invitation.get("spawn_failed") is True and not invitation.get("timed_out") and not response:
+        if command_not_started(invitation):
+            pending.unlink(missing_ok=True)
             return BotChatMembershipResult.ADD_FAILED
         data = response.get("data", response)
         if (
@@ -443,8 +464,8 @@ def ensure_bot_chat_membership(
             app_id=app_id, require_access=True,
         ) is not True:
             return BotChatMembershipResult.ADDED_UNVERIFIED
-        return BotChatMembershipResult.ADDED_VERIFIED
-    return BotChatMembershipResult.ALREADY_VERIFIED
+    pending.unlink(missing_ok=True)
+    return BotChatMembershipResult.ALREADY_VERIFIED if present else BotChatMembershipResult.ADDED_VERIFIED
 
 
 def message_readback_verified(

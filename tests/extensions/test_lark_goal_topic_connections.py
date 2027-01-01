@@ -25,6 +25,7 @@ from loopx.extensions.lark.goal_channel_contracts import (
     read_goal_channel_binding,
     write_goal_channel_binding,
 )
+from loopx.extensions.lark.goal_channel_setup import setup_lark_goal_channel
 from loopx.extensions.lark.goal_channel_targets import (
     add_lark_goal_channel_target,
     read_goal_channel_targets,
@@ -1207,30 +1208,79 @@ def test_inconclusive_membership_stops_before_invite_or_topic(
     assert not (tmp_path / "goal-channel.json").exists()
 
 
-@pytest.mark.parametrize("failure", ["lost", "contradiction"])
+@pytest.mark.parametrize("failure", ["lost", "contradiction", "ack", "crash", "stderr", "not_started"])
 def test_invite_receipt_uncertain_then_recheck_before_retry(tmp_path: Path, failure: str) -> None:
     state: dict[str, Any] = {}
     base = _runner(state)
-    invites = 0
+    attempts = 0
+    visible = False
 
     def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
-        nonlocal invites
+        nonlocal attempts
         if "+chat-members-list" in args:
-            bots = [{"app_id": APP_ID}] if invites else []
+            bots = [{"app_id": APP_ID}] if visible else []
             return {"returncode": 0, "stdout": json.dumps({"data": {"bots": bots}})}
         if "chat.members" in args:
-            invites += 1
+            attempts += 1
+            if failure == "crash":
+                raise SystemExit
+            if failure == "stderr":
+                return {"returncode": 1, "spawn_failed": True, "stderr": '{"ok":false}'}
+            if failure == "not_started" and attempts == 1:
+                return {"returncode": 1, "spawn_failed": True}
             if failure == "lost":
                 return {"returncode": 1, "stdout": "", "timed_out": True}
-            return {"returncode": 0, "stdout": '{"ok":false}'}
+            return {"returncode": 0, "stdout": json.dumps({"ok": failure != "contradiction"})}
         return base(args, cwd, timeout)
 
-    first = _connect_default_product_group(tmp_path, runner)
-    assert not first["ok"] and first["external_write_performed"]
-    assert first["details"]["membership_write_status"] == "unknown"
+    if failure == "crash":
+        with pytest.raises(SystemExit):
+            _connect_default_product_group(tmp_path, runner)
+    else:
+        first = _connect_default_product_group(tmp_path, runner)
+        assert not first["ok"]
+        assert first["external_write_performed"] is (failure != "not_started")
+        if failure in {"lost", "contradiction"}:
+            assert first["details"]["membership_write_status"] == "unknown"
+
+    # Even a complete list may lag a write. Only a launch failure permits a new attempt.
+    stale = _connect_default_product_group(tmp_path, runner)
+    assert not stale["ok"]
+    assert stale["external_write_performed"] is (failure == "not_started")
+    expected = 2 if failure == "not_started" else 1
+    assert attempts == expected
     assert not any("+messages-send" in args for args in state["calls"])
+    visible = True
     assert _connect_default_product_group(tmp_path, runner)["ok"]
-    assert invites == 1
+    assert attempts == expected
+
+
+def test_topic_invitation_survives_setup_for_another_group(tmp_path: Path) -> None:
+    base = _runner({})
+    invited: list[str] = []
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        if "auth" in args and "--profile" not in args:
+            return {"returncode": 0, "stdout": '{"identities":{"user":{"available":true,"verified":true}}}'}
+        if "chats" in args and "get" in args:
+            return {"returncode": 0, "stdout": json.dumps({"data": {"chat_id": args[args.index("--chat-id") + 1]}})}
+        if "+chat-members-list" in args:
+            return {"returncode": 0, "stdout": '{"data":{"bots":[]}}'}
+        if "chat.members" in args:
+            invited.append(args[args.index("--chat-id") + 1])
+            return {"returncode": 1, "timed_out": True}
+        return base(args, cwd, timeout)
+
+    assert not _connect_default_product_group(tmp_path, runner)["ok"]
+    for chat in ("oc_other", CHAT_ID):
+        packet = setup_lark_goal_channel(
+            registry=_registry(tmp_path), registry_path=tmp_path / ".loopx" / "registry.json",
+            goal_id="goal-beta", binding_path=tmp_path / "goal-channel.json",
+            chat_id=chat, bot_app_id=APP_ID, sender_profile="mew", execute=True, runner=runner,
+        )
+        assert not packet["ok"]
+        assert packet["external_write_performed"] is (chat != CHAT_ID)
+    assert invited == [CHAT_ID, "oc_other"]
 
 
 @pytest.mark.parametrize("complete", [True, False])
