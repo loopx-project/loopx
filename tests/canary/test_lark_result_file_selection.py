@@ -15,6 +15,7 @@ def planned(paths: list[str]) -> list[object]:
 def test_file_readback_fits_bounded_selection_once() -> None:
     paths = [
         "tests/extensions/test_lark_private_result_files.py",
+        "tests/test_lark_app_image_projection.py",
         "tests/extensions/test_lark_private_manager_returns.py",
         "packages/loopx-lark/src/markdown-post.ts",
         "loopx/extensions/lark/return_files.py",

@@ -15,9 +15,9 @@ LARK_MARKDOWN_RECOVERY_PATHS = (
 CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
     {
         "id": "lark-result-file-readback",
-        "title": "Lark result file readback",
+        "title": "Lark result file and App image readback",
         "quality_risk": "high",
-        "purpose": "Verify the original reply and downloaded result bytes after resource key remapping.",
+        "purpose": "Verify reply file bytes after key remapping and ordered App images under changing read access.",
         "catalog_families": ["Evidence Lifecycle", "State And Boundary"],
         "trigger_hints": (
             "loopx/extensions/lark/manager_returns.py",
@@ -25,6 +25,7 @@ CONTROL_PLANE_QUALIFICATION_PROFILES: tuple[dict[str, Any], ...] = (
             "packages/loopx-lark/src/markdown-post.ts",
             "tests/extensions/test_lark_private_manager_returns.py",
             "tests/extensions/test_lark_private_result_files.py",
+            "tests/test_lark_app_image_projection.py",
             "examples/lark-result-file-readback-smoke.py",
             "tests/canary/test_lark_result_file_selection.py",
         ),

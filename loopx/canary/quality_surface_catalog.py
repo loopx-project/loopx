@@ -411,7 +411,7 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "surface_id": "lark-result-file-readback",
-        "title": "Lark result file readback",
+        "title": "Lark result file and App image readback",
         "risk": "high",
         "canary_profile_id": "lark-result-file-readback",
         "owner_paths": [
@@ -421,14 +421,19 @@ QUALITY_SURFACE_CATALOG: tuple[dict[str, Any], ...] = (
         ],
         "semantic_oracle": {
             "source_kind": "specification",
-            "refs": ["loopx/capabilities/manager_context/README.md"],
+            "refs": [
+                "loopx/capabilities/manager_context/README.md",
+                "docs/architecture/rfcs/app-conversation-and-async-inbox-v0.md",
+            ],
             "independence_rationale": (
                 "The return contract requires verification of downloaded bytes on the original "
-                "reply and preserves the sent message for recovery after a failed read."
+                "reply. App images require ordered byte checks on the same receipt after a failed read."
             ),
         },
         "layers": {
-            "unit_contract": _covered("tests/extensions/test_lark_private_result_files.py"),
+            "unit_contract": _covered(
+                "tests/extensions/test_lark_private_result_files.py", "tests/test_lark_app_image_projection.py"
+            ),
             "durable_smoke": _covered("examples/lark-result-file-readback-smoke.py"),
             "catalog_canary": _covered("lark-result-file-readback"),
             "host_upgrade": _not_applicable("Readback of a single recorded message has no installation step."),
