@@ -562,7 +562,10 @@ class FirstPartyHostGoalAdmission:
                     ),
                 ), _legacy_source_registry(registry, goal_id, path)
 
-        primary, source = capture(requested_registry, "first_party_host_launch_capture")
+        # The standalone debit owns this read, even before its preview.
+        # Report the same waiter as publication so exact receipt recovery applies.
+        operation = "quota_spend_commit" if standalone_spend else "first_party_host_launch_capture"
+        primary, source = capture(requested_registry, operation)
         # The spend route already resolved the ledger's policy. A distinct
         # recovery ledger must not silently switch back to the source.
         if source is None or standalone_spend:
