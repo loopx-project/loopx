@@ -1,7 +1,12 @@
 /** Offline backup inspection. Existing owners decide readability, never activation. */
 import {createHash} from "node:crypto";
-import {lstat, readFile} from "node:fs/promises";
+import {lstat} from "node:fs/promises";
 import {join, relative} from "node:path";
+import {
+  ControlPlaneRegularFileError,
+  readExclusiveRegularText,
+} from "./control_plane_regular_file_io.ts";
+import {MAX_LOCAL_SNAPSHOT_BYTES} from "./effect_runtime_snapshot.ts";
 import type {JsonObject} from "./effect_program.ts";
 import {requireJsonObject} from "./runtime_decode.ts";
 import {canonicalAuthoritySha256, AuthorityStoreProtocolError, parseAuthorityCursor} from "./coordination/authority_store_codec.ts";
@@ -169,7 +174,10 @@ function component(id: string, owner: string, state: RecoveryComponentState, rea
 }
 async function regular(path: string): Promise<void> {
   const stat = await lstat(path);
-  check(stat.isFile() && !stat.isSymbolicLink(), "owner_source_not_regular");
+  check(
+    stat.isFile() && !stat.isSymbolicLink() && (process.platform === "win32" || stat.nlink <= 1),
+    "owner_source_not_regular",
+  );
 }
 
 async function inspectGoal(root: string | null, goalId: string, standaloneSqlite: Set<string>): Promise<RecoveryComponent> {
@@ -183,9 +191,17 @@ async function inspectGoal(root: string | null, goalId: string, standaloneSqlite
     check(directory.isDirectory() && !directory.isSymbolicLink(), "owner_source_not_regular");
     let selection: ReturnType<typeof decodeLocalAuthoritySelection> | null = null;
     try {
-      await regular(paths.marker);
-      selection = decodeLocalAuthoritySelection(JSON.parse(await readFile(paths.marker, "utf8")), goalId);
+      const markerText = await readExclusiveRegularText(paths.marker, {
+        maxBytes: 64 * 1024,
+        optional: true,
+      });
+      if (markerText !== null) {
+        selection = decodeLocalAuthoritySelection(JSON.parse(markerText), goalId);
+      }
     } catch (error) {
+      if (error instanceof ControlPlaneRegularFileError) {
+        throw new RecoveryInputError("owner_source_not_regular");
+      }
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     if (selection?.provider === "postgresql") return component(id, "coordination_authority", "unknown",
@@ -263,8 +279,11 @@ async function auditOwners(value: unknown): Promise<JsonObject> {
   let configuration: JsonObject | null = null;
   try {
     const path = join(dataRoot, "configuration-backup.json");
-    await regular(path);
-    const candidate = requireJsonObject(JSON.parse(await readFile(path, "utf8")), "captured configuration");
+    const rawConfiguration = await readExclusiveRegularText(path, {
+      maxBytes: MAX_LOCAL_SNAPSHOT_BYTES,
+    });
+    if (rawConfiguration === null) throw new Error("configuration backup missing");
+    const candidate = requireJsonObject(JSON.parse(rawConfiguration), "captured configuration");
     const verified = verifyConfigurationBackup(candidate);
     configuration = candidate;
     components.push(component("configuration", "configuration", "readable", "configuration_digest_verified",

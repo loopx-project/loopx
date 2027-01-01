@@ -1,8 +1,8 @@
 /** Host-local observations, never Goal configuration or an authorization grant. */
 import {createHash} from "node:crypto";
-import {readFile} from "node:fs/promises";
 import {join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {readExclusiveRegularText} from "../control_plane_regular_file_io.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {durableWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString, requireStringArray} from "../runtime_decode.ts";
@@ -48,12 +48,11 @@ export async function agentCapabilityMemory(request: JsonObject): Promise<JsonOb
   };
   const path = scopePath(scope);
   const readScope = async (targetScope: typeof scope): Promise<{observations: JsonObject; forgotten: string[]}> => {
-    let bytes: string;
-    try { bytes = await readFile(scopePath(targetScope), "utf8"); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {observations: {}, forgotten: []};
-      throw error;
-    }
+    const bytes = await readExclusiveRegularText(scopePath(targetScope), {
+      maxBytes: 1024 * 1024,
+      optional: true,
+    });
+    if (bytes === null) return {observations: {}, forgotten: []};
     const state = requireJsonObject(JSON.parse(bytes), "agent runtime capability state");
     if (state.schema_version !== SCHEMA || Object.entries(targetScope).some(([k, v]) => state[k] !== v)) {
       throw new TypeError("agent runtime capability state scope/schema mismatch");

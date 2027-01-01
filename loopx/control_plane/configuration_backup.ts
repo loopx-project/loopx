@@ -1,7 +1,8 @@
 /** Configuration checkpoint IO. Configuration owners retain validation and activation. */
-import {lstat, mkdir, mkdtemp, readFile, rm} from "node:fs/promises";
+import {lstat, mkdir, mkdtemp, rm} from "node:fs/promises";
 import {dirname, isAbsolute, join, resolve} from "node:path";
 import type {JsonObject} from "./effect_program.ts";
+import {readExclusiveRegularText} from "./control_plane_regular_file_io.ts";
 import {requireJsonObject, requireNonEmptyString} from "./runtime_decode.ts";
 import {authorityUnicodeCompare, canonicalAuthorityJson, canonicalAuthoritySha256, hasExactAuthorityKeys, isAuthorityJsonObject} from "./coordination/authority_store_codec.ts";
 import {durableWriteJson, publishNewDirectory} from "./effect_runtime_io.ts";
@@ -136,7 +137,8 @@ export async function restoreConfigurationBackup(value: unknown): Promise<JsonOb
       const path = join(staging, name);
       await mkdir(dirname(path), {recursive: true, mode: 0o700});
       await durableWriteJson(path, requireJsonObject(payload, "configuration checkpoint file"));
-      if (canonicalAuthoritySha256(JSON.parse(await readFile(path, "utf8"))) !== canonicalAuthoritySha256(payload)) {
+      const verifiedText = await readExclusiveRegularText(path, {maxBytes: MAX_LOCAL_SNAPSHOT_BYTES});
+      if (verifiedText === null || canonicalAuthoritySha256(JSON.parse(verifiedText)) !== canonicalAuthoritySha256(payload)) {
         throw new Error("configuration restore readback mismatch");
       }
     }

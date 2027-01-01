@@ -21,7 +21,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -30,6 +29,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import {
+  ControlPlaneRegularFileError,
+  readExclusiveRegularFileSync,
+} from "../control_plane_regular_file_io.ts";
 
 export const OUT_OF_TREE_SEAL_SCHEMA_VERSION = "loopx_out_of_tree_seal_v1" as const;
 
@@ -275,7 +278,10 @@ export function freezeOutOfTreeSeal(options: FreezeOutOfTreeSealOptions): OutOfT
       if (isWritableMode(dstStat.mode)) {
         throw new Error(`Sealed holdout file '${relPath}' is still writable after sealing`);
       }
-      const bytes = readFileSync(dstFile);
+      const bytes = readExclusiveRegularFileSync(dstFile, {
+        allowHardLinks: linkStrategy === "hardlink",
+        maxBytes: 256 * 1024 * 1024,
+      });
       entries.push({
         relative_path: relPath,
         sha256: sha256Hex(bytes),
@@ -338,16 +344,20 @@ export function verifyOutOfTreeSeal(
   if (manifest.seal_digest !== expectedDigest) {
     violations.push("Manifest seal_digest does not match canonical file digest list");
   }
-  if (!existsSync(manifest.sealed_root)) {
-    return {
-      ok: false,
-      seal_digest: manifest.seal_digest,
-      checked_file_count: 0,
-      violations: [...violations, "Sealed holdout root directory is missing"],
-    };
+  let rootLstat;
+  try {
+    rootLstat = lstatSync(manifest.sealed_root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        ok: false,
+        seal_digest: manifest.seal_digest,
+        checked_file_count: 0,
+        violations: [...violations, "Sealed holdout root directory is missing"],
+      };
+    }
+    throw error;
   }
-
-  const rootLstat = lstatSync(manifest.sealed_root);
   if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
     return {
       ok: false,
@@ -369,18 +379,33 @@ export function verifyOutOfTreeSeal(
 
   // Inspect on-disk .seal_manifest.json for tampering.
   const manifestPath = path.join(realSealedRoot, SEAL_MANIFEST_FILENAME);
-  if (!existsSync(manifestPath)) {
-    violations.push("On-disk .seal_manifest.json is missing");
-  } else {
-    const mStat = lstatSync(manifestPath);
+  let mStat = null;
+  try {
+    mStat = lstatSync(manifestPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      violations.push("On-disk .seal_manifest.json is missing");
+    } else {
+      violations.push("On-disk .seal_manifest.json is unreadable");
+    }
+  }
+  if (mStat !== null) {
     if (mStat.isSymbolicLink() || !mStat.isFile()) {
       violations.push("On-disk .seal_manifest.json is not a regular file");
+    } else if (process.platform !== "win32" && mStat.nlink > 1) {
+      violations.push("On-disk .seal_manifest.json must not be hard-linked");
     } else {
       if (isWritableMode(mStat.mode)) {
         violations.push("On-disk .seal_manifest.json has writable permission bits");
       }
       try {
-        const diskManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<OutOfTreeSealManifest>;
+        const manifestBytes = readExclusiveRegularFileSync(manifestPath, {
+          allowHardLinks: false,
+          maxBytes: 16 * 1024 * 1024,
+        });
+        const diskManifest = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes),
+        ) as Partial<OutOfTreeSealManifest>;
         if (diskManifest.seal_digest !== manifest.seal_digest || diskManifest.seal_id !== manifest.seal_id) {
           violations.push("On-disk .seal_manifest.json digest or seal_id differs from expected manifest");
         }
@@ -433,15 +458,30 @@ export function verifyOutOfTreeSeal(
         violations.push(`Sealed file '${rel}' is not a regular file`);
         continue;
       }
+      if (expected.link_strategy === "isolated_copy" && process.platform !== "win32" && st.nlink > 1) {
+        violations.push(`Sealed isolated_copy file '${rel}' has unexpected hard link count (${st.nlink})`);
+      }
       if (isWritableMode(st.mode)) {
         violations.push(`Sealed file '${rel}' has writable permission bits`);
       }
       if (st.size !== expected.size_bytes) {
         violations.push(`Sealed file '${rel}' size mismatch (${st.size} != ${expected.size_bytes})`);
       }
-      const actualHash = sha256Hex(readFileSync(fullPath));
-      if (actualHash !== expected.sha256) {
-        violations.push(`Sealed file '${rel}' SHA-256 content mismatch`);
+      try {
+        const bytes = readExclusiveRegularFileSync(fullPath, {
+          allowHardLinks: expected.link_strategy === "hardlink",
+          maxBytes: Math.max(expected.size_bytes, 256 * 1024 * 1024),
+        });
+        const actualHash = sha256Hex(bytes);
+        if (actualHash !== expected.sha256) {
+          violations.push(`Sealed file '${rel}' SHA-256 content mismatch`);
+        }
+      } catch (error) {
+        if (error instanceof ControlPlaneRegularFileError) {
+          violations.push(`Sealed file '${rel}' failed safe regular-file verification (${error.kind})`);
+        } else {
+          violations.push(`Sealed file '${rel}' is unreadable`);
+        }
       }
     }
   };
