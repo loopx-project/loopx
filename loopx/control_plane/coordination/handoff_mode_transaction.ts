@@ -32,13 +32,15 @@ function commandReceipt(input: HandoffModeSetInput, hash: string) {
     failure: (code, reason) => failure(code, reason, "decision_rejection"),
     decode(record) {
       const decision = canonicalAuthorityObject(record.decision, "handoff mode decision receipt");
-      if (typeof decision.changed !== "boolean" || decision.goal_id !== input.goal_id ||
+      // Compare historical modes, even when the current head has moved on.
+      const changed = decision.previous_mode !== decision.handoff_mode;
+      if (decision.changed !== changed || decision.goal_id !== input.goal_id ||
           decision.operation_id !== input.operation_id || decision.handoff_mode !== input.requested_mode ||
           decision.previous_mode_valid !== true ||
           !HANDOFF_MODES.some(mode => mode === decision.previous_mode)) {
         throw new AuthorityStoreProtocolError("invalid handoff mode decision receipt");
       }
-      return {fields: decision, changed: decision.changed};
+      return {fields: decision, changed};
     }});
 }
 
