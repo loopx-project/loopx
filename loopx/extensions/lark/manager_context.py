@@ -36,6 +36,12 @@ def opaque_digest(*values: Any) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
 
 
+def is_stream_disconnect_retry(info: object) -> bool:
+    """Recognize the persisted transport observation without interpreting host prose."""
+    return (isinstance(info, Mapping) and set(info) == {"responseStreamDisconnected"}
+            and isinstance(info["responseStreamDisconnected"], Mapping))
+
+
 def manager_failure_reply(
     error: Exception | Mapping[str, Any], *, retry_info: Any = None,
     preparation_recovery: bool = False, phase_events: list[dict[str, Any]] | None = None,
@@ -137,9 +143,7 @@ def manager_failure_reply(
     # Old hosts can terminate with `other` after typed disconnect retries.
     # Describe that observed history without changing the terminal category,
     # inferring an authorization failure, or granting permission to replay.
-    if (code == "host_gate" and isinstance(retry_info, Mapping)
-            and set(retry_info) == {"responseStreamDisconnected"}
-            and isinstance(retry_info["responseStreamDisconnected"], Mapping)):
+    if code == "host_gate" and is_stream_disconnect_retry(retry_info):
         return code, "上游响应流曾中断，自动重试后本轮仍未完成。没有生成完整答复，本次请求不会自动重放。"
     if code == "server_overloaded":
         return code, "当前模型繁忙，本轮未完成。请先查看 /status 与已有结果，再决定是否稍后重试；本次请求不会自动重放。"

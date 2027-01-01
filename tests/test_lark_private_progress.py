@@ -118,6 +118,21 @@ def test_native_preparation_is_visible_without_answer_or_private_labels():
         "phase": "unrecognized", "label": "private output"}}]) is None
 
 
+def test_stream_retry_updates_the_same_draft_until_output_resumes():
+    state = {}
+    start = {"event_id": "start", "kind": "agent.phase", "payload": {"method": "turn/started"}}
+    retry = {"event_id": "retry", "kind": "agent.phase", "payload": {
+        "method": "error", "label": "private diagnostic",
+        "retry": {"codex_error_info": {"responseStreamDisconnected": {"httpStatusCode": None}}}}}
+    assert project_progress(state, [start, retry]) == "⏳ **响应中断，正在自动重试**"
+    assert state["cursor"] == "retry"
+    assert project_progress(state, [{"event_id": "answer", "kind": "answer.delta", "payload": {
+        "text": "result"}}]).startswith("⏳ **正在生成回答**\n\nresult")
+    for info in (None, {"responseStreamDisconnected": None}, {"other": {}, "responseStreamDisconnected": {}}):
+        retry["payload"]["retry"]["codex_error_info"] = info
+        assert project_progress({}, [start, retry]) == "⏳ **已开始处理**"
+
+
 def test_reasoning_summary_is_private_owner_only_bounded_and_omits_tool_titles():
     events = [{"event_id": f"summary_{index}", "kind": "agent.phase", "payload": {
         "method": "item/reasoning/summaryTextDelta", "step": {"id": f"summary_{index}", "kind": "reasoning",
