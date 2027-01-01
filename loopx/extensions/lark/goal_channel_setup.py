@@ -735,16 +735,31 @@ def setup_lark_goal_channel(
                 ],
             ),
         )
-        if pin.get("returncode") != 0:
+        response = json_payload(pin)
+        if (
+            pin.get("returncode") != 0 or pin.get("timed_out") is True
+            or pin.get("spawn_failed") is True or response.get("ok", True) is not True
+            or response.get("code", 0) != 0
+        ):
+            # A failed command may have reached Lark. Only the launcher can
+            # rule that out. Keep the aggregate flag conservative for attach.
+            not_started = (
+                pin.get("spawn_failed") is True and pin.get("timed_out") is not True
+                and not pin.get("stdout")
+            )
             return operation_packet(
                 ok=False,
                 goal_id=goal_id,
                 operation="setup",
                 execute=True,
-                status="sent_unverified",
+                status="sent_unverified" if sending else "failed",
                 blocker="provider_api_failed",
-                public_summary="the Goal Control message was sent but could not be pinned",
-                external_write_performed=True,
+                public_summary=(
+                    "the Goal Control pin command could not start"
+                    if not_started else "the Goal Control pin outcome is unknown"
+                ),
+                external_write_performed=bool(external_writes) or not not_started,
+                details={"pin_write_status": "not_performed" if not_started else "unknown"},
             )
         external_writes += 1
         readback_verified = pinned()
