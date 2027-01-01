@@ -88,6 +88,16 @@ function beforePreparation(observation: JsonObject): boolean {
     && decision.can_continue === true && decision.reason === "resume_in_progress";
 }
 
+export function beforeValidation(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return beforePreparation(observation) && observation.journal_consistent === true
+    && decision.reinvoke_host === false && decision.resume_from === "validation" && decision.retry_failed === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result"])
+    && isDeepStrictEqual(observation.recorded_effects, {
+      host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false,
+    });
+}
+
 export function beforeWriteback(observation: JsonObject): boolean {
   return beforePreparation(observation) && reachedWriteback(observation)
     && object(observation.recorded_effects).state_written === false;

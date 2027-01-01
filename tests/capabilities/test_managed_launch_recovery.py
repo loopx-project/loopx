@@ -655,3 +655,70 @@ def test_managed_answer_rechecks_authority_before_discarding_it(steward, tmp_pat
         assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
     else:
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_progress
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    registry, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
+    commit, calls = bridge.effect_runtime_result, []
+
+    def lose(method, params, **kwargs):
+        if method == "turn_journal.write" and params["journal"]["completed_phases"] == ["host_execute", "typed_result"]:
+            commit(method, params, **kwargs)
+        elif method != "turn_journal.confirm":
+            return commit(method, params, **kwargs)
+        calls.append(method)
+        raise EffectRuntimeResponseAmbiguous(method, timeout=45)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, "effect_runtime_result", lose)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert calls == ["turn_journal.write", "turn_journal.confirm"]
+    failure = turn["response"]["native_loopx"]
+    key = failure["resume_turn_key"]
+    journal = turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key)
+    saved = json.loads(journal.read_bytes())
+    assert saved["completed_phases"] == ["host_execute", "typed_result"]
+    history = capture.read_bytes()
+    request = turn["loopx_request"]
+    facts = managed_progress._settlement_facts(service, turn, failure, root)
+    assert facts and service.admit(request, progress_settlement=facts)["validate_progress"]
+    for field, changed in (
+        ("prior", {"_managed_source_thread_id": "other"}),
+        ("todo", {"claimed_by": "other"}),
+        ("todo", {"completion_validation_required": True}),
+        ("lease", {"owner": "other"}),
+        ("journal", {"host_result_kind": "validated_completion"}),
+        ("inspection", {"completed_phases": ["host_execute"]}),
+        ("observed_effects", {"recorded": True}),
+    ):
+        altered = {**facts, field: {**facts[field], **changed}}
+        assert not service.admit(request, progress_settlement=altered)["resume_progress"]
+    for changed in ({"validation_reason": "declared"}, {"writeback_attempt": {}}, {"later": [{}]}):
+        assert not service.admit(request, progress_settlement={**facts, **changed})["resume_progress"]
+    for mode in ("read_only", "workspace_write"):
+        store.handoff_managed_session(
+            store.load_session(sid), {"managed_permission_mode": mode}, before_publish=lambda: None,
+        )
+        assert service.admit(request, progress_settlement=facts)["resume_progress"] == (mode == "workspace_write")
+    assert continuation.advance_idle_session(service, actor) is None
+    result = json.loads(journal.read_bytes())
+    assert result["status"] == "committed" and result["host_attempt_count"] == 1
+    assert result["host_result"] == saved["host_result"]
+    assert result["task_validation"]["validator_kind"] == "undeclared_progress_boundary"
+    assert not managed_progress.settle_idle_progress(service, actor)
+    assert store.load_turn(sid, turn["turn_id"])["response"]["native_loopx"] == failure
+    assert capture.read_bytes() == history
+    identity = saved["plan"]["transaction"]["settlement_plan"]["identity"]
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    records = [json.loads(line) for line in index.read_text().splitlines()]
+    assert sum(row.get("settlement_identity") == identity and row["classification"] == "quota_slot_spent"
+               for row in records) == 1

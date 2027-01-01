@@ -909,7 +909,7 @@ def _request_with_info(
             if response_timeout is not None and elapsed >= 5.0:
                 with suppress(Exception):
                     logging.getLogger(__name__).warning(
-                        "Slow local Effect read method=%s elapsed_ms=%d", label, elapsed * 1000,
+                        "Slow local Effect response method=%s elapsed_ms=%d", label, elapsed * 1000,
                     )
         timeout = response_timeout or timeout
         try:
@@ -1793,9 +1793,11 @@ def effect_runtime_request(
         timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
         if method in JOURNAL_HISTORY_READS:
             response_timeout = JOURNAL_HISTORY_RESPONSE_SECONDS
-        # Inbox may record deliveries and settlement may confirm a spend under
-        # lock. Keep their original replies without granting safe replay.
-        elif method in LOCAL_CONTROL_READS or method in ("collaboration.inbox.read", "quota.settlement.read"):
+        # A journal commit and its exact confirmation can queue behind
+        # the same writer. Extend only the response, never replay permission.
+        elif method in LOCAL_CONTROL_READS or method in (
+            "collaboration.inbox.read", "quota.settlement.read", "turn_journal.write", "turn_journal.confirm",
+        ):
             response_timeout = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
     use_stdio = _uses_stdio_runtime()
     fingerprint = _runtime_fingerprint_for_request()

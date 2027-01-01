@@ -8,7 +8,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, beforeSpend, contendedWriteback, interruptedInvocation, interruptedInvocationEffects,
+  awaitingScheduler, beforeSpend, beforeValidation, contendedWriteback, interruptedInvocation, interruptedInvocationEffects,
   interruptedSchedulerRead, interruptedTurnSpend,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
   recoverableWrite, unpreparedWrite,
@@ -154,7 +154,7 @@ function independentReplies(
 
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
-): {lease_key?: string; retry_spend?: true} | null {
+): {lease_key?: string; retry_spend?: true; validate_progress?: true} | null {
   const prior = jsonObject(facts.prior), failure = jsonObject(facts.failure);
   const journal = jsonObject(facts.journal), host = jsonObject(journal?.host);
   const identity = jsonObject(facts.identity), selected = jsonObject(facts.selected);
@@ -208,12 +208,25 @@ export function recoverableProgress(
     return {};
   }
   if (prior.status !== "completed" || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0"
-      || failure.mode !== "run_once" || journal.validation_stage !== "task_postcondition"
-      || validation?.ok !== true || validation.status !== "passed") return null;
+      || failure.mode !== "run_once") return null;
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
+  // A lost checkpoint reply can strand a returned result one phase earlier
+  // than a write interruption. Reuse the original task, source and lease fences.
+  const validate = interrupted && beforeValidation(original) && beforeValidation(inspection)
+    && !replan && prior._automatic_continuation === true && facts.later === undefined
+    && typeof prior._managed_source_thread_id === "string" && !!prior._managed_source_thread_id
+    && prior._managed_source_thread_id === session.upstream_thread_id
+    && failure.error_code == null && interruptedInvocation(failure) && interruptedInvocationEffects(failure)
+    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
+    && request.validation_command === null && request.advancement_choices === undefined
+    && journal.result_kind === "validated_progress" && journal.host_result_kind === journal.result_kind
+    && isDeepStrictEqual(validation, {}) && journal.validation_stage === undefined
+    && inspection.last_recovery === null && facts.writeback_attempt === null && facts.pending_writeback === true;
+  if (!validate && (journal.validation_stage !== "task_postcondition"
+      || validation?.ok !== true || validation.status !== "passed")) return null;
   const spendInterrupted = observed && preparedSpend(original);
   // File and Effect locks can interrupt the same prepared debit. Never
   // generalize a runtime timeout to permission to start work or write again.
@@ -251,7 +264,7 @@ export function recoverableProgress(
   const reviewWrite = replan && writeInterrupted && isDeepStrictEqual(facts.receipt, {});
   const interruptedSettlement = replan && lockTimeout && journal.result_kind === journal.host_result_kind
     && (spendInterrupted || reviewWrite) && (preparedSpend(inspection) || awaitingScheduler(inspection));
-  if (replan && validation.validator_kind !== "callback") return null;
+  if (replan && validation?.validator_kind !== "callback") return null;
   if (!replan && (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id)) return null;
@@ -345,7 +358,7 @@ export function recoverableProgress(
     && interruptedDebitRetry(facts, inspection, original, spendRef);
   const debitRace = recoveredConflict || (retry && journal.result_kind === "quota_spend_failed"
     && retryableDebit(facts, failure, inspection, spendRef));
-  const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
+  const staleWrite = validate || facts.pending_writeback === true && facts.later === undefined && (
     (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
       && journal.host_result_kind === journal.result_kind)
     || (retry && journal.result_kind === "writeback_failed" && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
@@ -415,7 +428,7 @@ export function recoverableProgress(
   })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
       || !originalTask || todo.status !== "open"
-      || validation.validator_kind !== "undeclared_progress_boundary"
+      || (!validate && validation?.validator_kind !== "undeclared_progress_boundary")
       || facts.validation_reason !== "no_declaration" || todo.completion_validation_required === true) return null;
 
   // A retry must refer either to the original expired generation or the
@@ -438,6 +451,7 @@ export function recoverableProgress(
   const leaseKey = (source: string, generation: number) => "progress." + createHash("sha256")
     .update(JSON.stringify([key, source, request.turn_instance_id, proof.expected_version,
       execution.lease_epoch])).digest("hex") + ".validation-recovery." + generation;
+  const resume = (lease_key: string) => validate ? {lease_key, validate_progress: true as const} : {lease_key};
   if (delta === 0) {
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
@@ -457,8 +471,8 @@ export function recoverableProgress(
     if (typeof lease.idempotency_key !== "string" ||
         !(matches(facts.progress_source) || matches(facts.writeback_source) ||
           acquisition?.progress_source === facts.progress_source && matches(acquisition.writeback_source))) return null;
-    if (lease.status === "active" && facts.lease_active) return {lease_key: lease.idempotency_key};
+    if (lease.status === "active" && facts.lease_active) return resume(lease.idempotency_key);
     if (facts.lease_active || (lease.status !== "active" && lease.status !== "released")) return null;
   }
-  return {lease_key: leaseKey(facts.progress_source, version)};
+  return resume(leaseKey(facts.progress_source, version));
 }

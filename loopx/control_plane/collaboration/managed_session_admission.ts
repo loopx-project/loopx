@@ -1116,6 +1116,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
       ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
       : null;
+    if (resolution?.validate_progress && requireManagedPermission(session, expectedHost) === "read_only") {
+      return {resume_progress: false};
+    }
     return {resume_progress: resolution !== null, ...resolution};
   }
   if (params.continuation_retry !== undefined) {
