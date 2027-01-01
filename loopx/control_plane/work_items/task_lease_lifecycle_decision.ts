@@ -313,6 +313,11 @@ export function releasedTaskLeaseRecord(lease: LeaseRecord, at: Date): LeaseReco
     released_at: leaseEventTimestamp(at), updated_at: leaseEventTimestamp(at)};
 }
 
+/** Deadlines use whole UTC seconds, even when the event retains milliseconds. */
+export function taskLeaseLifecycleDeadline(at: Date, ttlSeconds: number): string {
+  return utcIsoformat(new Date(at.valueOf() + ttlSeconds * 1000));
+}
+
 export function materializeTaskLeaseLifecycle(lease: LeaseRecord,
   command: TaskLeaseLifecycleDecisionCommand, decision: TaskLeaseLifecycleDecision,
   at: Date): LeaseRecord {
@@ -322,7 +327,7 @@ export function materializeTaskLeaseLifecycle(lease: LeaseRecord,
   if (command.operation === "release") return releasedTaskLeaseRecord(lease, at);
   const next = decision.next_lease;
   const record = {...lease, version: next.version, updated_at: leaseEventTimestamp(at),
-    expires_at: utcIsoformat(new Date(at.valueOf() + command.ttl_seconds! * 1000))};
+    expires_at: taskLeaseLifecycleDeadline(at, command.ttl_seconds!)};
   if (command.operation !== "transfer") return record;
   // Only adoption converts a preparation key into a Turn identity. Renewals
   // keep that binding. A later transfer starts a different generation.
