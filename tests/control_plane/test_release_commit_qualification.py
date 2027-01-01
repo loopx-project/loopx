@@ -1003,6 +1003,19 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
     assert main(args) == 0
     assert json.loads(shards.read_bytes())["shards"][0]["resumed"]
 
+    # A changed test requires the entire single shard. Count imports across
+    # processes to catch a redundant collection before the actual run.
+    (repo / "tests/test_unchanged.py").write_text(
+        "from pathlib import Path\n"
+        "with (Path(__file__).parents[2] / 'imports').open('a') as f: f.write('x')\n"
+        "def test_base(): assert False\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "break an existing test")
+    assert main([*args, "--no-keep-failed-namespaces"]) == 1
+    assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["failed_count"] == 1
+    assert (tmp_path / "imports").read_text() == "x"
+
 
 def test_failed_change_blocks_private_packs_and_pytest_before_launch(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
