@@ -1,7 +1,7 @@
 /** PR-review-owned read model. Finding resolution and GitHub write authority
  * cannot be inferred from an approval, commit age, or this candidate list. */
 import type {JsonObject} from "../effect_program.ts";
-import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
+import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
@@ -593,6 +593,35 @@ function isRedlineReviewPath(rawPath: string): boolean {
   return REDLINE_PATH_SUBSTRINGS.some(token => norm.includes(token));
 }
 
+// Only the routing marker can outlive a push. Never feed it back into
+// approval selection, model coverage, or objection closeout.
+function routingTexts(request: JsonObject): unknown[] {
+  const texts = Array.isArray(request.escalation_texts) ? [...request.escalation_texts] : [];
+  const normalize = (value: unknown) => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const logins = new Set(Array.isArray(request.routing_logins) ? request.routing_logins.map(normalize) : []);
+  const head = normalize(request.head);
+  for (const source of ["reviews", "comments"]) {
+    const entries = request[source];
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const row = jsonObject(entry);
+      if (!row || typeof row.body !== "string") continue;
+      const actor = row.author || row.user;
+      const login = normalize(jsonObject(actor)?.login ?? actor);
+      const association = normalize(row.authorAssociation || row.author_association).toUpperCase();
+      if (!login || !(logins.has(login) || repositoryReviewers.has(association))) continue;
+      if (source === "reviews") {
+        const state = normalize(row.state).toUpperCase();
+        if (state === "PENDING" || state === "DISMISSED") continue;
+        const commit = normalize(jsonObject(row.commit)?.oid || row.commit_id);
+        if (head && commit && commit !== head && state !== "COMMENTED") continue;
+      }
+      texts.push(row.body);
+    }
+  }
+  return texts;
+}
+
 function stripQuotedAndCodeEscalationRegions(raw: string): string {
   const withoutFences = raw
     .replace(/```[\s\S]*?```/g, "\n")
@@ -704,7 +733,6 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     typeof rawOverlapStatus === "string" && OVERLAP_OBSERVATION_STATUSES.has(rawOverlapStatus as OverlapObservationStatus)
       ? (rawOverlapStatus as OverlapObservationStatus)
       : "observed";
-  const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
   const antiEntropyReview = request.anti_entropy_review === true;
 
   const netAdditions = additions - deletions;
@@ -712,7 +740,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const architectureBloat = additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS
     && delAddRatio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO;
   const redlinePaths = allPaths.filter(isRedlineReviewPath);
-  const explicitEscalation = parseReviewEscalationMarker(escalationTexts);
+  const explicitEscalation = parseReviewEscalationMarker(routingTexts(request));
   const inFlightCollision = overlaps.length > 0;
 
   const reasons: string[] = [];

@@ -383,7 +383,8 @@ def test_pr_review_packet_projects_goal_agent_profile_role_and_agy_thread_bindin
     assert "conflicts" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("channel", ["comments", "reviews"])
+def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, monkeypatch, channel):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"common_runtime_root": str(tmp_path / "runtime"), "goals": [
@@ -394,9 +395,16 @@ def test_goal_lane_follows_handoff_across_pushes_before_limit(tmp_path, capsys, 
     capsys.readouterr()
     fixture = tmp_path / "prs.json"
     rows = _queue()[:3]
-    rows[0]["comments"] = [{"author": {"login": "reviewer"}, "body": "Review-Escalation: gpt\nHead: " + "c" * 40}]
-    rows[1]["comments"] = [{"author": {"login": "stranger"}, "authorAssociation": "NONE",
-                           "body": "Review-Escalation: gpt"}]
+    marker = {"author": {"login": "reviewer"}, "body": "Head: " + "c" * 40 + "\nReview-Escalation: gpt — investigate"}
+    review = dict(marker, state="COMMENTED", commit={"oid": "c" * 40})
+    rows[0][channel] = [review if channel == "reviews" else marker]
+    outsider = {"author": {"login": "stranger"}, "authorAssociation": "NONE"}
+    rows[1]["comments"] = [marker | outsider]
+    rows[1]["reviews"] = [
+        review | outsider, dict(review, author=None), dict(review, state="DISMISSED"),
+        dict(review, state="PENDING"), dict(review, state="APPROVED"), dict(review, state="CHANGES_REQUESTED"),
+        dict(review, body="> Review-Escalation: gpt"),
+    ]
     rows[2]["changedFiles"] = 77
 
     def scan(agent, *extra):
