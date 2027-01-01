@@ -470,7 +470,8 @@ def test_wait_checkpoint_loss_reopens_only_after_confirmation(steward, tmp_path,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_reviewed_worker_keeps_failed_attempt_when_retry_never_started(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("gap", ["unstarted_retry", "direct", "quota"])
+def test_failed_worker_needs_its_own_window(steward, tmp_path, monkeypatch, provider, gap):
     import time
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -493,6 +494,9 @@ def test_reviewed_worker_keeps_failed_attempt_when_retry_never_started(steward, 
         response = launch(adapter, prompt, *args, **kwargs)
         prompts.append(prompt)
         if len(prompts) == 1:
+            if gap == "quota":
+                raise CodexChatAgentError("Individual quota reached", error_code="quota_exhausted",
+                                          failure_kind="quota_exhausted", gate=None)
             raise ValueError("answer lost after real work")
         if "Steward governance replan context (data):" in prompt:
             context, _ = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])
@@ -508,40 +512,49 @@ def test_reviewed_worker_keeps_failed_attempt_when_retry_never_started(steward, 
     original = failed["response"]["native_loopx"]
     assert original["result_kind"] == "host_failure" and original["effects"]["host_invoked"]
     assert failed["client_turn_id"] == base + ".progress.1"
-    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
-            "Adapter unavailable", error_code="resume_failed", gate=None)))
-        with pytest.raises(CodexChatAgentError):
-            continuation.advance_idle_session(service, actor)
-    retry = store.turn_for_client(sid, failed["client_turn_id"] + ".precommit-retry")
-    assert retry["status"] == "failed" and len(prompts) == 1
+    if gap == "unstarted_retry":
+        monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Adapter unavailable", error_code="resume_failed", gate=None)))
+            with pytest.raises(CodexChatAgentError):
+                continuation.advance_idle_session(service, actor)
+        retry = store.turn_for_client(sid, failed["client_turn_id"] + ".precommit-retry")
+        assert retry["status"] == "failed" and len(prompts) == 1
     assert continuation.advance_idle_session(service, actor) is None
-    record_executor_cutover(runtime.coordination_runtime_root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
-                            from_executor="codex-app-server", to_executor="codex-app-server",
-                            host="codex-app-server", explicit_replan=True, has_prior_work=True)
-    pending = continuation.advance_idle_session(service, actor)
-    assert pending, continuation.continuation_status(runtime, store.load_session(sid))
-    review = finish(runtime, pending)
-    assert managed_route._reviewed_work(runtime, actor, review) == {task}
-    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
-    # Neither an extra dispatch event nor a contradictory journal permits reopening.
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "recovery_events", lambda *_a, **_kw: [{"kind": "turn.started"}])
-        assert continuation.advance_idle_session(service, actor) is None
-    with monkeypatch.context() as patch:
-        patch.setattr(managed_retry, "_attempt_journal", lambda *_: "unknown")
-        assert continuation.advance_idle_session(service, actor) is None
-    assert len(prompts) == 2
+    if gap == "quota":
+        assert original["host_failure"]["kind"] == "quota_exhausted"
+        assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "scheduled"
+    else:
+        record_executor_cutover(runtime.coordination_runtime_root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+                                from_executor="codex-app-server", to_executor="codex-app-server",
+                                host="codex-app-server", explicit_replan=True, has_prior_work=True)
+        pending = continuation.advance_idle_session(service, actor)
+        assert pending, continuation.continuation_status(runtime, store.load_session(sid))
+        review = finish(runtime, pending)
+        assert managed_route._reviewed_work(runtime, actor, review) == {task}
+    clock = SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000, time=lambda: time.time() + 3600)
+    monkeypatch.setattr(managed_retry, "time", clock)
+    monkeypatch.setattr(continuation, "time", clock)
+    if gap == "unstarted_retry":
+        # Neither an extra dispatch event nor a contradictory journal permits reopening.
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "recovery_events", lambda *_a, **_kw: [{"kind": "turn.started"}])
+            assert continuation.advance_idle_session(service, actor) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(managed_retry, "_attempt_journal", lambda *_: "unknown")
+            assert continuation.advance_idle_session(service, actor) is None
+    count = 1 if gap == "quota" else 2
+    assert len(prompts) == count
     resumed = continuation.advance_idle_session(service, actor)
     assert resumed and resumed["client_turn_id"] == base + ".progress.2"
     done = finish(runtime, resumed)["response"]["native_loopx"]
     assert done["result_kind"] == "validated_progress" and done["quota_slot_spend_count"] == 1
-    assert len(prompts) == 3 and "verify uncertain effects before repeating them" in prompts[-1]
+    assert len(prompts) == count + 1 and "verify uncertain effects before repeating them" in prompts[-1]
     assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
     successor = continuation.advance_idle_session(service, actor)
     assert successor and successor["client_turn_id"] == base + ".progress.3"
-    assert finish(runtime, successor)["response"]["native_loopx"]["ok"] and len(prompts) == 4
+    assert finish(runtime, successor)["response"]["native_loopx"]["ok"] and len(prompts) == count + 2
 
 
 def test_historical_window_does_not_follow_later_executor_rotations():

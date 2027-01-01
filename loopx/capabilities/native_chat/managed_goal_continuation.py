@@ -41,7 +41,7 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution, stale_selection,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, worker_before_unstarted_retry,
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
@@ -561,7 +561,7 @@ def _next_advancement(
             from .managed_progress import recovered_bound_repair
             result = recovered_bound_repair(controller, turn)
         slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
-        substituted = reviewed = False
+        substituted = False
         if choices and controller is not None and (
             result is None or (max_turns is None and result.get("result_kind") == "repair_required")
         ):
@@ -573,13 +573,13 @@ def _next_advancement(
             result = progress_after_failed_start(store, actor, tid, slot, first, turn, following)
             substituted = True
             if result is None and original is None and controller is not None and max_turns is None and not choices:
-                original = reviewed_worker(store, controller, actor, tid, slot, first, turn, following, index)
+                original = worker_before_unstarted_retry(store, controller, actor, tid, slot, first, turn)
                 if original:
-                    turn, reviewed = first, True
+                    turn = first
         # Carry an unsettled bound attempt in its own slot. Its journal
         # and a fresh wake must both qualify before we can offer more work.
         unsettled = (result is None and original is not None
-                     and (reviewed or "status" not in original or original.get("result_kind") == "validation_failed")
+                     and ("status" not in original or original.get("result_kind") in ("validation_failed", "host_failure"))
                      and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
         if unsettled:
             result, substituted = original, False
@@ -619,10 +619,9 @@ def _next_advancement(
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 latest = i == len(attempts) - 1
                 observation = task_stop_observation(
-                    controller, session, owner, turn, result, latest=latest, following=None if latest else following,
+                    controller, session, actor, turn, result, latest=latest, following=None if latest else following,
+                    review=(index, attempts[i][1], tid) if unsettled else None,
                 )
-                if reviewed and observation:
-                    observation["reviewed_todo"] = tid
                 if unsettled and observation and (observation["turn_key"] in keys
                         or observation["identity"].get("effect_id") in effects):
                     return None
