@@ -97,9 +97,11 @@ def _protect_windows_path(path: Path, *, directory: bool) -> None:
             kernel.CloseHandle(token)
 
 
-def require_private_path(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
-    """Read OS access facts without repairing an untrusted caller's file."""
-    info = path.lstat()
+class PrivatePathChangedError(OSError):
+    """Raised when a verified private path's inode changed after open."""
+
+
+def _require_leaf_stat(info: os.stat_result, *, directory: bool) -> None:
     # A hard link is a regular file. Directories keep their ordinary link
     # count; a leaf is private only when this entry is its only name.
     if (stat.S_ISLNK(info.st_mode)
@@ -107,16 +109,42 @@ def require_private_path(path: Path, *, directory: bool = False, descriptor: int
             or (not stat.S_ISDIR(info.st_mode) if directory else not stat.S_ISREG(info.st_mode))
             or (not directory and info.st_nlink != 1)):
         raise OSError("private IO path is not a regular owned leaf")
+
+
+def _require_posix_owner_mode(info: os.stat_result) -> None:
+    if sys.platform != "win32" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise OSError("private IO permissions are invalid")
+
+
+def require_private_path(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+    """Read OS access facts without repairing an untrusted caller's file."""
+    info = path.lstat()
+    _require_leaf_stat(info, directory=directory)
     if descriptor is not None:
         opened = os.fstat(descriptor)
         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            raise OSError("private IO path changed after open")
-        if not directory and (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
+            _require_posix_owner_mode(info)
+            raise PrivatePathChangedError("private IO path changed after open")
+        if not directory and not stat.S_ISREG(opened.st_mode):
+            raise OSError("private IO path is not a regular owned leaf")
+        if not directory and opened.st_nlink == 0:
+            # The opened regular leaf was unlinked or atomically replaced after
+            # path.lstat() and before os.fstat(descriptor). Re-check the current
+            # path: missing path propagates FileNotFoundError; symlink, hard-link,
+            # non-regular, or over-permissive replacement fails closed immediately;
+            # a valid replacement single-link regular inode raises
+            # PrivatePathChangedError for bounded reopen-and-verify recovery.
+            current = path.lstat()
+            _require_leaf_stat(current, directory=False)
+            _require_posix_owner_mode(current)
+            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                raise PrivatePathChangedError("private IO path changed after open")
+            raise OSError("private IO path is not a regular owned leaf")
+        if not directory and opened.st_nlink != 1:
             raise OSError("private IO path is not a regular owned leaf")
         info = opened
     if sys.platform != "win32":
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise OSError("private IO permissions are invalid")
+        _require_posix_owner_mode(info)
         return
     _require_windows_private_path(path, descriptor=descriptor)
 
