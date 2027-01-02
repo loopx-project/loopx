@@ -894,11 +894,17 @@ function directProgress(params: JsonObject): boolean {
     if (observed.automatic === true && !worker) {
       const todo = text(params.todo_id), selected = object(previous.agent_selection);
       const receipt = object(previous.receipt), later = object(next.receipt);
-      return !!todo && selected.todo_id === todo && selected.host_invoked === true
-        && (interruptedSelection(previous) || (isSelectedRepair(previous) && originalScheduledExecution(previous, actor)
+      if (!todo || selected.todo_id !== todo || selected.host_invoked !== true
+          || observed.turn_key === later.turn_key || object(observed.identity).effect_id === later.settlement_effect_id) return false;
+      if (previous.result_kind === "wait") {
+        // A no-spend gap closes its own slot but cannot release a prior selection.
+        return object(next.effects).quota_spent === true && observed.source === params.source
+          && originalScheduledExecution(previous, actor) && unspentStop(previous, observed)
+          && closedTaskWindow(previous, observed) && object(receipt.lineage).todo_id === todo;
+      }
+      return (interruptedSelection(previous) || (isSelectedRepair(previous) && originalScheduledExecution(previous, actor)
           && object(receipt.lineage).todo_id === todo))
-        && taskBinding(actor, observed, previous, todo) === true
-        && observed.turn_key !== later.turn_key && object(observed.identity).effect_id !== later.settlement_effect_id;
+        && taskBinding(actor, observed, previous, todo) === true;
     }
   }
   if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
