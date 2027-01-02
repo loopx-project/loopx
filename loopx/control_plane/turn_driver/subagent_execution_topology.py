@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping, Sequence
-from typing import Protocol
+from typing import Protocol, cast
 
 from ..agent_context import envelope_agent_context
+from ..effect_runtime import effect_runtime_projection_result
 from .subagent_execution_contracts import (
     CHILD_CONTEXT_INHERITANCE as CHILD_CONTEXT_INHERITANCE,
     CHILD_CONTEXT_MODES as CHILD_CONTEXT_MODES,
@@ -53,6 +54,9 @@ from .subagent_execution_reconciliation import (
     normalize_subagent_host_execution_receipts as normalize_subagent_host_execution_receipts,
     reconcile_subagent_execution as reconcile_subagent_execution,
 )
+
+_SUBAGENT_TOPOLOGY_METHOD = "turn_driver.subagent_topology.project"
+_SUBAGENT_TOPOLOGY_REQUEST_SCHEMA = "turn_driver_subagent_topology_request_v0"
 
 
 class _EnvelopeAgentContextFn(Protocol):
@@ -115,67 +119,61 @@ def build_subagent_execution_topology(
     assert coordinator_agent_id is not None
     bundle_id = subagent_bundle_id(turn_key=turn_key)
     configured_max_children = orchestration.get("max_children")
-    max_children = (
-        configured_max_children
-        if isinstance(configured_max_children, int)
-        and not isinstance(configured_max_children, bool)
-        and configured_max_children > 0
-        else len(child_operations)
-    )
-    lanes: list[ChildExecutionLane] = []
-    pre_spawn_rejections: list[dict[str, object]] = []
-    allowed_effect_classes: set[str] = set()
+
+    candidates: list[dict[str, object]] = []
     for operation in child_operations:
-        if len(lanes) >= max_children:
-            pre_spawn_rejections.append(
-                _child_pre_spawn_rejection(
-                    operation,
-                    reason_code="child_capacity_exceeded",
-                )
-            )
-            continue
+        capacity_rejection = _child_pre_spawn_rejection(
+            operation,
+            reason_code="child_capacity_exceeded",
+        )
+        lane: dict[str, object] | None = None
+        incomplete_rejection: dict[str, object] | None = None
         try:
-            lane = _child_execution_lane(
-                operation,
-                bundle_id=bundle_id,
-                source_state_ref=normalized_source_state_ref,
+            lane = cast(
+                dict[str, object],
+                _child_execution_lane(
+                    operation,
+                    bundle_id=bundle_id,
+                    source_state_ref=normalized_source_state_ref,
+                ),
             )
         except (ChildExecutionTopologyError, ValueError):
-            pre_spawn_rejections.append(
-                _child_pre_spawn_rejection(
-                    operation,
-                    reason_code="child_task_packet_incomplete",
-                )
+            incomplete_rejection = _child_pre_spawn_rejection(
+                operation,
+                reason_code="child_task_packet_incomplete",
             )
-            continue
-        allowed_effect_classes.update(lane["allowed_effect_classes"])
-        lanes.append(lane)
-    rationale_codes = (
-        ["admitted_ephemeral_child_lanes"] if lanes else ["parent_serial_fallback"]
-    )
-    if pre_spawn_rejections:
-        rationale_codes.append("child_launch_rejected")
-    return {
-        "schema_version": SUBAGENT_EXECUTION_TOPOLOGY_SCHEMA_VERSION,
-        "goal_id": goal_id,
-        "bundle_id": bundle_id,
-        "coordinator_agent_id": coordinator_agent_id,
-        "source_state_ref": normalized_source_state_ref,
-        "topology": "ephemeral_children" if lanes else "serial",
-        "execution_envelope": {
-            "source": "task_orchestration_contract_v2",
-            "expires_with_turn": True,
-            "max_children": max_children,
-            "allowed_effect_classes": sorted(allowed_effect_classes),
+        candidates.append(
+            {
+                "lane": lane,
+                "incomplete_rejection": incomplete_rejection,
+                "capacity_rejection": capacity_rejection,
+            }
+        )
+
+    response = effect_runtime_projection_result(
+        _SUBAGENT_TOPOLOGY_METHOD,
+        {
+            "schema_version": _SUBAGENT_TOPOLOGY_REQUEST_SCHEMA,
+            "operation": "build_topology",
+            "goal_id": goal_id,
+            "bundle_id": bundle_id,
+            "coordinator_agent_id": coordinator_agent_id,
+            "source_state_ref": normalized_source_state_ref,
+            "configured_max_children": (
+                configured_max_children
+                if isinstance(configured_max_children, int)
+                and not isinstance(configured_max_children, bool)
+                else None
+            ),
+            "candidates": candidates,
         },
-        "rationale_codes": rationale_codes,
-        "lanes": lanes,
-        **(
-            {"pre_spawn_rejections": pre_spawn_rejections}
-            if pre_spawn_rejections
-            else {}
-        ),
-    }
+    )
+    topology = response.get("topology")
+    if not isinstance(topology, dict):
+        raise RuntimeError(
+            "turn_driver.subagent_topology.project(build_topology) returned non-object topology"
+        )
+    return cast(dict[str, object], topology)
 
 
 def bind_child_operations_to_topology(
@@ -185,53 +183,65 @@ def bind_child_operations_to_topology(
     """Bind child operations to their admitted topology lanes."""
     if not topology:
         return [dict(operation) for operation in child_operations]
-    raw_lanes = topology.get("lanes")
-    lane_items = (
-        raw_lanes
-        if isinstance(raw_lanes, Sequence) and not isinstance(raw_lanes, (str, bytes))
-        else ()
-    )
-    lanes_by_todo = {
-        str(lane.get("todo_id") or ""): lane
-        for lane in lane_items
-        if isinstance(lane, Mapping)
+    if not child_operations:
+        return []
+    wire_topology: dict[str, object] = {
+        "bundle_id": topology.get("bundle_id"),
+        "source_state_ref": topology.get("source_state_ref"),
+        "lanes": (
+            [dict(lane) for lane in raw_lanes if isinstance(lane, Mapping)]
+            if isinstance((raw_lanes := topology.get("lanes")), Sequence)
+            and not isinstance(raw_lanes, (str, bytes))
+            else []
+        ),
     }
-    bound_operations: list[dict[str, object]] = []
-    for operation in child_operations:
-        lane = _mapping(lanes_by_todo.get(str(operation.get("todo_id") or "")))
-        if not lane:
-            continue
-        bound_operations.append(
-            {
-                **dict(operation),
-                "bundle_id": topology.get("bundle_id"),
-                "lane_id": lane.get("lane_id"),
-                "execution_kind": lane.get("execution_kind"),
-                "source_state_ref": topology.get("source_state_ref"),
-                "task_packet_digest": lane.get("task_packet_digest"),
-                "task_packet": _mapping(lane.get("task_packet")),
-                "effect_boundary": lane.get("effect_boundary"),
-                "workspace_ref": lane.get("workspace_ref"),
-            }
+    response = effect_runtime_projection_result(
+        _SUBAGENT_TOPOLOGY_METHOD,
+        {
+            "schema_version": _SUBAGENT_TOPOLOGY_REQUEST_SCHEMA,
+            "operation": "bind_child_operations",
+            "child_operations": [dict(op) for op in child_operations],
+            "topology": wire_topology,
+        },
+    )
+    bound = response.get("bound_operations")
+    if not isinstance(bound, list):
+        raise RuntimeError(
+            "turn_driver.subagent_topology.project(bind_child_operations) returned non-list"
         )
-    return bound_operations
+    return cast(list[dict[str, object]], bound)
 
 
 def subagent_host_request_projection(
     plan: Mapping[str, object],
 ) -> dict[str, object]:
     """Project delegation context, child operations, and topology for host request."""
-    projection: dict[str, object] = {}
+    wire_plan: dict[str, object] = {}
     context = plan.get("delegation_context")
     if isinstance(context, Mapping):
-        projection["delegation_context"] = dict(context)
+        wire_plan["delegation_context"] = dict(context)
     child_operations = plan.get("child_operations")
     if isinstance(child_operations, list) and child_operations:
-        projection["child_operations"] = child_operations
+        wire_plan["child_operations"] = child_operations
     topology = plan.get("subagent_execution_topology")
     if isinstance(topology, Mapping):
-        projection["subagent_execution_topology"] = dict(topology)
-    return projection
+        wire_plan["subagent_execution_topology"] = dict(topology)
+    if not wire_plan:
+        return {}
+    response = effect_runtime_projection_result(
+        _SUBAGENT_TOPOLOGY_METHOD,
+        {
+            "schema_version": _SUBAGENT_TOPOLOGY_REQUEST_SCHEMA,
+            "operation": "host_request_projection",
+            "plan": wire_plan,
+        },
+    )
+    projection = response.get("projection")
+    if not isinstance(projection, dict):
+        raise RuntimeError(
+            "turn_driver.subagent_topology.project(host_request_projection) returned non-object"
+        )
+    return cast(dict[str, object], projection)
 
 
 def observe_subagent_host_result(
@@ -277,10 +287,23 @@ def subagent_execution_payload_projection(
     reconciliation = host_result.get("subagent_reconciliation")
     if not isinstance(reconciliation, Mapping):
         return {}
-    projection: dict[str, object] = {
-        "subagent_reconciliation": dict(reconciliation)
+    wire_host_result: dict[str, object] = {
+        "subagent_reconciliation": dict(reconciliation),
     }
     context = host_result.get("agent_context")
     if isinstance(context, Mapping):
-        projection["agent_context"] = dict(context)
-    return projection
+        wire_host_result["agent_context"] = dict(context)
+    response = effect_runtime_projection_result(
+        _SUBAGENT_TOPOLOGY_METHOD,
+        {
+            "schema_version": _SUBAGENT_TOPOLOGY_REQUEST_SCHEMA,
+            "operation": "execution_payload_projection",
+            "host_result": wire_host_result,
+        },
+    )
+    projection = response.get("projection")
+    if not isinstance(projection, dict):
+        raise RuntimeError(
+            "turn_driver.subagent_topology.project(execution_payload_projection) returned non-object"
+        )
+    return cast(dict[str, object], projection)
