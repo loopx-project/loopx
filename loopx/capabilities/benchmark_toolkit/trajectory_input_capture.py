@@ -13,15 +13,19 @@ from pathlib import Path
 from typing import Any
 
 from ...control_plane.runtime.file_paths import windows_extended_path
+from .benchmark_regular_file_io import read_regular_bytes
 
 
 def _read(root: Path, artifact: str) -> tuple[dict[str, Any], bytes]:
     if Path(artifact).is_absolute() or ".." in Path(artifact).parts or "\\" in artifact:
         raise ValueError("Input observation reference escapes its source")
     resolved_root = windows_extended_path(root).resolve(strict=True)
-    path = windows_extended_path(resolved_root / artifact).resolve(strict=True)
+    candidate = windows_extended_path(resolved_root / artifact)
+    if candidate.is_symlink():
+        raise ValueError("Input observation reference escapes its source")
+    path = candidate.resolve(strict=True)
     path.relative_to(resolved_root)
-    raw = path.read_bytes()
+    raw = read_regular_bytes(candidate, reject_hardlinks=False)
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("Input observation must contain an object")
@@ -50,9 +54,12 @@ def load_codex_input_observation(source_root: Path, artifact: str) -> dict[str, 
     manifest, manifest_bytes = _read(source_root, f"{bundle}/manifest.json")
     artifacts.append({"artifact": f"{bundle}/manifest.json", "artifact_sha256": hashlib.sha256(manifest_bytes).hexdigest()})
     resolved_root = windows_extended_path(source_root).resolve(strict=True)
-    events_path = windows_extended_path(resolved_root / bundle / "trace.jsonl").resolve(strict=True)
+    events_candidate = windows_extended_path(resolved_root / bundle / "trace.jsonl")
+    if events_candidate.is_symlink():
+        raise ValueError("Input observation reference escapes its source")
+    events_path = events_candidate.resolve(strict=True)
     events_path.relative_to(resolved_root)
-    raw_events = events_path.read_bytes()
+    raw_events = read_regular_bytes(events_candidate, reject_hardlinks=False)
     artifacts.append({"artifact": f"{bundle}/trace.jsonl", "artifact_sha256": hashlib.sha256(raw_events).hexdigest()})
     encoding = tiktoken.get_encoding("o200k_base")
     source_digest = hashlib.sha256(text.encode()).hexdigest()

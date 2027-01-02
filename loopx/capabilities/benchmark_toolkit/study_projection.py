@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...file_lock import exclusive_file_lock
+from .benchmark_regular_file_io import atomic_write_regular_bytes, read_regular_text
 from .experiment_board import (
     BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
     _finite_number,
@@ -487,10 +486,12 @@ def normalize_benchmark_upload_envelope(
 
 
 def _read_jsonl_objects(path: Path) -> list[Payload]:
-    if not path.exists():
+    try:
+        raw_text = read_regular_text(path, encoding="utf-8", reject_hardlinks=False)
+    except FileNotFoundError:
         return []
     rows: list[Payload] = []
-    for index, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+    for index, line in enumerate(raw_text.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -620,22 +621,16 @@ def simulate_benchmark_upload(
             "envelope": normalized,
         }
         rows = [*records, record]
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f"{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary:
-            temporary_name = temporary.name
-            for row in rows:
-                temporary.write(
-                    json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
-                )
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_name, path)
+        serialized = "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+        )
+        atomic_write_regular_bytes(
+            path,
+            serialized.encode("utf-8"),
+            mode=0o600,
+            reject_existing_symlink=True,
+            fsync_directory=True,
+        )
     return _receipt(
         normalized,
         revision=revision,

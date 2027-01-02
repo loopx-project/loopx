@@ -9,7 +9,6 @@ import copy
 import json
 import os
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable
 from hashlib import sha256
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ...extensions.codex_stdio import StdioNativeGoalTransport
+from .benchmark_regular_file_io import atomic_write_regular_bytes
 
 
 def _process_status(process: subprocess.Popen[str]) -> dict[str, Any]:
@@ -133,16 +133,11 @@ class ObservedStdioNativeGoalTransport(StdioNativeGoalTransport):
 
 def write_process_observation(path: Path, observation: dict[str, Any]) -> None:
     """Atomically replace one caller-owned snapshot, retaining every earlier edge."""
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=path.name + ".", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(observation, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    encoded = (json.dumps(observation, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_regular_bytes(
+        path,
+        encoded,
+        mode=0o600,
+        reject_existing_symlink=True,
+        fsync_directory=True,
+    )

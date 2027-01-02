@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ...domain_state import default_domain_state_file_path, upsert_domain_state_jsonl
+from .benchmark_regular_file_io import read_regular_text
 from .experiment_identity import (
     ARM_ROLES,
     Payload as Payload,
@@ -298,12 +299,12 @@ def read_benchmark_experiment_board_rows(
     ledger_path: str | Path,
 ) -> list[Payload]:
     path = Path(ledger_path).expanduser()
-    if not path.exists():
+    try:
+        raw_text = read_regular_text(path, encoding="utf-8", reject_hardlinks=False)
+    except FileNotFoundError:
         return []
     rows: list[Payload] = []
-    for index, line in enumerate(
-        path.read_text(encoding="utf-8").split("\n"), start=1
-    ):
+    for index, line in enumerate(raw_text.split("\n"), start=1):
         if not line.strip():
             continue
         try:

@@ -17,6 +17,7 @@ from typing import Any, Mapping
 from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.runtime.file_paths import windows_extended_path
 from ...extensions.chat_receipts import CardDecision, read_card_decisions
+from .benchmark_regular_file_io import read_regular_text
 
 
 _CHANNELS = (
@@ -82,14 +83,26 @@ def _publish(path: Path, text: str) -> None:
     target = windows_extended_path(path)
     if target.is_symlink():
         raise ValueError("LoopX attention artifact path cannot be a symlink")
-    if target.exists():
-        if not target.is_file() or target.read_text(encoding="utf-8") != text:
+    try:
+        existing = read_regular_text(target, encoding="utf-8", reject_hardlinks=False)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValueError("LoopX attention artifact conflicts with existing bytes") from exc
+    else:
+        if existing != text:
             raise ValueError("LoopX attention artifact conflicts with existing bytes")
         return
     try:
         atomic_write_state_text(target, text, create_only=True)
     except FileExistsError:
-        if target.is_symlink() or target.read_text(encoding="utf-8") != text:
+        if target.is_symlink():
+            raise ValueError("LoopX attention artifact path cannot be a symlink")
+        try:
+            existing = read_regular_text(target, encoding="utf-8", reject_hardlinks=False)
+        except OSError as exc:
+            raise ValueError("LoopX attention artifact conflicts with existing bytes") from exc
+        if existing != text:
             raise ValueError("LoopX attention artifact conflicts with existing bytes")
 
 

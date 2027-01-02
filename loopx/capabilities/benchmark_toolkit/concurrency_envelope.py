@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .benchmark_regular_file_io import read_regular_json
 from .experiment_identity import (
     ARM_ROLES,
     experiment_token_text as _token,
@@ -316,9 +316,10 @@ def default_benchmark_concurrency_envelope_path(
 
 def read_benchmark_concurrency_envelope(path: str | Path) -> dict[str, Any] | None:
     target = Path(path).expanduser()
-    if not target.exists():
+    try:
+        payload = read_regular_json(target, reject_hardlinks=False)
+    except FileNotFoundError:
         return None
-    payload = json.loads(target.read_text(encoding="utf-8"))
     return normalize_benchmark_concurrency_envelope(payload)
 
 

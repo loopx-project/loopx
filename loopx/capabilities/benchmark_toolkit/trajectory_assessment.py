@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Iterator
@@ -24,6 +25,17 @@ from ...control_plane.runtime.file_paths import (
 )
 from ...control_plane.runtime.private_permissions import protect_private_path
 from ..native_chat.codex_context import shared_chatgpt_transport
+from .benchmark_regular_file_io import (
+    atomic_write_regular_bytes,
+    open_exclusive_regular_write,
+    open_regular_binary_read,
+    open_regular_text_read,
+    open_regular_text_write_truncate,
+    read_regular_bytes,
+    read_regular_json,
+    read_regular_text,
+    reject_symlink_or_non_regular_if_exists,
+)
 
 # Windows CreateProcessW rejects \\?\ extended-length prefixes in lpCurrentDirectory
 # and fails with WinError 267 when cwd exceeds Win32 directory limits without OS
@@ -69,10 +81,12 @@ def _terminate_process(process: subprocess.Popen[str]) -> None:
 
 
 def _replace_with_windows_retry(temporary: Path, target: Path) -> None:
+    src = windows_extended_path(temporary)
+    dst = windows_extended_path(target)
     deadline = time.monotonic() + 0.5
     while True:
         try:
-            temporary.replace(target)
+            src.replace(dst)
             return
         except OSError as error:
             remaining = deadline - time.monotonic()
@@ -87,9 +101,14 @@ def _replace_with_windows_retry(temporary: Path, target: Path) -> None:
 
 def _write_bytes(path: Path, data: bytes) -> None:
     target = windows_extended_path(path)
-    temporary = windows_extended_path(path.with_suffix(".tmp"))
-    temporary.write_bytes(data)
-    _replace_with_windows_retry(temporary, target)
+    atomic_write_regular_bytes(
+        target,
+        data,
+        mode=0o600,
+        reject_existing_symlink=True,
+        fsync_directory=True,
+        replace_fn=_replace_with_windows_retry,
+    )
 
 
 @dataclass(frozen=True)
@@ -181,8 +200,9 @@ def _provider_process_paths(
                 "configure a shorter TEMP/TMP directory."
             )
         protect_private_path(staged_dir, directory=True)
-        staged_schema.write_bytes(
-            (extended_dir / "output-schema.json").read_bytes()
+        _write_bytes(
+            staged_schema,
+            read_regular_bytes(extended_dir / "output-schema.json", reject_hardlinks=False),
         )
         protect_private_path(staged_schema)
         try:
@@ -194,10 +214,14 @@ def _provider_process_paths(
             )
         finally:
             staged_output_io = windows_extended_path(staged_output)
-            if staged_output_io.exists():
+            try:
+                staged_output_bytes = read_regular_bytes(staged_output_io, reject_hardlinks=False)
+            except FileNotFoundError:
+                staged_output_bytes = None
+            if staged_output_bytes is not None:
                 _write_bytes(
                     extended_dir / "model-output.json",
-                    staged_output_io.read_bytes(),
+                    staged_output_bytes,
                 )
 
 
@@ -212,18 +236,14 @@ def _result_proof(directory: Path, prepared: dict[str, Any]) -> dict[str, str]:
     return {
         "input_sha256": _digest(prepared["input"]),
         "assessment_sha256": hashlib.sha256(
-            (extended / "assessment.json").read_bytes()
+            read_regular_bytes(extended / "assessment.json", reject_hardlinks=False)
         ).hexdigest(),
     }
 
 
 def _write(path: Path, value: Any) -> None:
-    target = windows_extended_path(path)
-    temporary = windows_extended_path(path.with_suffix(".tmp"))
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    _replace_with_windows_retry(temporary, target)
+    encoded = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _write_bytes(path, encoded)
 
 
 def prepare(
@@ -234,7 +254,7 @@ def prepare(
     return effect_runtime_result(
         "benchmark.trajectory.prepare",
         {
-            "input": json.loads(windows_extended_path(input_path).read_text(encoding="utf-8")),
+            "input": read_regular_json(windows_extended_path(input_path), reject_hardlinks=False),
             "generation_defaults": output_schema_revision == 2,
             "config": {"model": model, "effort": effort, "service_tier": service_tier,
                        **({"output_schema_revision": output_schema_revision} if output_schema_revision is not None else {}),
@@ -244,9 +264,14 @@ def prepare(
 
 
 def read_job(directory: Path) -> dict[str, Any]:
-    with open_binary_read_sharing_delete(
-        windows_extended_path(directory) / "receipt.json"
-    ) as stream:
+    receipt_path = windows_extended_path(directory) / "receipt.json"
+    if sys.platform == "win32":
+        if reject_symlink_or_non_regular_if_exists(receipt_path, reject_hardlinks=False) is None:
+            raise FileNotFoundError(str(receipt_path))
+        handle_ctx = open_binary_read_sharing_delete(receipt_path)
+    else:
+        handle_ctx = open_regular_binary_read(receipt_path, reject_hardlinks=False)
+    with handle_ctx as stream:
         receipt = json.loads(stream.read().decode("utf-8"))
     if receipt.get("schema_version") != "trajectory_assessment_job_v1":
         raise ValueError("Unsupported trajectory assessment receipt")
@@ -265,10 +290,14 @@ def request_cancel(directory: Path) -> dict[str, Any]:
 def _observed_usage(directory: Path) -> dict | None:
     """Provider observation survives output/qualification failure."""
     events = windows_extended_path(directory) / "events.jsonl"
-    if not events.exists():
+    try:
+        raw_events = read_regular_text(
+            events, encoding="utf-8", errors="replace", reject_hardlinks=False
+        )
+    except FileNotFoundError:
         return None
     usage = None
-    for line in events.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in raw_events.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
@@ -308,7 +337,7 @@ def execute(
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = directory / "execution.lock"
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = open_exclusive_regular_write(lock, mode=0o600)
     except FileExistsError:
         return {
             "ok": False,
@@ -322,18 +351,20 @@ def execute(
     prior_archive: Path | None = None
     started = time.monotonic()
     try:
-        if (directory / "receipt.json").exists():
+        try:
             prior = read_job(directory)
+        except FileNotFoundError:
+            prior = None
+        if prior is not None:
             if prior["status"] == "succeeded":
                 # Revalidate both source applicability and model output before reuse.
                 verified = effect_runtime_result(
                     "benchmark.trajectory.qualify",
                     {
                         **prepared,
-                        "output": json.loads(
-                            (directory / "model-output.json").read_text(
-                                encoding="utf-8"
-                            )
+                        "output": read_regular_json(
+                            directory / "model-output.json",
+                            reject_hardlinks=False,
                         ),
                     },
                 )
@@ -374,7 +405,7 @@ def execute(
         (directory / "cancel.request").unlink(missing_ok=True)
         _write(directory / "input.json", prepared["input"])
         _write(directory / "output-schema.json", prepared["output_schema"])
-        (directory / "prompt.txt").write_text(prepared["prompt"], encoding="utf-8")
+        _write_bytes(directory / "prompt.txt", prepared["prompt"].encode("utf-8"))
         config = prepared["config"]
         # Keep native account routing while ignoring unrelated user tools and
         # rules. The shared host transport delegates credentials/refresh to
@@ -462,9 +493,9 @@ def execute(
                 "-",
             ]
             with (
-                (directory / "prompt.txt").open(encoding="utf-8") as prompt,
-                (directory / "events.jsonl").open("w", encoding="utf-8") as events,
-                (directory / "stderr.txt").open("w", encoding="utf-8") as errors,
+                open_regular_text_read(directory / "prompt.txt", encoding="utf-8", reject_hardlinks=False) as prompt,
+                open_regular_text_write_truncate(directory / "events.jsonl", encoding="utf-8", mode=0o600) as events,
+                open_regular_text_write_truncate(directory / "stderr.txt", encoding="utf-8", mode=0o600) as errors,
             ):
                 try:
                     process = subprocess.Popen(
@@ -499,8 +530,8 @@ def execute(
                 raise ValueError(
                     f"Codex exited {process.returncode}; inspect stderr.txt and events.jsonl"
                 )
-            output = json.loads(
-                (directory / "model-output.json").read_text(encoding="utf-8")
+            output = read_regular_json(
+                directory / "model-output.json", reject_hardlinks=False
             )
             result = effect_runtime_result(
                 "benchmark.trajectory.qualify", {**prepared, "output": output}
