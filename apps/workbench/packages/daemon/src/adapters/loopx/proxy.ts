@@ -79,6 +79,13 @@ function isGoalTodoSupervise(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goals\/[^/]+\/todo-supervise\/*(?:;[^/]*)?$/.test(path);
 }
 
+export function isGoalSuggestions(path: string | null): boolean {
+  if (!path || !path.startsWith('/api/chat/goals/')) return false;
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length !== 5 || parts[0] !== 'api' || parts[1] !== 'chat' || parts[2] !== 'goals' || !parts[3]) return false;
+  return parts[4]!.split(';')[0] === 'suggestions';
+}
+
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
 export function ownerSessionRestriction(path: string | null) {
   if (isGoalResults(path)) return 'owner_required';
@@ -250,8 +257,11 @@ export function proxyToCore(
     const canUseStewardUploads = (options?.stewardOperator ?? options?.localOwner) === true;
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
-    const superviseWrite = (req.method ?? '').toUpperCase() === 'POST' && isGoalTodoSupervise(path);
-    const restriction = superviseWrite ? 'owner_required' : ownerSessionRestriction(path);
+    const method = (req.method ?? '').toUpperCase();
+    const superviseWrite = method === 'POST' && isGoalTodoSupervise(path);
+    const suggestionWrite = method !== 'GET' && method !== 'HEAD' && isGoalSuggestions(path);
+    const ownerGoalWrite = superviseWrite || suggestionWrite;
+    const restriction = ownerGoalWrite ? 'owner_required' : ownerSessionRestriction(path);
     if (restriction && (options?.localOwner !== true || invalidReturnRoute || (restriction === 'owner_required' && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: restriction }));
@@ -272,7 +282,7 @@ export function proxyToCore(
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
     if ((canUseStewardUploads && attachmentRequest) ||
-        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || superviseWrite))) headers['x-loopx-local-owner'] = '1';
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || ownerGoalWrite))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {
