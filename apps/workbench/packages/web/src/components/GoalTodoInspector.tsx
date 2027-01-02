@@ -1,4 +1,10 @@
 import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import {
+  linkedOutcomesForTodo,
+  type TaskLinkedOutcome,
+  type TaskOutcomeIndexState,
+  type TaskOutcomeVerificationLayer,
+} from '../loopx/task-outcomes';
 import { getLoopxHostId } from '../loopx/host-url';
 import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
@@ -16,6 +22,9 @@ import {
   isUserGateTask,
   nextMorningResumeWhen,
   TodoApiError,
+  taskSessionTarget,
+  type GoalTaskSession,
+  type TaskSessionOpenTarget,
   type GateDecisionOutcome,
   type Task,
   type TaskRole,
@@ -203,6 +212,192 @@ export function TaskResult({ task }: { task: TaskSummary }) {
   </section>;
 }
 
+function outcomeLayerTone(layer: TaskOutcomeVerificationLayer): 'positive' | 'warn' | 'failed' | 'neutral' {
+  if (layer === 'failed') return 'failed';
+  if (layer === 'stale' || layer === 'agent_self_review') return 'warn';
+  if (layer === 'user_accepted' || layer === 'real_usage' || layer === 'formal_verified') return 'positive';
+  return 'neutral';
+}
+
+function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
+  return t(`loopx.tasks.outcomes.layer.${layer}`);
+}
+
+function TaskOutcomeRequirements({ outcome }: { outcome: TaskLinkedOutcome }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!outcome.requirements.length) return null;
+  return <div className="goal-todo-outcome-evidence">
+    <button type="button" aria-expanded={expanded} data-testid={`outcome-evidence-${outcome.id}`}
+      onClick={() => setExpanded(value => !value)}>
+      {t('loopx.tasks.outcomes.requirements', outcome.requirements.length)}
+      <IconChevron size={14} open={expanded} />
+    </button>
+    {expanded && <ul>{outcome.requirements.map((req, index) => (
+      <li key={req.id || index} data-requirement-id={req.id}>
+        <span className="goal-todo-outcome-badge" data-tone={outcomeLayerTone(req.layer)}>
+          {outcomeLayerLabel(req.layer)}
+        </span>{' '}{req.description}
+        {req.evidenceRefs.length > 0 && <div className="goal-todo-review-refs">
+          <span>{req.basisCurrent === false ? t('loopx.tasks.outcomes.staleReview')
+            : req.basisCurrent ? t('loopx.tasks.outcomes.reviewRefs') : t('loopx.tasks.outcomes.unknownReview')}
+            {req.recordedForAgentId && ` · ${req.recordedForAgentId}`}</span>
+          {[...new Set(req.evidenceRefs)].map(ref => <code key={ref}>{ref}</code>)}
+        </div>}
+      </li>
+    ))}</ul>}
+  </div>;
+}
+
+export function TaskLinkedOutcomesSection({
+  todoId,
+  sourceOutcomeId,
+  outcomeIndex,
+  onRetry,
+  onOpenAcceptanceOutcome,
+}: {
+  todoId: string;
+  sourceOutcomeId?: string;
+  outcomeIndex: TaskOutcomeIndexState;
+  onRetry?: () => void;
+  onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
+}) {
+  const linked: TaskLinkedOutcome[] = linkedOutcomesForTodo(outcomeIndex, todoId);
+  // Only move a card already linked to this task. Never reorder the shared index.
+  const source = linked.length > 1 ? linked.find(row => row.id === sourceOutcomeId) : undefined;
+  const cards = source ? [source, ...linked.filter(row => row !== source)] : linked;
+  const gateScope = outcomeIndex.status === 'ready' ? outcomeIndex.gateScope : null;
+
+  return (
+    <section
+      className="goal-todo-inspector-section goal-todo-outcomes"
+      data-inspector-section="outcomes"
+      data-testid="todo-linked-outcomes"
+      data-outcome-state={outcomeIndex.status}
+    >
+      <h5>{t('loopx.tasks.outcomes.title')}</h5>
+
+      {outcomeIndex.status === 'loading' ? (
+        <p className="goal-todo-outcome-notice" role="status">{t('loopx.tasks.outcomes.loading')}</p>
+      ) : outcomeIndex.status === 'permission_restricted' ? (
+        <div className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-permission-restricted">
+          <span>{t('loopx.tasks.outcomes.permissionRestricted')}</span>
+        </div>
+      ) : outcomeIndex.status === 'unavailable' ? (
+        <div className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-unavailable">
+          <span>{t('loopx.tasks.outcomes.unavailable')}</span>
+          {onRetry ? (
+            <button type="button" className="goal-task-btn" onClick={onRetry}>{t('common.retry')}</button>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          {outcomeIndex.partial ? (
+            <p className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-partial">
+              {t('loopx.tasks.outcomes.partialNotice', outcomeIndex.missingSources.join(', '))}
+            </p>
+          ) : null}
+
+          {gateScope && gateScope.passed > 0 ? (
+            <p
+              className="goal-todo-outcome-notice"
+              data-tone={gateScope.hasBasisMismatch ? 'warn' : undefined}
+              data-testid="todo-outcomes-candidate-scope"
+            >
+              {gateScope.missingCandidate || gateScope.candidateRefs.length !== 1
+                ? t('loopx.tasks.outcomes.candidateRange', gateScope.missingCandidate, gateScope.hasBasisMismatch)
+                : t('loopx.tasks.outcomes.candidateNote', gateScope.candidateRefs[0].slice(0, 12),
+                    !gateScope.missingDate && gateScope.verifiedDates.length === 1 ? gateScope.verifiedDates[0] : '',
+                    gateScope.hasBasisMismatch)}
+            </p>
+          ) : null}
+
+          {linked.length === 0 ? (
+            <p className="goal-todo-outcome-notice" data-testid="todo-no-linked-outcomes">
+              {outcomeIndex.partial ? t('loopx.tasks.outcomes.noneVisible') : t('loopx.tasks.outcomes.none')}
+            </p>
+          ) : (
+            <div className="goal-todo-outcome-list">
+              {cards.map(outcome => {
+                const verifiedCount =
+                  outcome.counts.userAccepted + outcome.counts.realUsage + outcome.counts.formalVerified;
+                const owner = outcome.ownerAgentId;
+                const origin = outcome.declarationOwnerAgentId;
+                return (
+                  <article
+                    key={outcome.id}
+                    className="goal-todo-outcome-card"
+                    aria-current={outcome === source ? 'location' : undefined}
+                    data-outcome-id={outcome.id}
+                    data-layer={outcome.primaryLayer}
+                  >
+                    <div className="goal-todo-outcome-head">
+                      <span className="goal-todo-outcome-title">{outcome.objective}</span>
+                      <span
+                        className="goal-todo-outcome-badge"
+                        data-tone={outcomeLayerTone(outcome.primaryLayer)}
+                        data-testid={`outcome-layer-${outcome.id}`}
+                      >
+                        {outcomeLayerLabel(outcome.primaryLayer)}
+                      </span>
+                    </div>
+                    <div className="goal-todo-outcome-badges">
+                      {outcome === source && <span className="goal-todo-outcome-badge">{t('loopx.tasks.outcomes.source')}</span>}
+                      <span className="goal-todo-outcome-owner" data-tone={outcome.ownerRegistrationMissing ? 'warn' : undefined}>
+                        {!owner ? t('loopx.tasks.outcomes.unknownOwner')
+                          : outcome.ownerRegistrationMissing ? t('loopx.tasks.outcomes.missingOwner', owner)
+                          : t('loopx.tasks.outcomes.owner', owner)}
+                        {origin && origin !== owner && <> · {t('loopx.tasks.outcomes.origin', origin)}</>}
+                      </span>
+                      {outcome.counts.total > 0 ? (
+                        <span className="goal-todo-outcome-badge">
+                          {t('loopx.tasks.outcomes.reqSummary', verifiedCount, outcome.counts.total)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.agentSelfReview > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="warn">
+                          {t('loopx.tasks.outcomes.selfReviewCount', outcome.counts.agentSelfReview)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.stale > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="warn">
+                          {t('loopx.tasks.outcomes.staleCount', outcome.counts.stale)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.failed > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="failed">
+                          {t('loopx.tasks.outcomes.failedCount', outcome.counts.failed)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.unverified > 0 ? (
+                        <span className="goal-todo-outcome-badge">
+                          {t('loopx.tasks.outcomes.unverifiedCount', outcome.counts.unverified)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <TaskOutcomeRequirements outcome={outcome} />
+                    {onOpenAcceptanceOutcome ? (
+                      <div className="goal-todo-outcome-foot">
+                        <button
+                          type="button"
+                          className="goal-todo-outcome-jump"
+                          data-testid={`open-outcome-in-acceptance-${outcome.id}`}
+                          onClick={() => onOpenAcceptanceOutcome({ todoId, outcomeId: outcome.id })}
+                        >
+                          {t('loopx.tasks.outcomes.openAcceptance')} →
+                        </button>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function GoalTodoInspector({
   token,
   refreshKey = 0,
@@ -216,6 +411,13 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents = false,
   knownTaskIds,
   sharedMonitorRun,
+  sourceOutcomeId,
+  sessions = [],
+  sessionsFailed,
+  onOpenTaskSession,
+  outcomeIndex = null,
+  onRetryOutcomes,
+  onOpenAcceptanceOutcome,
   onClose,
   onMutated,
   navigation,
@@ -233,6 +435,13 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
   sharedMonitorRun?: SharedMonitorRunProps;
+  sourceOutcomeId?: string;
+  sessions?: readonly GoalTaskSession[];
+  sessionsFailed?: boolean;
+  onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
+  outcomeIndex?: TaskOutcomeIndexState | null;
+  onRetryOutcomes?: () => void;
+  onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
   onClose: () => void;
   onMutated: () => void;
   navigation?: ReactNode;
@@ -344,18 +553,16 @@ export function GoalTodoInspector({
     });
   };
 
-  const detail = detailState
-    && detailState.scopeKey === scopeKey
-    && detailState.selectionEpoch === selectionEpoch
-    && detailState.data.todoId === todoId
-    && (!role || detailState.data.role === role)
-    ? detailState.data
-    : null;
-  const error = errorState
-    && errorState.scopeKey === scopeKey
-    && errorState.selectionEpoch === selectionEpoch
+  const received = detailState?.scopeKey === scopeKey && detailState.selectionEpoch === selectionEpoch
+    ? detailState.data : null;
+  // A link without a role relies on Core to resolve the task in this Goal.
+  const requireGoal = !role || Boolean(received?.goalId);
+  const mismatch = received && (received.todoId !== todoId || (role && received.role !== role)
+    || (requireGoal && received.goalId !== goalId));
+  const detail = mismatch ? null : received;
+  const error = errorState?.scopeKey === scopeKey && errorState.selectionEpoch === selectionEpoch
     ? errorState.message
-    : null;
+    : mismatch ? t('loopx.outcomes.taskMismatch') : null;
   const pending = pendingState
     && pendingState.scopeKey === scopeKey
     && pendingState.selectionEpoch === selectionEpoch
@@ -566,8 +773,21 @@ export function GoalTodoInspector({
   const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt) || Boolean(activeSharedRunError);
   const showLoading = !error && (!detail || (refreshing && !pending));
 
+  const inspectorRef = useRef<HTMLElement>(null);
+  const located = useRef<number>();
+  useEffect(() => {
+    // The loading shell may be too short to scroll. Align the populated inspector
+    // once, without moving someone who already left it or rereading on refresh.
+    const node = inspectorRef.current;
+    if (!node || !detail || showLoading || located.current === selectionEpoch) return;
+    located.current = selectionEpoch;
+    if (node.querySelector('.goal-todo-inspector-head button:focus')) {
+      node.scrollIntoView({ block: 'start' });
+    }
+  }, [detail, selectionEpoch, showLoading]);
+
   return (
-    <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
+    <aside ref={inspectorRef} className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
       <header className="goal-todo-inspector-head">
         <div className="goal-todo-inspector-title">
           {detail?.state === 'done' ? <h4>{detail.title}</h4> : <strong>{t('loopx.tasks.inspector.title')}</strong>}
@@ -666,6 +886,34 @@ export function GoalTodoInspector({
                 </details>
               ) : null}
             </section>
+          ) : null}
+
+          {detail.role === 'agent' && onOpenTaskSession && (sessions.length > 0 || sessionsFailed) ? (
+            <section className="goal-todo-inspector-section" data-inspector-section="sessions">
+              <h5>{t('loopx.tasks.session.open')}</h5>
+              {sessionsFailed && <p>{t('loopx.tasks.session.stale')}</p>}
+              {sessions.map(session => (
+                <button key={session.sessionId} type="button" className="goal-task-btn goal-session-choice"
+                  data-session-id={session.sessionId} onClick={() => onOpenTaskSession(taskSessionTarget(session, detail.title))}>
+                  <bdi>{session.agentId ?? t('common.unknown')}</bdi>
+                  {session.updatedAt && Number.isFinite(Date.parse(session.updatedAt)) && (
+                    <time dateTime={session.updatedAt}>{formatDateTime(session.updatedAt)}</time>
+                  )}
+                  {session.activeTurnId && !session.stale && <span>{t('status.running')}</span>}
+                  <code>{session.sessionId}</code>
+                </button>
+              ))}
+            </section>
+          ) : null}
+
+          {outcomeIndex ? (
+            <TaskLinkedOutcomesSection
+              todoId={todoId}
+              sourceOutcomeId={sourceOutcomeId}
+              outcomeIndex={outcomeIndex}
+              onRetry={onRetryOutcomes}
+              onOpenAcceptanceOutcome={onOpenAcceptanceOutcome}
+            />
           ) : null}
 
           {(detail.dependsOn.length > 0 || detail.blocks.length > 0 || detail.supersededBy) ? (

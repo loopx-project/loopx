@@ -183,6 +183,12 @@ export interface TaskSessionOpenTarget {
   agentId: string | null;
 }
 
+/** A handoff changes task ownership, never the identity of an existing conversation. */
+export function taskSessionTarget(session: GoalTaskSession, title: string): TaskSessionOpenTarget {
+  const { goalId, todoId, sessionId, agentId } = session;
+  return { goalId, todoId, sessionId, agentId, title };
+}
+
 export interface TaskDispatchReceipt {
   proposalId: string;
   goalId: string;
@@ -406,12 +412,19 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   };
 }
 
+export function taskAccessDenied(error: unknown): boolean {
+  return error instanceof TodoApiError && (error.status === 401 || error.status === 403);
+}
+
 export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal, hostId?: string | null): Promise<GoalTasks> {
   const res = await fetch(loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, hostId), { signal, headers: token ? { Authorization: `Bearer ${token}` } : {} });
   if (res.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (res.status === 502) {
     const body = await res.json().catch(() => null);
     throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new TodoApiError(res.status, `http_${res.status}`, `status answered ${res.status}`);
   }
   if (!res.ok) throw new LoopxStatusError('unavailable', `status answered ${res.status}`);
   try { return parseGoalTasks(await res.json(), goalId); }

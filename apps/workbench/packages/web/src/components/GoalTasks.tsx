@@ -1,4 +1,13 @@
 import { TodoResumeCondition } from './TodoResumeCondition';
+import type { Observation } from '../loopx/acceptance';
+import {
+  fetchTaskOutcomeIndex,
+  taskOutcomeCoverage,
+  linkedOutcomesForTodo,
+  type TaskLinkedOutcome,
+  type TaskOutcomeIndexState,
+  taskOutcomeLayer,
+} from '../loopx/task-outcomes';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -17,10 +26,12 @@ import {
   nextMorningResumeWhen,
   owners,
   TASK_FILTERS,
+  taskAccessDenied,
   taskChannelId,
   TodoApiError,
   type Browse,
   type GateDecisionOutcome,
+  taskSessionTarget,
   type GoalTaskSession,
   type GoalTasks as GoalTasksData,
   type Task,
@@ -33,6 +44,7 @@ import {
   type TodoCreateResult,
   type TodoMutationKind,
 } from '../loopx/tasks';
+import { getLoopxHostId } from '../loopx/host-url';
 import { useGoalTaskActivity } from '../loopx/use-goal-task-activity';
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
 import { goalDisplayTitle } from '../loopx/goal-summary';
@@ -93,8 +105,8 @@ function useGoalTasks(token: string | undefined, goalId: string, refreshKey: num
         if (alive) setState({ data, failure: null, loading: false });
       } catch (cause) {
         if (!alive || controller.signal.aborted) return;
-        // A failed refresh keeps the rows already on screen; the failure is shown beside them.
-        setState(prev => ({ data: prev.data, failure: loopxFailureOf(cause), loading: false }));
+        // Only transient failures can keep previously readable rows.
+        setState(prev => ({ data: taskAccessDenied(cause) ? null : prev.data, failure: loopxFailureOf(cause), loading: false }));
       } finally {
         if (alive) timer = setTimeout(() => void once(), REFRESH_MS);
       }
@@ -548,8 +560,7 @@ interface TaskSessionReadState {
   failed: boolean;
 }
 
-function TaskSessionAction({ goalId, task, session, read, onOpen }: {
-  goalId: string;
+function TaskSessionAction({ task, session, read, onOpen }: {
   task: Task;
   session?: GoalTaskSession | null;
   read: TaskSessionReadState;
@@ -567,16 +578,14 @@ function TaskSessionAction({ goalId, task, session, read, onOpen }: {
   }
   const state = taskSessionState(task, session);
   const label = session.stale ? t('loopx.tasks.session.stale') : t(`loopx.tasks.session.${state}`);
+  const actor = session.agentId === task.owner && task.owner ? '' : (session.agentId ?? t('common.unknown')) + ' · ';
   const visualState = session.stale ? 'paused' : state;
   const dot = <span className={`goal-task-session-dot is-${visualState}`} aria-hidden="true" />;
-  if (!onOpen) return <span className={`goal-task-session is-${visualState}`}>{dot}{label}</span>;
+  if (!onOpen) return <span className={`goal-task-session is-${visualState}`}>{dot}{actor}{label}</span>;
   return <button type="button" className={`goal-task-btn goal-task-session is-${visualState}`}
     data-task-session={task.id} data-session-id={session.sessionId}
     title={t('loopx.tasks.session.channel') + ': ' + taskChannelId(task.id)}
-    onClick={() => onOpen({
-      goalId, todoId: task.id, sessionId: session.sessionId,
-      title: task.title, agentId: task.owner ?? session.agentId,
-    })}>{dot}{label}</button>;
+    onClick={() => onOpen(taskSessionTarget(session, task.title))}>{dot}{actor}{label}</button>;
 }
 
 function TaskCard({
@@ -590,7 +599,8 @@ function TaskCard({
   inFlightMutation,
   runReceipt,
   runFailure,
-  taskSession,
+  linkedOutcomes,
+  taskSessions = [],
   sessionRead,
   onOpenTaskSession,
   onToggle,
@@ -611,7 +621,8 @@ function TaskCard({
   inFlightMutation?: InFlightCardMutation | null;
   runReceipt?: string | null;
   runFailure?: string | null;
-  taskSession?: GoalTaskSession | null;
+  linkedOutcomes?: readonly TaskLinkedOutcome[];
+  taskSessions?: readonly GoalTaskSession[];
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: () => void;
@@ -629,6 +640,7 @@ function TaskCard({
   const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
   const isRunningNow = inFlightMutation?.kind === 'run_now';
   const isCardBusy = Boolean(inFlightMutation);
+  const taskSession = task.role === 'agent' && taskSessions.length === 1 ? taskSessions[0] : null;
   const isEditorBusy = Boolean(editingHere?.busy || isCardBusy);
   const showInlineEditor = Boolean(editingHere && !(editingHere.kind === 'run_now' && isRunningNow && Boolean(task.owner)));
 
@@ -644,6 +656,18 @@ function TaskCard({
         {task.taskClass === 'continuous_monitor' && task.watchOnly ? <span className="goal-task-chip">{t('loopx.monitors.watchOnly')}</span> : null}
         {task.dependsOn.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.dependsCount', task.dependsOn.length)}</span> : null}
         {task.blocks.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.blocksCount', task.blocks.length)}</span> : null}
+        {linkedOutcomes && linkedOutcomes.length > 0 ? (() => {
+          const priorityLayer = taskOutcomeLayer(linkedOutcomes.map(outcome => outcome.primaryLayer));
+          return (
+            <span
+              className="goal-task-outcome-pill"
+              data-testid="task-linked-outcomes-pill"
+              data-layer={priorityLayer}
+            >
+              {t('loopx.tasks.outcomes.pill', linkedOutcomes.length, t(`loopx.tasks.outcomes.layer.${priorityLayer}`))}
+            </span>
+          );
+        })() : null}
       </small>
       {reason ? <span className="goal-task-reason">{goalDisplayTitle(reason)}</span> : null}
     </button>
@@ -660,7 +684,11 @@ function TaskCard({
           {isRunningNow ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
         </button>
       ) : null}
-      <TaskSessionAction goalId={taskSession?.goalId ?? ''} task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />
+      {task.role === 'agent' && taskSessions.length > 1 ? (
+        <button type="button" className="goal-task-btn goal-task-session" data-task-sessions={task.id} onClick={onInspect}>
+          {sessionRead.failed ? t('loopx.tasks.session.stale') : t('loopx.tasks.session.open')} · {taskSessions.length}
+        </button>
+      ) : <TaskSessionAction task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />}
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       <DiscussItem task={task} />
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
@@ -818,6 +846,7 @@ function Lane({
   inFlightByCard,
   runReceipts,
   runFailures,
+  outcomeIndex,
   sessionsByTodo,
   sessionRead,
   onOpenTaskSession,
@@ -845,7 +874,8 @@ function Lane({
   inFlightByCard?: Record<string, InFlightCardMutation>;
   runReceipts?: Record<string, SharedMonitorRunReceipt>;
   runFailures?: Record<string, SharedMonitorRunFailure>;
-  sessionsByTodo?: ReadonlyMap<string, GoalTaskSession>;
+  outcomeIndex?: TaskOutcomeIndexState | null;
+  sessionsByTodo?: ReadonlyMap<string, readonly GoalTaskSession[]>;
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: (id: string) => void;
@@ -875,7 +905,8 @@ function Lane({
           inFlightMutation={inFlightByCard?.[cardKey]}
           runReceipt={runReceipts?.[cardKey]?.message}
           runFailure={failure ? formatMonitorRunFailure(failure) : null}
-          taskSession={sessionsByTodo?.get(task.id)}
+          linkedOutcomes={linkedOutcomesForTodo(outcomeIndex, task.id)}
+          taskSessions={sessionsByTodo?.get(task.id)}
           sessionRead={sessionRead}
           onOpenTaskSession={onOpenTaskSession}
           onToggle={() => onToggle(task.id)}
@@ -901,10 +932,10 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
+interface GoalTasksProps {
   token: string | undefined;
   goalId: string;
-  focusTask?: { todoId: string; role: TaskRole };
+  focusTask?: { todoId: string; role?: TaskRole; outcomeId?: string };
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Existing writable binding for the explicit description/priority editor. */
@@ -913,6 +944,10 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   readOnly?: boolean;
   /** Allow explicit preview/confirm `Run now` on open continuous_monitor items even when readOnly (e.g. unbound Core Steward Goals). */
   allowMonitorRunNow?: boolean;
+  /** Optional Core acceptance observation for partial-coverage disclosure and task -> outcome reverse lookup. */
+  acceptanceObservation?: Observation | null;
+  /** Navigate from a task's linked outcome directly to the Acceptance surface. */
+  onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
   /** Optional extra per-card action buttons. */
   renderActions?: (task: Task) => ReactNode;
   /** Open a periodic report review inside GoalReports. */
@@ -921,14 +956,45 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   /** Called after any todo creation or mutation succeeds so parent summaries refresh. */
   onChanged?: () => void;
-}) {
+}
+
+// Reset all task, inspector and draft state together on an identity change.
+// The key is local to this component and never contains the credential.
+export function GoalTasks(props: GoalTasksProps) {
+  const host = getLoopxHostId();
+  const [viewer, setViewer] = useState({ host, token: props.token, epoch: 0 });
+  if (viewer.host !== host || viewer.token !== props.token) {
+    setViewer({ host, token: props.token, epoch: viewer.epoch + 1 });
+  }
+  return <ViewerTasks key={viewer.epoch} {...props} />;
+}
+
+function ViewerTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, acceptanceObservation, onOpenAcceptanceOutcome, renderActions, onOpenReport, onOpenTaskSession, onChanged }: GoalTasksProps) {
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [outcomeReloadNonce, setOutcomeReloadNonce] = useState(0);
   const effectiveRefresh = refreshKey + localRefresh;
   const { data, failure, loading } = useGoalTasks(token, goalId, effectiveRefresh);
+  const showOutcomeLinks = acceptanceObservation !== undefined || onOpenAcceptanceOutcome !== undefined;
+  const [cachedIndex, setOutcomeIndex] = useState<TaskOutcomeIndexState | null>(null);
+  const outcomeIndex = useMemo(() => {
+    if (!showOutcomeLinks || cachedIndex?.goalId !== goalId) return null;
+    return cachedIndex.status === 'ready'
+      ? { ...cachedIndex, ...taskOutcomeCoverage(goalId, acceptanceObservation, cachedIndex.partial) }
+      : cachedIndex;
+  }, [showOutcomeLinks, cachedIndex, goalId, acceptanceObservation]);
+  const outcomesRequestedKeyRef = useRef<string | null>(null);
   const taskActivity = useGoalTaskActivity({
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
   });
-  const sessionsByTodo = useMemo(() => new Map(taskActivity.sessions.map(session => [session.todoId, session])), [taskActivity.sessions]);
+  const sessionsByTodo = useMemo(() => {
+    const groups = new Map<string, GoalTaskSession[]>();
+    for (const session of taskActivity.sessions) {
+      const group = groups.get(session.todoId);
+      if (group) group.push(session);
+      else groups.set(session.todoId, [session]);
+    }
+    return groups;
+  }, [taskActivity.sessions]);
   const sessionRead = useMemo<TaskSessionReadState>(() => ({
     enabled: Boolean(onOpenTaskSession),
     loaded: taskActivity.sessionsLoaded,
@@ -957,6 +1023,45 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   const [createOpen, setCreateOpen] = useState(false);
   const [inspectionPath, setInspectionPath] = useState<{ todoId: string; role?: TaskRole }[]>([]);
   const inspected = inspectionPath.at(-1);
+  const outcomeScopeKey = `${goalId}:${effectiveRefresh}:${outcomeReloadNonce}`;
+  const hasInspected = Boolean(inspected);
+  useEffect(() => {
+    setOutcomeIndex(null);
+    outcomesRequestedKeyRef.current = null;
+  }, [goalId]);
+  useEffect(() => {
+    if (!showOutcomeLinks) {
+      setOutcomeIndex(null);
+      outcomesRequestedKeyRef.current = null;
+      return;
+    }
+    // Keep the Tasks tab strictly list-only until an inspector is opened (or already loaded for this scope).
+    if (!hasInspected && outcomesRequestedKeyRef.current !== outcomeScopeKey) return;
+    if (outcomesRequestedKeyRef.current === outcomeScopeKey) return;
+    const controller = new AbortController();
+    const requestGoalId = goalId;
+    let settled = false;
+    outcomesRequestedKeyRef.current = outcomeScopeKey;
+    setOutcomeIndex(prev => (prev && prev.goalId === requestGoalId ? prev : { status: 'loading', goalId: requestGoalId }));
+    void fetchTaskOutcomeIndex(token, requestGoalId, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted || activeGoalIdRef.current !== requestGoalId) return;
+        settled = true;
+        setOutcomeIndex(result);
+      })
+      .catch(err => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+        if (activeGoalIdRef.current !== requestGoalId) return;
+        settled = true;
+        setOutcomeIndex({ status: 'unavailable', goalId: requestGoalId, detail: err instanceof Error ? err.message : null });
+      });
+    return () => {
+      controller.abort();
+      if (!settled && outcomesRequestedKeyRef.current === outcomeScopeKey) {
+        outcomesRequestedKeyRef.current = null;
+      }
+    };
+  }, [showOutcomeLinks, hasInspected, token, goalId, outcomeScopeKey]);
   const section = useRef<HTMLElement>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
   const [inFlightByCard, setInFlightByCard] = useState<Record<string, InFlightCardMutation>>({});
@@ -1381,6 +1486,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
+              outcomeIndex={outcomeIndex}
               sessionsByTodo={sessionsByTodo}
               sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
@@ -1408,6 +1514,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
+              outcomeIndex={outcomeIndex}
               sessionsByTodo={sessionsByTodo}
               sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
@@ -1437,6 +1544,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               inFlightByCard={inFlightByCard}
               runReceipts={runReceipts}
               runFailures={runFailures}
+              outcomeIndex={outcomeIndex}
               sessionsByTodo={sessionsByTodo}
               sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
@@ -1467,6 +1575,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
+              outcomeIndex={outcomeIndex}
               sessionsByTodo={sessionsByTodo}
               sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
@@ -1508,6 +1617,13 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
         availableAgents={actorAgents}
         hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
+        sessions={sessionsByTodo.get(inspected.todoId)}
+        sessionsFailed={sessionRead.failed}
+        onOpenTaskSession={onOpenTaskSession}
+        sourceOutcomeId={inspected === focusTask ? focusTask?.outcomeId : undefined}
+        outcomeIndex={outcomeIndex}
+        onRetryOutcomes={() => setOutcomeReloadNonce(n => n + 1)}
+        onOpenAcceptanceOutcome={onOpenAcceptanceOutcome}
         sharedMonitorRun={{
           busy: Boolean(inFlightByCard[cardActionKey(goalId, inspected.todoId)]),
           receipt: runReceipts[cardActionKey(goalId, inspected.todoId)] ?? null,

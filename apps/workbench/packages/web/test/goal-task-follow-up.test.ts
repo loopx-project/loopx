@@ -85,3 +85,84 @@ test('a delayed A acknowledgement preserves draft B and never auto-sends it', as
     else Reflect.deleteProperty(globalThis, 'document');
   }
 });
+
+for (const scenario of ['denied', 'other-task', 'other-goal', 'removed', 'offline', 'viewer', 'session', 'initial', 'actor', 'send-denied']) {
+  test(`task conversation readback keeps the selected source and viewer: ${scenario}`, async context => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    const saved = { fetch: globalThis.fetch, document: globalThis.document, HTMLElement: globalThis.HTMLElement };
+    const body = { nodeType: 1, children: [], createNodeMock: () => ({ focus() {} }) };
+    Object.assign(globalThis, { document: Object.assign(new EventTarget(), { body, activeElement: null }), HTMLElement: class {} });
+    const target = { goalId: 'g', todoId: 'work', sessionId: 'first', title: 'Report', agentId: 'current' };
+    let reads = 0, posts = 0;
+    const render = (sessionId = 'first', token?: string) => React.createElement(GoalTaskConversation, {
+      token, target: { ...target, sessionId }, onClose() {},
+    });
+    globalThis.fetch = async (input, init) => {
+      if (init?.method === 'POST') {
+        posts++;
+        return Response.json({}, { status: 403 });
+      }
+      reads++;
+      const sessionId = String(input).split('/').at(-1);
+      if (scenario === 'initial' || (reads === 2 && ['viewer', 'session'].includes(scenario))) {
+        return new Promise<Response>(() => {});
+      }
+      const status = reads === 2 ? ({ denied: 403, removed: 404, offline: 503 } as Record<string, number>)[scenario] : undefined;
+      if (status) return Response.json({}, { status });
+      return Response.json({
+        ok: true, session: {
+          session_id: sessionId, goal_id: reads === 2 && scenario === 'other-goal' ? 'elsewhere' : 'g',
+          channel_id: reads === 2 && scenario === 'other-task' ? 'task.other' : 'task.work',
+          managed_agent_id: 'original', agent_id: 'executor', active_turn_id: 'running',
+        },
+        messages: [{ message_id: 'note', role: 'user', text: 'Saved message' }],
+      });
+    };
+    let view: ReactTestRenderer | undefined;
+    try {
+      await act(async () => { view = create(render(), { createNodeMock: () => ({ focus() {} }) }); await tick(); });
+      const root = view!.root;
+      const draft = () => root.findByType('textarea');
+      const send = () => root.findByProps({ 'aria-label': t('loopx.taskConversation.send') });
+      const transcript = () => root.findAllByType('article').length;
+      if (scenario === 'actor') {
+        assert.ok(root.findByProps({ className: 'goal-task-dialog-state' }).findAll(node => node.children.includes('original')).length === 1);
+        return;
+      }
+      await act(async () => draft().props.onChange({ target: { value: 'Draft' } }));
+      if (scenario === 'session' || scenario === 'viewer') {
+        await act(async () => view!.update(scenario === 'session' ? render('second') : render('first', 'next')));
+        assert.equal(draft().props.value, '');
+      } else if (scenario === 'send-denied') {
+        await act(async () => { send().props.onClick(); await tick(); });
+      } else if (scenario !== 'initial') {
+        assert.equal(transcript(), 1);
+        await act(async () => { context.mock.timers.tick(2500); await tick(); });
+        assert.equal(reads, 2);
+      }
+      assert.equal(transcript(), scenario === 'offline' ? 1 : 0);
+      assert.equal(root.findAllByProps({ className: 'goal-task-running' }).length, 0);
+      assert.equal(send().props.disabled, true);
+      await act(async () => { draft().props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} }); await tick(); });
+      assert.equal(posts, scenario === 'send-denied' ? 1 : 0);
+      if (scenario === 'offline' || scenario === 'denied') {
+        if (scenario === 'denied') {
+          const retry = root.findByProps({ role: 'alert' }).parent!.findByType('button');
+          await act(async () => { retry.props.onClick(); await tick(); });
+        } else {
+          await act(async () => { context.mock.timers.tick(12_000); await tick(); });
+        }
+        assert.equal(reads, 3);
+        assert.equal(transcript(), 1);
+        assert.equal(draft().props.value, 'Draft');
+        assert.equal(send().props.disabled, false);
+        assert.equal(posts, 0);
+      }
+    } finally {
+      await act(async () => view?.unmount());
+      Object.assign(globalThis, saved);
+      if (!saved.document) Reflect.deleteProperty(globalThis, 'document');
+      if (!saved.HTMLElement) Reflect.deleteProperty(globalThis, 'HTMLElement');
+    }
+  });
+}
