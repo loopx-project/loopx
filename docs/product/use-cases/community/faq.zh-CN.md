@@ -109,6 +109,54 @@ Todo 完成、Goal 验收满足和停止自动推进是三次独立的状态变�
 连接）。本机尚未运行 Core 时，应执行 `loopx workbench start --with-core` 按需拉起或
 复用本地 Core，再用 `loopx workbench status` 核对连通状态（详见[快速上手](../../../guides/getting-started.md#open-workbench)）。
 
+## 会话挂起后会自动续跑吗？怎样避免重复写入？
+
+会话挂起时，先确认上一步的结果，再看谁会唤醒助手。
+假设助手在提交修复时断线。先在原项目核对分支、提交记录和实际差异。
+如果提交已经存在，让助手从验证继续。若推送超时，先核对远端分支的提交，
+结果不明时不要重复推送。
+
+用 `loopx todo list --goal-id <goal-id> --todo-id <todo-id>` 查看任务和证据，
+用 `loopx task-lease inspect --goal-id <goal-id> --todo-id <todo-id>`
+查看谁持有执行权。租约到期不能证明写入失败。
+[`quota receipt`](../../../quota-allocation.md#cli-surface) 能核对原轮次的准入记录。
+要确认外部写入，还要用原操作标识核对目标系统的回执。
+
+在原项目中恢复同一 Agent，确认[宿主续跑方式](../../../guides/newcomer-command-path.md#choose-the-loop-driver)。
+Codex App 需要已启用的自动化，Codex CLI 需要保持可用且已激活原生
+`/goal` 的会话。仅看到设置预览时，不能假定助手会自动回来。
+
+## SQLite 练习通过，代表 Core 验证包也通过了吗？
+
+[SQLite 练习](manual-cli.zh-CN.md)无需调用模型。按文末可选步骤，在首次尝试完成任务时省略
+`--claim-operation-id "$claim"`，应看到请求被拒、任务仍为 `open`。
+带回原领取凭据再完成，检查 `done`、记录的证据和租约释放。
+
+这只验证了本地任务流转。要看 Core 的覆盖范围，先用
+`loopx goal-acceptance inspect --goal-id <goal-id>` 核对验收配置，
+再核对验收树里每项检查对应的提交和结果。
+[VerifyTree](../../../architecture/rfcs/verify-tree-v0.zh-CN.md) 将公开的
+L0/L1 检查和可选的外部验证包分开。
+
+用 `loopx machine-config inspect --namespace verify_tree_packs` 查看本机配置。
+普通练习无需挂载。若确需外部包，由有权限的维护者在本机预览并应用
+[验证包配置](../../../../loopx/capabilities/machine_configuration/verify_tree_config.py)，
+核对仓库绑定的版本和清单摘要。即使挂载已核验，也要另查测试结果。
+检查可能执行本机命令，
+[只运行已审阅、可信且获授权的检查](../../releases/v2.4.3.md)。
+未运行的验证包应记为未验证。
+
+## 六项测试都过了，怎样报告一个仍能复现的问题？
+
+在[购物车练习](../../../guides/first-bugfix-loop.zh-CN.md)中，修正免运费门槛后，
+如果用小计为零来判断空购物车，六项测试都能通过。再比较 `[]` 和 `[0]`。
+前者为空，后者有一件赠品，仍应收运费。若两者都返回零，就有了可复现的反例。
+
+先搜索已有 issue 和 PR，找到同一问题就把复现补在那里。
+报告中写清版本、运行入口、最小输入、预期值 `0 500` 和实测值 `0 0`。
+只提供可公开的合成示例。提交修复时，先用这个反例补回归测试，再验证修复，
+按[贡献指南](../../../../CONTRIBUTING.md)用 `git commit -s` 签署提交。
+
 [社区助手验收题](golden-queries.md)用这些资料核对上手和边界（CQ01–03、CQ05、CQ08）、
 机制与实验（CQ11、CQ14）、协作与 FAQ 更新（CQ15、CQ20）。引用答案前，先核对
 提问者使用的版本。
