@@ -844,6 +844,22 @@ def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     return repo
 
 
+def test_preflight_maps_both_sides_of_a_rename(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import git_changed_paths_since, select_preflight_tests
+
+    tests = {"test_registry_git_probe.py": "", "test_replacement.py": ""}
+    repo = _clean_release_repo(tmp_path, tests)
+    (repo / "loopx/registry.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "add", "loopx/registry.py")
+    _git(repo, "commit", "-m", "original entry")
+    _git(repo, "mv", "loopx/registry.py", "loopx/replacement.py")
+    _git(repo, "commit", "-m", "move entry")
+    _git(repo, "config", "diff.renames", "true")
+
+    changed = git_changed_paths_since(repo, "HEAD^")
+    assert set(select_preflight_tests(changed, repo_root=repo)) == {f"tests/{name}" for name in tests}
+
+
 def test_release_reuses_only_verified_unchanged_inputs(tmp_path: Path) -> None:
     repo = _clean_release_repo(tmp_path, {"test_change.py": "def test_value(): pass\n"})
     old = collect_release_source_identity(repo)
@@ -978,14 +994,15 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
     repo = _clean_release_repo(tmp_path, {"test_unchanged.py": "def test_base(): pass\n"})
     out = tmp_path / "diagnostics"
     args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "1", "--no-pytest-split"]
-    for i in range(2):
-        changed = f"tests/test_fix_{i}.py"
+    for quote, changed in (("true", "tests/test_修复.py"), ("false", "tests/test_fix\u2028next.py")):
+        _git(repo, "config", "core.quotePath", quote)
         (repo / changed).write_text("def test_fix(): pass\n", encoding="utf-8")
         _git(repo, "add", changed)
         _git(repo, "commit", "-m", "fix")
         assert main([*args, "--preflight-since", "HEAD^"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["diagnostic_only"] is True
+        assert result["preflight"]["changed_file_count"] == 1
         assert result["preflight"]["selected_tests"] == [changed]
         assert not list(out.glob("pytest-shard-*"))
         assert not list(out.glob("receipt-*"))
@@ -1009,8 +1026,9 @@ def test_failed_change_blocks_private_packs_and_pytest_before_launch(
 ) -> None:
     from scripts.qualify_release_commit import main
 
-    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_old(): pass\n"})
-    (repo / "tests/test_sample.py").write_text("def test_bad(): assert False\n", encoding="utf-8")
+    repo = _clean_release_repo(tmp_path, {"test_回归.py": "def test_old(): pass\n"})
+    _git(repo, "config", "core.quotePath", "true")
+    (repo / "tests/test_回归.py").write_text("def test_bad(): assert False\n", encoding="utf-8")
     _git(repo, "commit", "-am", "regression")
     out = tmp_path / "out"
     args = ["--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
@@ -1019,7 +1037,9 @@ def test_failed_change_blocks_private_packs_and_pytest_before_launch(
         main(args)
     assert "--finalize" in capsys.readouterr().err
     assert main([*args, "--finalize", "--no-keep-failed-namespaces"]) == 1
-    assert json.loads(capsys.readouterr().out)["preflight"]["exit_code"] == 1
+    preflight = json.loads(capsys.readouterr().out)["preflight"]
+    assert preflight["exit_code"] == 1
+    assert preflight["selected_tests"] == ["tests/test_回归.py"]
     assert not list(out.glob("receipt-*"))
     assert not list(out.glob("pytest-shard-*"))
 
@@ -1275,6 +1295,10 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
         ".venv/lib/test_hidden.py",
         "tests/.local/test_private.py",
         "tests/pkg.egg/test_egg.py",
+        "loopx/capabilities/sample/tests/test_entry.py",
+        "loopx/capabilities/sample/build/tests/test_copy.py",
+        "examples/sample/tests/client_test.py",
+        "examples/sample/tests/client.py",
         "build/test_build.py",
         "node_modules/pkg/test_node.py",
         "tests/test_core.py",
@@ -1287,6 +1311,8 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
     selected = runner["select_preflight_tests"](candidates, repo_root=repo)
     assert selected == [
         "packages/loopx-sample-turn-other/tests/test_other.py",
+        "loopx/capabilities/sample/tests/test_entry.py",
+        "examples/sample/tests/client_test.py",
         "tests/test_core.py",
     ]
 
