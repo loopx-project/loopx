@@ -111,7 +111,7 @@ def test_real_pytest_subtest_cost_is_included_once_in_parent_call(tmp_path):
         "import json\nfrom pathlib import Path\nreports = []\n"
         "def pytest_runtest_logreport(report):\n"
         "    reports.append({key: value for key, value in report._to_json().items()\n"
-        "                    if key in ('duration', 'when', 'outcome', '_report_type')})\n"
+        "                    if key in ('nodeid', 'duration', '_report_type')})\n"
         "def pytest_sessionfinish(session):\n"
         "    if not hasattr(session.config, 'workerinput'):\n"
         "        Path('native-reports.json').write_text(json.dumps(reports))\n",
@@ -122,7 +122,7 @@ def test_real_pytest_subtest_cost_is_included_once_in_parent_call(tmp_path):
     with log.open("w") as output:
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-v", "-n", "2", "-p", "native_reports",
-             "-p", "scripts.ci.pytest_timing"], cwd=tmp_path, env=env,
+             "-p", "scripts.ci.pytest_timing", "--ci-durations-out=weights.json"], cwd=tmp_path, env=env,
             stdout=output, stderr=subprocess.STDOUT, timeout=30, check=False)
     assert result.returncode == 1
     native = json.loads((tmp_path / "native-reports.json").read_text())
@@ -133,8 +133,13 @@ def test_real_pytest_subtest_cost_is_included_once_in_parent_call(tmp_path):
     report = read_log(log)
     assert report["execution_complete"] and report["pytest_exit_code"] == 1
     assert report["selected_cases"] == report["finished_cases"] == 2
-    assert report["measured_worker_seconds"] == pytest.approx(
-        sum(row["duration"] for row in parents), abs=1e-6)
+    expected = sum(row["duration"] for row in parents)
+    assert report["measured_worker_seconds"] == pytest.approx(expected, abs=1e-6)
+    weights = json.loads((tmp_path / "weights.json").read_text(encoding="utf-8"))
+    assert set(weights) == {row["nodeid"] for row in parents}
+    for nodeid, seconds in weights.items():
+        total = sum(row["duration"] for row in parents if row["nodeid"] == nodeid)
+        assert seconds == round(total, 6)
 
 
 @pytest.mark.parametrize("delay", ["-1", "nan", "inf", "-inf"])

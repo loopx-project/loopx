@@ -1456,9 +1456,24 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
     # Reproduce an enclosing pytest project even with a system temporary directory.
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     repo = _clean_release_repo(tmp_path, {
-        "test_alpha.py": "def test_alpha(): assert 1 + 1 == 2\n",
-        "test_beta.py": "def test_beta(): assert 2 + 2 == 4\n",
+        "test_alpha.py": "def test_alpha(): pass\n",
+        "test_beta.py": "def test_beta(): pass\n",
+        # pytest-split's terminal report scan discards setup over 600s.
+        # The CI observer retains each finished case's actual phase total.
+        "conftest.py": (
+            "import pytest\n"
+            "@pytest.hookimpl(tryfirst=True)\n"
+            "def pytest_runtest_logreport(report):\n"
+            "    report.duration = 601.0 if report.when == 'setup' else 1.0\n"
+        ),
     })
+    ci = Path("scripts/ci")
+    (repo / ci).mkdir(parents=True)
+    modules = [ci / name for name in ("pytest_timing.py", "pytest_failure_context.py", "shard_budget.py")]
+    for module in modules:
+        (repo / module).write_bytes((REPO_ROOT / module).read_bytes())
+    _git(repo, "add", *(module.as_posix() for module in modules))
+    _git(repo, "commit", "-m", "Include the candidate timing observer")
 
     seed_path = tmp_path / "seed-durations.json"
     seed_path.write_text(
@@ -1494,8 +1509,7 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
         "tests/test_alpha.py::test_alpha",
         "tests/test_beta.py::test_beta",
     }
-    assert 0.0 <= merged["tests/test_alpha.py::test_alpha"] < 10.0
-    assert 0.0 <= merged["tests/test_beta.py::test_beta"] < 10.0
+    assert set(merged.values()) == {603.0}
     assert not (out_dir / ".shard-1-durations.json").exists()
     assert not (out_dir / ".shard-2-durations.json").exists()
 
@@ -1527,7 +1541,7 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
     expected_shard1_seed = 99.0 if shard1_key == "tests/test_alpha.py::test_alpha" else 88.0
     assert resumed_merged.keys() == merged.keys()
     assert resumed_merged[shard1_key] == expected_shard1_seed
-    assert 0.0 <= resumed_merged[shard2_key] < 10.0
+    assert resumed_merged[shard2_key] == 603.0
     second_xml.unlink()
     (out_dir / "pytest-shard-2-process-summary.json").unlink()
     assert qualify(resumed_out, "--resume") == [True, False]
