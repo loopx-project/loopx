@@ -7,13 +7,19 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
 from loopx.control_plane.todos.markdown import render_todo_markdown
 from loopx.todos import list_goal_todos
 from tests.control_plane.test_todo_list_agent_lane_projection import AGENT_ID, GOAL_ID, _write_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="todo-list-refs-rt-"):
+        yield
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -49,7 +55,6 @@ def test_projection_failure_returns_the_standard_cli_error_without_source_change
     from loopx.cli import main
     from loopx.control_plane import effect_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = _write_fixture(tmp_path, initialize=False)
     before = state.read_bytes()
 
@@ -69,7 +74,6 @@ def test_projection_failure_returns_the_standard_cli_error_without_source_change
 
 @pytest.mark.parametrize("provider", ["legacy", "file", "sqlite"])
 def test_real_cli_references_reconstruct_all_scoped_lanes_and_counts(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = _write_fixture(tmp_path, initialize=False)
     runtime = Path(json.loads(registry.read_text())["common_runtime_root"])
     if provider == "legacy":

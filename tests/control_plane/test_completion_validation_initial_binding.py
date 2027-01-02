@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos import provider_update
@@ -15,6 +15,12 @@ from loopx.control_plane.todos.completion_validation_store import (
     read_completion_validation_declaration,
 )
 from loopx.todos import add_goal_todo, complete_goal_todo, list_goal_todos, update_goal_todo
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="comp-val-bind-rt-"):
+        yield
 
 
 def canonical(runtime_root: Path) -> dict:
@@ -27,7 +33,6 @@ def canonical(runtime_root: Path) -> dict:
 def test_public_cli_first_binding_replays_and_still_runs_real_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     created = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
                             text="Check independently before completing", claimed_by="agent-a", agent_id="agent-a")
@@ -100,7 +105,6 @@ def test_public_cli_first_binding_replays_and_still_runs_real_validation(
 def test_first_binding_recovers_lost_private_publication_with_same_operation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     created = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
                             text="Recover declaration publication", claimed_by="agent-a", agent_id="agent-a")

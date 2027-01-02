@@ -4,7 +4,7 @@ import shlex
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 import test_quota_settlement_cli as fixture
 from loopx.capabilities.explore.result_log import (
     append_explore_result_event,
@@ -14,9 +14,14 @@ from loopx.capabilities.explore.result_log import (
 )
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="explore-scope-rt-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_bound_quota_context_and_cli_pages_follow_current_task_without_selecting_it(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project, runtime, registry = fixture._write_fixture(tmp_path)
     monkeypatch.chdir(project)
@@ -95,7 +100,6 @@ def test_bound_quota_context_and_cli_pages_follow_current_task_without_selecting
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_shared_planner_question_does_not_bury_new_current_task_evidence(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project, runtime, registry = fixture._write_fixture(tmp_path)
     monkeypatch.chdir(project)
