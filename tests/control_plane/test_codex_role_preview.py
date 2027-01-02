@@ -987,3 +987,66 @@ def test_codex_role_predecessor_respects_projected_session_binding_scope(
         with pytest.raises(ValueError, match="differs in Goal creation, profile or binding scope"):
             continue_from_original()
         assert reads == []
+
+
+def test_effective_launch_config_projects_fold_keep_raw_and_git_vs_non_git_markdown():
+    from loopx.capabilities.turn_execution_config import project_effective_launch_configuration
+
+    fp = "a" * 64
+    git_keep_raw = project_effective_launch_configuration(
+        role_launch_fingerprint=fp,
+        host_capabilities={
+            "host_id": "codex-cli",
+            "integration_tier": "boundary_cli",
+            "supported_capabilities": ["fold_and_prefetch", "session_fork"],
+        },
+        turn_execution_config={"fold": {"enabled": False, "mode": "off", "source": "default"}},
+        workspace_is_git_repo=True,
+    )
+    assert git_keep_raw["schema_version"] == "loopx_effective_launch_config_v0"
+    assert git_keep_raw["startup_fingerprint"] == fp
+    assert git_keep_raw["startup_fingerprint_short"] == "a" * 12
+    assert git_keep_raw["fold"]["effective_mode"] == "keep_raw"
+    assert git_keep_raw["fold"]["keep_raw_fallback"] is True
+    assert git_keep_raw["fold"]["fallback_reason"] == "fold_disabled"
+    assert git_keep_raw["workspace_isolation"] == {
+        "mode": "git_worktree",
+        "rollback_safe": True,
+        "non_git_degraded": False,
+    }
+
+    non_git_unsupported = project_effective_launch_configuration(
+        role_launch_fingerprint=fp,
+        host_capabilities={
+            "host_id": "generic-cli",
+            "integration_tier": "boundary_cli",
+            "supported_capabilities": [],
+        },
+        turn_execution_config={"fold": {"enabled": True, "mode": "high_watermark", "source": "cli"}},
+        workspace_is_git_repo=False,
+    )
+    assert non_git_unsupported["fold"]["effective_mode"] == "keep_raw"
+    assert non_git_unsupported["fold"]["keep_raw_fallback"] is True
+    assert non_git_unsupported["fold"]["fallback_reason"] == "host_unsupported"
+    assert non_git_unsupported["workspace_isolation"] == {
+        "mode": "non_git_degraded",
+        "rollback_safe": False,
+        "non_git_degraded": True,
+    }
+
+    rendered = render_loopx_turn_execution_markdown({
+        "status": "preview",
+        "effective_launch_config": non_git_unsupported,
+    })
+    assert f"- startup_fingerprint: {'a' * 12} ({fp})" in rendered
+    assert "effective_fold_mode: keep_raw" in rendered
+    assert "reason=host_unsupported" in rendered
+    assert "workspace_isolation: non_git_degraded (rollback_safe=False, non_git_degraded=True)" in rendered
+
+    with pytest.raises(ValueError, match="64-character lowercase hex"):
+        project_effective_launch_configuration(
+            role_launch_fingerprint="not-a-sha",
+            host_capabilities=None,
+            turn_execution_config=None,
+            workspace_is_git_repo=True,
+        )

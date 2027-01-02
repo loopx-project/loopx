@@ -159,6 +159,10 @@
 .goal-controller-profile-action { display: flex; flex-wrap: wrap; gap: 8px; }
 .goal-controller-profile-facts { grid-template-columns: fit-content(8rem) minmax(0, 1fr); row-gap: 2px; }
 .goal-controller-profile-facts dd { overflow-wrap: anywhere; word-break: normal; }
+.goal-controller-profile-degraded { color: var(--warning, #b45309); }
+.goal-controller-profile-fingerprint summary { cursor: pointer; list-style: none; }
+.goal-controller-profile-fingerprint summary::-webkit-details-marker { display: none; }
+.goal-controller-profile-fingerprint-full { display: block; margin-top: 2px; font-size: 11.5px; color: var(--muted); word-break: break-all; }
 .goal-controller-profile-action > button { transition-property: opacity; }
 .goal-controller-profile-status { display: flex; align-items: center; flex-wrap: wrap; column-gap: 8px; row-gap: 4px; }
 .goal-confirm-error { padding: 8px 10px; border-radius: var(--radius-sm, 8px); background: rgba(192, 57, 43, 0.1); color: var(--text); font-size: 12.5px; }

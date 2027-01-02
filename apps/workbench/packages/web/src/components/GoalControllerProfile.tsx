@@ -149,6 +149,36 @@ export function GoalControllerProfile({ token, goalId, threadId, writable }: { t
       <dd>{t('loopx.controller.profile.scopedRoleWrites', result.workerWorkspace)}</dd>
       <dt>{t('loopx.controller.profile.recovery')}</dt>
       <dd>{t('loopx.controller.profile.freshSessions')}</dd>
+      {result.effectiveLaunchConfig && <>
+        <dt>{t('loopx.controller.profile.fold')}</dt>
+        <dd data-testid="controller-effective-fold">
+          {result.effectiveLaunchConfig.fold.effectiveMode === 'high_watermark'
+            ? t('loopx.controller.profile.foldHighWatermark', result.effectiveLaunchConfig.fold.hostTier ?? '')
+            : result.effectiveLaunchConfig.fold.fallbackReason === 'host_unsupported'
+              ? t('loopx.controller.profile.foldKeepRawHostUnsupported', result.effectiveLaunchConfig.fold.hostTier ?? '')
+              : t('loopx.controller.profile.foldKeepRawDisabled', result.effectiveLaunchConfig.fold.hostTier ?? '')}
+        </dd>
+        <dt>{t('loopx.controller.profile.workspaceIsolation')}</dt>
+        <dd
+          data-testid="controller-workspace-isolation"
+          className={result.effectiveLaunchConfig.workspaceIsolation.nonGitDegraded ? 'goal-controller-profile-degraded' : undefined}
+        >
+          {result.effectiveLaunchConfig.workspaceIsolation.rollbackSafe
+            ? t('loopx.controller.profile.isolationGitSafe')
+            : t('loopx.controller.profile.isolationNonGitDegraded')}
+        </dd>
+        {result.effectiveLaunchConfig.startupFingerprintShort && <>
+          <dt>{t('loopx.controller.profile.fingerprint')}</dt>
+          <dd data-testid="controller-startup-fingerprint">
+            {result.effectiveLaunchConfig.startupFingerprint
+              ? <details className="goal-controller-profile-fingerprint">
+                <summary><code>{result.effectiveLaunchConfig.startupFingerprintShort}</code></summary>
+                <code className="goal-controller-profile-fingerprint-full">{result.effectiveLaunchConfig.startupFingerprint}</code>
+              </details>
+              : <code>{result.effectiveLaunchConfig.startupFingerprintShort}</code>}
+          </dd>
+        </>}
+      </>}
     </dl>}
     <div className="goal-controller-profile-action">
       {reviewed

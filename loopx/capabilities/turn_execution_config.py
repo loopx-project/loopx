@@ -128,3 +128,29 @@ def resolve_turn_execution_config_for_goal(
         if not research_workflows_installed():
             raise ValueError(f"Turn Research mode is unavailable. {RESEARCH_INSTALL_HINT}")
     return config
+
+
+def project_effective_launch_configuration(
+    *,
+    role_launch_fingerprint: str | None,
+    host_capabilities: Mapping[str, Any] | None,
+    turn_execution_config: Mapping[str, Any] | None,
+    workspace_is_git_repo: bool,
+) -> dict[str, Any]:
+    """Delegate unified CLI/Workbench launch configuration readback to the TS owner."""
+    params: dict[str, Any] = {
+        "role_launch_fingerprint": role_launch_fingerprint,
+        "workspace_is_git_repo": bool(workspace_is_git_repo),
+    }
+    if isinstance(host_capabilities, Mapping):
+        params["host_capabilities"] = dict(host_capabilities)
+    if isinstance(turn_execution_config, Mapping):
+        projection = turn_execution_config.get("projection")
+        params["turn_execution_config"] = (
+            dict(projection) if isinstance(projection, Mapping) else dict(turn_execution_config)
+        )
+    try:
+        result = effect_runtime_result("turn_driver.effective_launch_config.project", params)
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+    return dict(result) if isinstance(result, Mapping) else {}

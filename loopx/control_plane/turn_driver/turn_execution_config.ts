@@ -15,6 +15,10 @@ import {isLongHorizonWorkload} from "./semantic_unit_fold_core.ts";
 import {decodeSemanticUnitFoldOption} from "./semantic_unit_fold_settlement.ts";
 
 export const TURN_EXECUTION_CONFIG_SCHEMA = "loopx_turn_execution_config_v0";
+export const EFFECTIVE_LAUNCH_CONFIG_SCHEMA = "loopx_effective_launch_config_v0";
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const FOLD_CAPABILITY_FLAGS = new Set(["fold_and_prefetch", "in_tree_span_fold"]);
 
 const SUPPORTED_FOLD_MODES = new Set(["off", "high_watermark"]);
 const SUPPORTED_SETTLE_TRIGGERS = new Set([
@@ -470,6 +474,87 @@ export function projectResearchModeContextSlot(params: JsonObject): JsonObject {
         typeof brief.dead_end_count === "number" ? brief.dead_end_count : boundedDeadEnds.length,
       dead_end_ledger: boundedDeadEnds,
       prompt_markdown: boundedMarkdown,
+    },
+  };
+}
+
+/** Project one unified, public-safe startup effective configuration readback
+ * shared by CLI `loopx turn run-once` preview and Workbench Controller/Worker preview.
+ * Pure & deterministic: binds startup fingerprint, HostCapabilities Fold tier vs
+ * KeepRaw fallback, and Git worktree rollback vs non-Git workspace degradation. */
+export function projectEffectiveLaunchConfiguration(params: JsonObject): JsonObject {
+  const rawFingerprint = params.role_launch_fingerprint;
+  let startupFingerprint: string | null = null;
+  if (rawFingerprint !== undefined && rawFingerprint !== null) {
+    if (typeof rawFingerprint !== "string" || !SHA256_HEX_RE.test(rawFingerprint)) {
+      throw new EffectRuntimeRequestError("role_launch_fingerprint must be a 64-character lowercase hex SHA-256");
+    }
+    startupFingerprint = rawFingerprint;
+  }
+
+  const hostCaps = jsonObject(params.host_capabilities);
+  const hostId = hostCaps && typeof hostCaps.host_id === "string" && hostCaps.host_id.trim()
+    ? hostCaps.host_id.trim() : null;
+  const hostTier = hostCaps && typeof hostCaps.integration_tier === "string" && hostCaps.integration_tier.trim()
+    ? hostCaps.integration_tier.trim() : null;
+  const rawCaps = hostCaps && Array.isArray(hostCaps.supported_capabilities) ? hostCaps.supported_capabilities : [];
+  const supportedCaps = rawCaps.filter((item): item is string => typeof item === "string");
+  const hostSupportsFold = supportedCaps.some(flag => FOLD_CAPABILITY_FLAGS.has(flag));
+
+  const execProj = jsonObject(params.turn_execution_config);
+  const foldProj = execProj ? jsonObject(execProj.fold) : null;
+  const configuredMode = resolveFoldModeValue(foldProj?.mode, "turn_execution_config.fold.mode") ?? "off";
+  const foldSource = foldProj && typeof foldProj.source === "string" && foldProj.source.trim()
+    ? foldProj.source.trim() : "default";
+  const highWatermarkRatio = optionalBoundedNumber(
+    foldProj?.high_watermark_ratio, "turn_execution_config.fold.high_watermark_ratio", 0, 1, {exclusiveMin: true},
+  );
+  const highWatermarkTokens = optionalBoundedInt(
+    foldProj?.high_watermark_tokens, "turn_execution_config.fold.high_watermark_tokens", 1, 10_000_000,
+  );
+
+  let effectiveMode: "keep_raw" | "high_watermark";
+  let keepRawFallback: boolean;
+  let fallbackReason: "fold_disabled" | "host_unsupported" | null;
+  if (configuredMode === "high_watermark" && hostSupportsFold) {
+    effectiveMode = "high_watermark";
+    keepRawFallback = false;
+    fallbackReason = null;
+  } else if (configuredMode === "high_watermark") {
+    effectiveMode = "keep_raw";
+    keepRawFallback = true;
+    fallbackReason = "host_unsupported";
+  } else {
+    effectiveMode = "keep_raw";
+    keepRawFallback = true;
+    fallbackReason = "fold_disabled";
+  }
+
+  if (typeof params.workspace_is_git_repo !== "boolean") {
+    throw new EffectRuntimeRequestError("workspace_is_git_repo must be a boolean");
+  }
+  const workspaceIsGitRepo = params.workspace_is_git_repo;
+
+  return {
+    schema_version: EFFECTIVE_LAUNCH_CONFIG_SCHEMA,
+    startup_fingerprint: startupFingerprint,
+    startup_fingerprint_short: startupFingerprint ? startupFingerprint.slice(0, 12) : null,
+    fold: {
+      configured_mode: configuredMode,
+      effective_mode: effectiveMode,
+      source: foldSource,
+      host_id: hostId,
+      host_tier: hostTier,
+      host_supports_fold: hostSupportsFold,
+      keep_raw_fallback: keepRawFallback,
+      fallback_reason: fallbackReason,
+      high_watermark_ratio: highWatermarkRatio,
+      high_watermark_tokens: highWatermarkTokens,
+    },
+    workspace_isolation: {
+      mode: workspaceIsGitRepo ? "git_worktree" : "non_git_degraded",
+      rollback_safe: workspaceIsGitRepo,
+      non_git_degraded: !workspaceIsGitRepo,
     },
   };
 }
