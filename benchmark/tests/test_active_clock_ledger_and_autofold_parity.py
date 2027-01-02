@@ -551,3 +551,73 @@ def test_overhead_unrounded_boundary_and_subset_exceeds_total(
         edge_ledger.summarize(control_plane_tool_calls=12, total_tool_calls=10)
     with pytest.raises(ValueError, match="control_plane_context_tokens cannot exceed total_context_tokens"):
         edge_ledger.summarize(control_plane_context_tokens=1000, total_context_tokens=500)
+
+
+def test_explicit_limit_uses_inclusive_clock_and_unrounded_counters(tmp_path, capsys):
+    path = tmp_path / "limits.jsonl"
+    ledger = ActiveClockLedger.open(path)
+    ledger.append_interval("active_compute", 0, 900)
+    ledger.append_interval("control_plane", 900, 1000)
+    before = path.read_bytes()
+    args = [
+        "summarize", "--ledger", str(path), "--min-active-seconds", "900",
+        "--control-plane-tool-calls", "1", "--total-tool-calls", "10",
+        "--control-plane-context-tokens", "100", "--total-context-tokens", "1000",
+    ]
+    for limit, expected in (("0.099", False), ("0.100", True), ("0.101", True)):
+        assert main([*args, "--max-overhead-ratio", limit]) == 0
+        overhead = json.loads(capsys.readouterr().out)["control_plane_overhead"]
+        assert overhead["max_overhead_ratio"] == float(limit)
+        assert overhead["overhead_comparison"] == "<="
+        assert overhead["all_dimensions_within_limit"] is expected
+        for name in ("wall_seconds", "tool_calls", "context_tokens"):
+            assert overhead[name]["within_limit"] is expected
+    partial = ledger.summarize(max_overhead_ratio=0.1)["control_plane_overhead"]
+    assert partial["all_dimensions_within_limit"] is None
+    breached = ledger.summarize(
+        max_overhead_ratio=0.1, control_plane_context_tokens=10**18 + 1, total_context_tokens=10**19,
+    )["control_plane_overhead"]
+    assert breached["all_dimensions_within_limit"] is False
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("end, expected", [(1000.199999, True), (1000.2, True), (1000.200001, False)])
+def test_explicit_clock_limit_after_reload(tmp_path, capsys, end, expected):
+    ledger = ActiveClockLedger.open(tmp_path / "intervals.jsonl")
+    ledger.append_interval("active_compute", 0, 900.18)
+    ledger.append_interval("control_plane", 900.18, end)
+    assert main([
+        "summarize", "--ledger", str(ledger.path), "--min-active-seconds", "900",
+        "--max-overhead-ratio", "0.10",
+    ]) == 0
+    wall = json.loads(capsys.readouterr().out)["control_plane_overhead"]["wall_seconds"]
+    assert wall["within_limit"] is expected
+
+
+@pytest.mark.parametrize("delta_us", [-1, 0, 1])
+@pytest.mark.parametrize("unit", [320_000_006, 320_000_009])
+def test_split_clock_uses_persisted_decimal_endpoints(tmp_path, delta_us, unit):
+    path = tmp_path / "split.jsonl"
+    ledger = ActiveClockLedger.open(path)
+    # Ten cycles of nine active units to one control unit. Subtracting
+    # binary timestamps before summing can either add or lose a microsecond.
+    start = 1_780_000_000_000_000
+    for i in range(10):
+        if i == 5:
+            ledger = ActiveClockLedger.open(path, epoch_id="resumed")
+        boundary = start + 9 * unit
+        end = boundary + unit + (delta_us if i == 9 else 0)
+        ledger.append_interval("active_compute", start / 1e6, boundary / 1e6)
+        ledger.append_interval("control_plane", boundary / 1e6, end / 1e6)
+        start = end + 5_000_000
+        ledger.append_interval("quota_wait", end / 1e6, start / 1e6)
+    before = path.read_bytes()
+    summary = ActiveClockLedger.open(path).summarize(max_overhead_ratio=0.1)
+    assert summary["active_budget_met"]
+    assert summary["excluded_wait_seconds"] == 50
+    assert summary["active_compute_seconds"] == 90 * unit / 1e6
+    wall = summary["control_plane_overhead"]["wall_seconds"]
+    assert wall["numerator"] == (10 * unit + delta_us) / 1e6
+    assert wall["denominator"] == (100 * unit + delta_us) / 1e6
+    assert wall["within_limit"] is (delta_us <= 0)
+    assert path.read_bytes() == before

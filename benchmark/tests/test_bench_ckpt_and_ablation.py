@@ -575,8 +575,15 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
         "--root", str(ckpt_dir), "--expected-sha256", packed["checkpoint_sha256"],
         "--output", str(tmp_path / "baab"), "--arm", "arm0_baseline", "--arm", "arm3a_stride_only",
     ]
-    first = json.loads(subprocess.check_output(cmd))
-    resumed = json.loads(subprocess.check_output([*cmd, "--resume"]))
+    first = json.loads(subprocess.check_output([*cmd, "--max-overhead-ratio", "0.10"]))
+    assert first["max_overhead_ratio"] == 0.1
+    assert not first["all_arms_three_dim_control_plane_verified"]
+    assert "≤ 10%" in (tmp_path / "baab" / "ablation-summary.md").read_text()
+    resumed = json.loads(subprocess.check_output([*cmd, "--resume", "--max-overhead-ratio", "0.100"]))
+    for options in ([], ["--max-overhead-ratio", "0.101"]):
+        changed = subprocess.run([*cmd, "--resume", *options], capture_output=True, text=True)
+        assert changed.returncode != 0 and "does not match requested plan" in changed.stderr
+    assert json.loads((tmp_path / "baab" / "ablation-summary.json").read_text()) == resumed
     assert first["schedule_complete"] and resumed["resumed_slot_count"] == 4
     assert resumed["abba_pairs"] == first["abba_pairs"]
 
