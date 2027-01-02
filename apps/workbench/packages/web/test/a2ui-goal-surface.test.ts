@@ -19,6 +19,7 @@ import {
   GOAL_VIEW_CHECKPOINT_KEY, acknowledgeGoalViewChanges, buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
 } from '../src/a2ui/since-last-view';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
+import { GoalDecisionPage, canOpenDecisionPage, findMatchingUserTodo } from '../src/components/GoalDecisionPage';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
@@ -2339,4 +2340,696 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
     }),
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
+});
+
+test('InsightDeck decision opens in-place AUI GoalDecisionPage, resolves bound Core user_gate via canonical mutation, and handles legacy/advisory fallbacks honestly', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [
+        {
+          kind: 'decision',
+          title: '选择 Solutions 布局',
+          detail: '选择后可解锁 Slice 3b。',
+          actionPrompt: '你倾向采用 A、B 还是 C？',
+          actionLabel: '选择方案',
+          todoId: 'todo_layout',
+          options: [
+            { id: 'A', label: '方案 A：单行卡片', summary: '移动端最清爽', recommended: true, tradeoffs: ['首屏紧凑'], previewUrl: 'https://example.com/a' },
+            { id: 'B', label: '方案 B：双列网格', summary: '桌面端信息多', tradeoffs: ['手机需折叠'] },
+          ],
+        },
+        {
+          kind: 'decision',
+          title: '发布节奏偏好',
+          detail: '未绑定 Core 待办的建议性方案选择',
+          actionLabel: '选节奏',
+          options: [
+            { id: 'fast', label: '立即灰度', recommended: true },
+            { id: 'slow', label: '下周发布' },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  const stored = stageEnvelope('g-dec', 'explore', layout);
+  const openUserTodos = [
+    { id: 'todo_layout', text: '拍板 Solutions 布局方案（A / B）', status: 'open', role: 'user' as const, priority: 'P1', taskClass: 'user_gate' },
+  ];
+  let resolvedTodo = false;
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalDetail', async () => detail({
+    goalId: 'g-dec',
+    userTodos: {
+      open: resolvedTodo ? 0 : 1,
+      done: resolvedTodo ? 1 : 0,
+      total: 1,
+      complete: true,
+      items: resolvedTodo ? [{ ...openUserTodos[0], status: 'done' }] : openUserTodos,
+    },
+  }));
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stored,
+    revision: 3,
+    authoredBy: 'agent',
+  }));
+
+  const mutationBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/status.json')) {
+      return Response.json({
+        goal_filter: 'g-dec',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-dec',
+            status: 'active_state_user_todo',
+            activation_state: 'active',
+            registered_agents: ['codex'],
+            user_todos: {
+              open_count: resolvedTodo ? 0 : 1,
+              done_count: resolvedTodo ? 1 : 0,
+              total_count: 1,
+              items: [{ todo_id: 'todo_layout', role: 'user', text: '拍板 Solutions 布局方案', status: resolvedTodo ? 'done' : 'open', task_class: 'user_gate', blocks_agent: 'codex' }],
+            },
+            agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/actions/preview')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      mutationBodies.push(body);
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-dec-1', status: 'previewed', stale: false } });
+    }
+    if (url.includes('/api/actions/prop-dec-1/apply')) {
+      resolvedTodo = true;
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-dec-1', status: 'applied', stale: false } });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const drafts: string[] = [];
+  let changedCalls = 0;
+  const page = await render(React.createElement(
+    GoalItemActions.Provider,
+    { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g-dec', token: 'tok', onClassic() {}, onChanged: () => { changedCalls += 1; },
+    }),
+  ));
+  await settle();
+
+  // Clicking 选择方案 opens in-place GoalDecisionPage instead of jumping to chat!
+  await act(async () => buttonSaying(page, '选择方案').props.onClick());
+  assert.equal(drafts.length, 0, 'opening decision page must not jump to chat');
+  const decisionPage = page.root.findByProps({ 'data-testid': 'gs-decision-page' });
+  assert.ok(decisionPage);
+
+  // Option A (recommended) starts selected; switch to Option B. For a linked user_gate, option selection alone MUST NOT dispatch approve!
+  const optB = page.root.findByProps({ 'data-testid': 'gs-decision-option-B' }).findByType('button');
+  await act(async () => optB.props.onClick());
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, true);
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+    await settle();
+  });
+  assert.equal(mutationBodies.length, 0, 'option selection without explicit gate decision must send zero mutations');
+
+  // Explicitly choose native gate decision (approve) -> enables submit and writes Core gate.resolve!
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-native-approve' }).findByType('button').props.onClick();
+  });
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, false);
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+    await settle();
+  });
+
+  assert.equal(mutationBodies.length, 1, 'should submit canonical Core preview/apply mutation');
+  assert.equal(mutationBodies[0]!.action_kind, 'gate.resolve');
+  const params = mutationBodies[0]!.normalized_parameters as Record<string, unknown>;
+  assert.equal(params.todo_id, 'todo_layout');
+  assert.equal(params.decision, 'approve');
+  assert.match(String(params.note), /Selected option B: 方案 B：双列网格/);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-page' }).length, 0, 'returns to Goal surface after Core readback');
+  assert.ok(changedCalls >= 1);
+  assert.equal(drafts.length, 0, 'Core-bound option selection never fell back to chat');
+
+  // Once Core marks todo_layout done, the InsightDeck card reflects live Core truth as resolved!
+  assert.ok(page.root.findByProps({ 'data-testid': 'gs-insight-resolved-todo_layout' }));
+
+  // Advisory decision without a bound Core todo still opens in-place options and honestly sends the choice to chat.
+  await act(async () => buttonSaying(page, '选节奏').props.onClick());
+  const submitAdvisory = page.root.findByProps({ 'data-testid': 'gs-decision-submit' });
+  assert.ok(says(submitAdvisory).includes(t('a2ui.decision.sendOptionToChat', '立即灰度')));
+  await act(async () => submitAdvisory.props.onClick());
+  assert.equal(drafts.length, 1);
+  assert.match(drafts[0]!, /立即灰度/);
+});
+
+test('InsightDeck never auto-binds an unrelated open user_gate when todoId is absent or stale', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [
+        {
+          kind: 'decision',
+          title: '发布节奏偏好',
+          actionLabel: '选节奏',
+          options: [
+            { id: 'fast', label: '立即灰度', recommended: true },
+            { id: 'slow', label: '下周发布' },
+          ],
+        },
+        {
+          kind: 'decision',
+          title: '陈旧待办卡片',
+          actionLabel: '看陈旧方案',
+          todoId: 'todo_already_archived',
+          options: [
+            { id: 'keep', label: '保持现状', recommended: true },
+            { id: 'change', label: '调整方案' },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  const gateDetail = detail({
+    goalId: 'g-guard',
+    userTodos: {
+      open: 1,
+      done: 0,
+      total: 1,
+      complete: true,
+      items: [{ id: 'todo_prod_deploy', text: '批准生产发布', status: 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+    },
+  });
+  assert.equal(canOpenDecisionPage({ kind: 'decision', title: '失效门禁', todoId: 'todo_already_archived' }, gateDetail), false);
+
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalDetail', async () => gateDetail);
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-guard', 'explore', layout),
+    revision: 1,
+    authoredBy: 'agent',
+  }));
+
+  const mutations: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/actions/')) mutations.push(url);
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const drafts: string[] = [];
+  const page = await render(React.createElement(
+    GoalItemActions.Provider,
+    { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, { api, goalId: 'g-guard', token: 'tok', onClassic() {} }),
+  ));
+  await settle();
+
+  // Advisory card with no todoId must default to unbound (none selected) and never bind todo_prod_deploy silently.
+  await act(async () => buttonSaying(page, '选节奏').props.onClick());
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-core-context' }).length, 0);
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-todo-picker' }) !== undefined, true);
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-pick-todo-none' }).props['aria-pressed'], true);
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-pick-todo-todo_prod_deploy' }).props['aria-pressed'], false);
+  await act(async () => page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick());
+  assert.equal(mutations.length, 0);
+  assert.equal(drafts.length, 1);
+
+  // Stale todoId card must not show the manual picker and must not fall back to todo_prod_deploy.
+  await act(async () => buttonSaying(page, '看陈旧方案').props.onClick());
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-todo-picker' }).length, 0);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-core-context' }).length, 0);
+  await act(async () => page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick());
+  assert.equal(mutations.length, 0);
+  assert.equal(drafts.length, 2);
+});
+
+test('InsightDeck accepts checklist todo- prefix, writes canonical Core id, and reflects resolved state', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  const openDetail = detail({
+    goalId: 'g-prefix',
+    userTodos: {
+      open: 1,
+      done: 0,
+      total: 1,
+      complete: true,
+      items: [{ id: 'todo_prod_deploy', text: '批准生产发布', status: 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+    },
+  });
+  assert.equal(findMatchingUserTodo(openDetail.userTodos.items, 'todo-todo_prod_deploy')?.id, 'todo_prod_deploy');
+  assert.equal(canOpenDecisionPage({ kind: 'decision', title: '确认发布', todoId: 'todo-todo_prod_deploy' }, openDetail), true);
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [{
+        kind: 'decision',
+        title: '确认发布',
+        actionLabel: '去审批',
+        todoId: 'todo-todo_prod_deploy',
+      }],
+    },
+  ]);
+
+  let resolved = false;
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalDetail', async () => detail({
+    goalId: 'g-prefix',
+    userTodos: {
+      open: resolved ? 0 : 1,
+      done: resolved ? 1 : 0,
+      total: 1,
+      complete: true,
+      items: [{ id: 'todo_prod_deploy', text: '批准生产发布', status: resolved ? 'done' : 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+    },
+  }));
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-prefix', 'explore', layout),
+    revision: 1,
+    authoredBy: 'agent',
+  }));
+
+  const mutationBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/status.json')) {
+      return Response.json({
+        goal_filter: 'g-prefix',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-prefix',
+            status: 'active_state_user_gate',
+            activation_state: 'active',
+            registered_agents: ['codex'],
+            user_todos: {
+              open_count: resolved ? 0 : 1,
+              done_count: resolved ? 1 : 0,
+              total_count: 1,
+              items: [{ todo_id: 'todo_prod_deploy', role: 'user', text: '批准生产发布', status: resolved ? 'done' : 'open', task_class: 'user_gate' }],
+            },
+            agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/actions/preview')) {
+      mutationBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-prefix-1', status: 'previewed', stale: false } });
+    }
+    if (url.includes('/api/actions/prop-prefix-1/apply')) {
+      resolved = true;
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-prefix-1', status: 'applied', stale: false } });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const page = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g-prefix', token: 'tok', onClassic() {} }));
+  await settle();
+  await act(async () => buttonSaying(page, '去审批').props.onClick());
+  assert.ok(page.root.findByProps({ 'data-testid': 'gs-decision-core-context' }));
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+    await settle();
+  });
+  assert.equal(mutationBodies.length, 1);
+  assert.equal((mutationBodies[0]!.normalized_parameters as Record<string, unknown>).todo_id, 'todo_prod_deploy');
+  assert.ok(page.root.findByProps({ 'data-testid': 'gs-insight-resolved-todo-todo_prod_deploy' }));
+});
+
+test('GoalDecisionPage preserves selected reject choice across refreshKey reloads and transient undefined detail', async testCtx => {
+  testCtx.after(unmountAll);
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [{ kind: 'decision', title: '审批门禁', actionLabel: '审批', todoId: 'todo_gate' }],
+    },
+  ]);
+  const gateDetail = detail({
+    goalId: 'g-reload',
+    userTodos: {
+      open: 1,
+      done: 0,
+      total: 1,
+      complete: true,
+      items: [{ id: 'todo_gate', text: '批准上线', status: 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+    },
+  });
+
+  let releaseReload!: () => void;
+  let detailCalls = 0;
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-reload', 'explore', layout),
+    revision: 1,
+    authoredBy: 'agent',
+  }));
+  testCtx.mock.method(api, 'getGoalDetail', async () => {
+    detailCalls += 1;
+    if (detailCalls === 2) {
+      await new Promise<void>(resolve => { releaseReload = resolve; });
+    }
+    return gateDetail;
+  });
+
+  const page = await render(React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g-reload', token: 'tok', refreshKey: 1, onClassic() {},
+  }));
+  await settle();
+  await act(async () => buttonSaying(page, '审批').props.onClick());
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props.onClick();
+  });
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props['aria-pressed'], true);
+
+  // Trigger background refreshKey reload: cached detail keeps Core context mounted and reject selected.
+  await act(async () => {
+    page.update(React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g-reload', token: 'tok', refreshKey: 2, onClassic() {},
+    }));
+    await settle();
+  });
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-core-context' }).length, 1);
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props['aria-pressed'], true);
+
+  await act(async () => {
+    releaseReload();
+    await settle();
+  });
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props['aria-pressed'], true);
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-native-approve' }).findByType('button').props['aria-pressed'], false);
+
+  // Direct GoalDecisionPage transient undefined -> same todo id also preserves reject.
+  const directItem = { kind: 'decision' as const, title: '审批门禁', todoId: 'todo_gate' };
+  const direct = await render(React.createElement(GoalDecisionPage, {
+    item: directItem, goalId: 'g-reload', token: 'tok', detail: gateDetail, writable: true, onBack() {}, onResolved() {},
+  }));
+  await act(async () => {
+    direct.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props.onClick();
+  });
+  await act(async () => {
+    direct.update(React.createElement(GoalDecisionPage, {
+      item: directItem, goalId: 'g-reload', token: 'tok', detail: undefined, writable: true, onBack() {}, onResolved() {},
+    }));
+  });
+  await act(async () => {
+    direct.update(React.createElement(GoalDecisionPage, {
+      item: directItem, goalId: 'g-reload', token: 'tok', detail: gateDetail, writable: true, onBack() {}, onResolved() {},
+    }));
+  });
+  assert.equal(direct.root.findByProps({ 'data-testid': 'gs-decision-native-reject' }).findByType('button').props['aria-pressed'], true);
+});
+
+test('todoWritable=false and GoalDetails read-only/unbound entries hide Core todo write controls', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [
+        {
+          kind: 'decision',
+          title: '选择方案',
+          actionLabel: '选方案',
+          options: [
+            { id: 'A', label: '方案 A', recommended: true },
+            { id: 'B', label: '方案 B' },
+          ],
+        },
+        {
+          kind: 'decision',
+          title: '审批门禁',
+          actionLabel: '看门禁',
+          todoId: 'todo_gate',
+        },
+      ],
+    },
+  ]);
+
+  const gateDetail = detail({
+    goalId: 'g-ro',
+    userTodos: {
+      open: 1,
+      done: 0,
+      total: 1,
+      complete: true,
+      items: [{ id: 'todo_gate', text: '批准上线', status: 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+    },
+  });
+
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalDetail', async () => gateDetail);
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-ro', 'explore', layout),
+    revision: 1,
+    authoredBy: 'agent',
+  }));
+
+  const mutations: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/actions/')) mutations.push(url);
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const drafts: string[] = [];
+  const page = await render(React.createElement(
+    GoalItemActions.Provider,
+    { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g-ro', token: 'tok', todoWritable: false, onClassic() {},
+    }),
+  ));
+  await settle();
+
+  // Options card does not expose todo picker or Core write submit when todoWritable=false.
+  await act(async () => buttonSaying(page, '选方案').props.onClick());
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-todo-picker' }).length, 0);
+  const submit = page.root.findByProps({ 'data-testid': 'gs-decision-submit' });
+  assert.ok(says(submit).includes(t('a2ui.decision.sendOptionToChat', '方案 A')));
+  await act(async () => submit.props.onClick());
+  assert.equal(mutations.length, 0);
+  assert.equal(drafts.length, 1);
+
+  // Pure todoId gate card shows read-only context with zero Core write controls.
+  await act(async () => buttonSaying(page, '看门禁').props.onClick());
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-core-context' }).length, 1);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-native-approve' }).length, 0);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-native-reject' }).length, 0);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-submit' }).length, 0);
+
+  // Verify GoalDetails passes todoWritable=false for both readOnlySession and unbound side panel.
+  const roGoal: LoopxGoal = { ...goal, goalId: 'g-ro', activationState: 'active', status: 'active_state_user_gate' };
+  for (const props of [
+    { directReader: true, readOnlySession: true, threads: [] },
+    { directReader: false, readOnlySession: false, threads: [] },
+  ]) {
+    const wrapped = await render(React.createElement(
+      GoalItemActions.Provider,
+      { value: { discuss: text => drafts.push(text) } },
+      React.createElement(GoalDetails, {
+        surfaceApi: api,
+        goalId: 'g-ro',
+        goal: roGoal,
+        token: 'tok',
+        onBrowseFiles() {},
+        ...props,
+      }),
+    ));
+    await settle();
+    await act(async () => buttonSaying(wrapped, '看门禁').props.onClick());
+    assert.equal(wrapped.root.findAllByProps({ 'data-testid': 'gs-decision-native-approve' }).length, 0);
+    assert.equal(wrapped.root.findAllByProps({ 'data-testid': 'gs-decision-submit' }).length, 0);
+    await act(async () => wrapped.unmount());
+  }
+});
+
+test('GoalDecisionPage requires explicit approve/reject/cancel for option-bearing user_gates and preserves each chosen verdict through preview and apply', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  for (const [verdict, optionLabel] of [
+    ['reject', 'reject release'],
+    ['cancel', 'cancel release'],
+    ['approve', 'approve release'],
+  ] as const) {
+    const api = new Api('');
+    const layout = spec([
+      { id: 'root', type: 'Stack', children: ['deck'] },
+      {
+        id: 'deck',
+        type: 'InsightDeck',
+        title: '发布裁决',
+        items: [{
+          kind: 'decision',
+          title: '是否发布生产版本？',
+          actionLabel: '处理门禁',
+          todoId: 'todo_release_gate',
+          options: [
+            { id: 'A', label: 'hold baseline' },
+            { id: 'B', label: optionLabel },
+          ],
+        }],
+      },
+    ]);
+
+    let resolved = false;
+    testCtx.mock.method(api, 'listStitchLoops', async () => []);
+    testCtx.mock.method(api, 'getGoalDetail', async () => detail({
+      goalId: `g-gate-${verdict}`,
+      userTodos: {
+        open: resolved ? 0 : 1,
+        done: resolved ? 1 : 0,
+        total: 1,
+        complete: true,
+        items: [{ id: 'todo_release_gate', text: '生产发布门禁', status: resolved ? 'done' : 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+      },
+    }));
+    testCtx.mock.method(api, 'getGoalSurface', async () => ({
+      ...stageEnvelope(`g-gate-${verdict}`, 'explore', layout),
+      revision: 1,
+      authoredBy: 'agent',
+    }));
+
+    const previews: Array<Record<string, unknown>> = [];
+    const applies: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/status.json')) {
+        return Response.json({
+          goal_filter: `g-gate-${verdict}`,
+          attention_queue: {
+            items: [{
+              goal_id: `g-gate-${verdict}`,
+              status: 'active_state_user_gate',
+              activation_state: 'active',
+              registered_agents: ['codex'],
+              user_todos: {
+                open_count: resolved ? 0 : 1,
+                done_count: resolved ? 1 : 0,
+                total_count: 1,
+                items: [{ todo_id: 'todo_release_gate', role: 'user', text: '生产发布门禁', status: resolved ? 'done' : 'open', task_class: 'user_gate' }],
+              },
+              agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/actions/preview')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        previews.push(body);
+        return Response.json({
+          ok: true,
+          proposal: {
+            proposal_id: `prop-${verdict}`,
+            status: 'previewed',
+            stale: false,
+            action_kind: body.action_kind,
+            normalized_parameters: body.normalized_parameters,
+          },
+        });
+      }
+      if (url.includes(`/api/actions/prop-${verdict}/apply`)) {
+        applies.push(url);
+        resolved = true;
+        return Response.json({
+          ok: true,
+          proposal: {
+            proposal_id: `prop-${verdict}`,
+            status: 'applied',
+            stale: false,
+            normalized_parameters: previews[0]?.normalized_parameters,
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const page = await render(React.createElement(GoalSurfaceRenderer, {
+      api, goalId: `g-gate-${verdict}`, token: 'tok', onClassic() {},
+    }));
+    await settle();
+    await act(async () => buttonSaying(page, '处理门禁').props.onClick());
+
+    // Selecting option B alone leaves all three native gate choices unselected and blocks submit.
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-option-B' }).findByType('button').props.onClick();
+    });
+    assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, true);
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+      await settle();
+    });
+    assert.equal(previews.length, 0);
+    assert.equal(applies.length, 0);
+
+    // Explicitly selecting approve / reject / cancel dispatches that exact gate decision with option B in note.
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': `gs-decision-native-${verdict}` }).findByType('button').props.onClick();
+    });
+    assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, false);
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+      await settle();
+    });
+    assert.equal(previews.length, 1);
+    assert.equal(applies.length, 1);
+    assert.equal(previews[0]!.action_kind, 'gate.resolve');
+    const norm = previews[0]!.normalized_parameters as Record<string, unknown>;
+    assert.equal(norm.todo_id, 'todo_release_gate');
+    assert.equal(norm.decision, verdict);
+    assert.match(String(norm.note), new RegExp(`Selected option B: ${optionLabel}`));
+    await act(async () => page.unmount());
+  }
 });
