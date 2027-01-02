@@ -901,11 +901,11 @@ uv run --extra test python -m mypy
 uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
-uv run --extra test loopx canary premerge --from-git-diff
+env -u PYTHONPATH uv run --extra test loopx canary premerge --from-git-diff
 # For a fork whose PR base is upstream/main, use this instead:
-uv run --extra test loopx canary premerge --from-git-diff --git-diff-base upstream/main
+env -u PYTHONPATH uv run --extra test loopx canary premerge --from-git-diff --git-diff-base upstream/main
 # Validate semantics; optionally inspect the full-tree inventory without writing it:
-uv run --extra test loopx canary smoke-suite --script semantic-vocabulary-drift-smoke.py
+env -u PYTHONPATH uv run --extra test loopx canary smoke-suite --script semantic-vocabulary-drift-smoke.py
 uv run python scripts/generate_semantic_inventory.py
 git diff --check
 ```

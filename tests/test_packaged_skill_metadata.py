@@ -245,8 +245,8 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
                 in self_merge_norm
                 and bool(
                     re.search(
-                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && uv run --extra test loopx canary premerge '
-                        r'--from-git-diff --git-diff-base "\$PR_BASE_REF"',
+                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && env -u PYTHONPATH uv run --extra test loopx canary premerge '
+                        r'--from-git-diff --git-diff-base "\$PR_BASE_REF" --self-merge-authorization "\$VALUE"',
                         self_merge,
                     )
                 )
@@ -350,7 +350,13 @@ def test_adversarial_engineering_lenses_and_guardrails_in_workflow_skills(skill_
         ),
         (
             "loopx-pr-merge",
-            r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && (?=uv run --extra test loopx canary premerge)',
+            r"env -u PYTHONPATH (?=uv run --extra test loopx canary premerge)",
+            "",
+            "verified target-branch canary premerge command",
+        ),
+        (
+            "loopx-pr-merge",
+            r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && (?=env -u PYTHONPATH uv run --extra test loopx canary premerge)',
             "",
             "verified target-branch canary premerge command",
         ),

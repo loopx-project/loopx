@@ -139,8 +139,9 @@ LoopX needs two runtimes:
   cannot install Node.js for you.
 
 Run commands from the repository or dedicated worktree root with `uv`. It
-installs the current checkout in the project environment, which keeps your
-checks separate from any globally installed LoopX release. See the
+installs the current checkout in the project environment. An inherited
+`PYTHONPATH` can still make the console load a different release. The Bash
+examples clear it for each LoopX command so premerge uses this checkout. See the
 [local validation commands](docs/development/testing-and-quality.md#local-validation-environment--本地验证环境)
 for environment, lockfile, and CI boundaries.
 
@@ -160,7 +161,7 @@ While iterating, run only what your change touches:
 ```bash
 uv run --extra test python -m pytest -q <the test files for your change>
 npm run -s typecheck:control-plane && npm run -s test:control-plane   # when you changed *.ts
-uv run --extra test loopx canary premerge --from-git-diff             # selects smokes for your diff
+env -u PYTHONPATH uv run --extra test loopx canary premerge --from-git-diff  # selects smokes for your diff
 ```
 
 Before pushing, run the full local equivalent of CI:
@@ -173,8 +174,8 @@ uv run --extra test python -m mypy
 uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
-uv run --extra test loopx canary premerge --from-git-diff
-uv run --extra test loopx check --scan-path loopx/ --scan-path tests/ --scan-path examples/ --scan-path docs/
+env -u PYTHONPATH uv run --extra test loopx canary premerge --from-git-diff
+env -u PYTHONPATH uv run --extra test loopx check --scan-path loopx/ --scan-path tests/ --scan-path examples/ --scan-path docs/
 git diff --check
 ```
 
