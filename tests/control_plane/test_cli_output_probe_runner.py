@@ -213,6 +213,39 @@ def test_paired_probe_reports_both_overruns_and_still_fails(tmp_path, monkeypatc
     ]
 
 
+def test_variant_overruns_compare_both_formats_without_replaying_or_exposing_output(
+    tmp_path, monkeypatch,
+):
+    commands = probe._mode_variant_commands
+    invoke = probe._invoke_cli
+    seen = []
+    base = {}
+
+    def select(**kwargs):
+        return {k: v for k, v in commands(**kwargs).items() if k == "heartbeat_prompt_brief"}
+
+    def overrun(command):
+        rc, text = invoke(command)
+        fmt = "json" if text.lstrip().startswith("{") else "markdown"
+        key = f"variant/heartbeat_prompt_brief/small/{fmt}"
+        size = probe.CLI_OUTPUT_MODE_VARIANT_BY_ID["heartbeat_prompt_brief"].max_chars[fmt] + 10000
+        assert len(text) < size
+        base[key] = {"chars": size if fmt == "json" else size - 10001, "text": "private"}
+        seen.append(fmt)
+        return rc, text.ljust(size)
+
+    monkeypatch.setattr(probe, "_mode_variant_commands", select)
+    monkeypatch.setattr(probe, "_invoke_cli", overrun)
+    with pytest.raises(AssertionError, match="heartbeat_prompt_brief/json emitted") as failure:
+        runpy.run_path(str(RUNNER))["_variant_rows"](probe, cli_output_semantics, tmp_path, base_rows=base)
+    assert seen == ["json", "markdown"]
+    note, = failure.value.__notes__
+    assert "private" not in note and len(note) <= 680
+    report = json.loads(note.removeprefix("cli-output-ceiling-deltas "))
+    assert report["failure_count"] == 2 and report["omitted_count"] == 0
+    assert [row["delta"] for row in report["rows"]] == [10001, 0]
+
+
 def test_paired_report_keeps_all_counts_and_new_overruns_in_canary_tail():
     runner = runpy.run_path(str(RUNNER))
     failures = []
