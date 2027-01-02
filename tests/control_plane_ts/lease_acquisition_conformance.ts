@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import type {AuthorityStore} from "../../loopx/control_plane/coordination/authority_store.ts";
-import {executeCanonicalTaskLeaseAcquire as acquire, type CanonicalTaskLeaseAcquireInput} from "../../loopx/control_plane/coordination/task_lease_acquire.ts";
+import {executeCanonicalTaskLeaseAcquire as acquire, leaseAcquireOperationId, type CanonicalTaskLeaseAcquireInput} from "../../loopx/control_plane/coordination/task_lease_acquire.ts";
 import {executeCanonicalTaskLeaseLifecycle as mutate} from "../../loopx/control_plane/coordination/task_lease_lifecycle.ts";
 import {executeCoordinationTodoClaim} from "../../loopx/control_plane/coordination/todo_claim.ts";
 import type {AuthorityStoreConformanceFactory} from "./authority_store_conformance.ts";
@@ -385,6 +385,67 @@ export function registerLeaseAcquisitionConformance(provider: string, factory: A
     const head = await loaded(store);
     assert.equal((head.head.leases as JsonObject[]).filter(r => r.status === "active").length, 1);
   });
+
+  for (const [original, observed] of [["turn-a", "turn-b"], ["turn-a", undefined], [undefined, "turn-b"]]) {
+    test(`${provider} acquisition replay rejects Turn binding drift from ${original} to ${observed}`, async t => {
+      const {store, contender, request} = await setup(t, "native", (p, target) => {
+        p.todos = (p.todos as JsonObject[]).filter(todo => todo.todo_id === target);
+        p.leases = [];
+      });
+      const command = {...request, ...(original === undefined ? {} : {bound_turn_instance_id: original})};
+      const id = leaseAcquireOperationId(command);
+      let decided: JsonObject | undefined;
+      const first = await acquire(store, command, async next => { decided = structuredClone(next); });
+      assert.equal(first.status, "applied");
+      const granted = await loaded(contender);
+      const row = (head: JsonObject) => (head.leases as JsonObject[]).find(l => l.todo_id === request.todo_id)!;
+      const lease = row(granted.head);
+      assert.equal(lease.version, 1);
+      assert.equal(lease.lease_epoch, 1);
+      assert.equal(lease.bound_turn_instance_id, original);
+      assert.deepEqual(lease, decided);
+      assert.deepEqual(lease, first.lease);
+      const receipt = await contender.readReceipt(id);
+      if (receipt.status !== "found") assert.fail("missing acquisition receipt");
+      assert.equal(receipt.cursor, granted.cursor);
+      assert.equal(receipt.provider_revision, granted.provider_revision);
+      assert.deepEqual(receipt.receipts, [first.original_receipt]);
+      assert.equal(receipt.receipts[0]!.operation_id, id);
+      assert.deepEqual((receipt.receipts[0]!.result as JsonObject).lease, lease);
+
+      const renewal = await mutate(store, {...request, operation: "renew", expected_version: 1});
+      assert.equal(renewal.status, "applied");
+      const renewed = await loaded(contender);
+      const current = {...lease, version: 2};
+      assert.deepEqual(row(renewed.head), current);
+      const match = await acquire(contender, command);
+      assert.equal(match.status, "replayed");
+      assert.deepEqual(match.lease, current);
+
+      // Inject only a binding disagreement in the retained head, keeping the grant intact.
+      const drift: JsonObject = {...current};
+      if (observed === undefined) delete drift.bound_turn_instance_id;
+      else drift.bound_turn_instance_id = observed;
+      assert.equal((await store.commitAuthority(prepareCoordinationProjectionCommit({goal_id: request.goal_id,
+        expected_provider_revision: renewed.provider_revision, operation_id: "synthetic-turn-drift",
+        projection: renewed.head, mutations: [{kind: "lease_upsert", lease: drift}]}))).status, "applied");
+      const before = await loaded(contender);
+      assert.deepEqual(row(before.head), drift);
+      const replay = await acquire(contender, command);
+      assert.equal(replay.status, "failed");
+      assert.equal(replay.reason_code, "idempotency_key_reuse");
+      assert.match(String(replay.reason), /Turn binding/);
+      assert.match(String(replay.reason), /reconcile/i);
+      assert.equal(replay.lease, undefined);
+      assert.deepEqual(replay.original_receipt, first.original_receipt);
+      assert.deepEqual(await loaded(store), before);
+      assert.deepEqual(await store.readReceipt(id), receipt);
+      const history = await store.scanCommitted(null, 5);
+      if (history.status !== "page") assert.fail("missing lease history");
+      assert.equal(history.has_more, false);
+      assert.deepEqual(history.transactions.flatMap(tx => tx.receipts).filter(r => r.operation_id === id), receipt.receipts);
+    });
+  }
 
   test(`${provider} repository drift rejects current proof and renewal without rewriting receipt`, async t => {
     const {store, contender, request} = await setup(t, "native", (p, target) => {

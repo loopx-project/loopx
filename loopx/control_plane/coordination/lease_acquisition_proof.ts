@@ -59,6 +59,10 @@ export async function currentLeaseAcquisitionProof<S extends string>(store: Auth
       leaseVersion(current) < leaseVersion(original)) {
     return failed("idempotency_key_reuse", "acquire receipt belongs to a retired execution; use a new execution key", details);
   }
+  if (current.bound_turn_instance_id !== original.bound_turn_instance_id) {
+    return failed("idempotency_key_reuse",
+      "The active lease's Turn binding differs from its acquisition receipt. Inspect the lease and reconcile with its owner before retrying.", details);
+  }
   if (!sameLeaseWorkspace(current.write_workspace, original.write_workspace)) return failed(
     LEASE_WORKSPACE_DIVERGENCE.code, "current worktree identity differs from its acquisition receipt", details);
   const repositoryRejection = leaseWriteRepository(current.write_repository) !== leaseWriteRepository(original.write_repository)
