@@ -648,6 +648,7 @@ def _publish_quota_result(
                 reader_argv=reader_argv,
                 captured_file_host=captured_file_host,
                 max_page_output_bytes=reader_output_bytes,
+                registry_path=registry_path,
             )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
