@@ -5933,14 +5933,14 @@ export const ja: Messages = {
   'a2ui.pr.testStatus.failed': 'テスト失敗',
   'a2ui.pr.testStatus.untested': 'テスト未実行',
   'a2ui.build.worktreesTitle': 'ワークツリー実行状態',
-  'a2ui.build.worktreesSummary': (running: number, passed: number, failed: number, total: number) =>
-    `実行中 ${running} · 合格 ${passed} · 失敗 ${failed} / 計 ${total} 件`,
+  'a2ui.build.worktreesSummary': (running: number, completed: number, failed: number, total: number) =>
+    `実行中 ${running} · 完了 ${completed} · 失敗 ${failed} / 計 ${total} 件`,
   'a2ui.build.worktreesWindow': (shown: number, total: number) => `最新 ${shown} / ${total} 件を表示`,
   'a2ui.build.status.running': '実行中',
-  'a2ui.build.status.passed': '合格',
+  'a2ui.build.status.completed': '完了',
   'a2ui.build.status.failed': '失敗',
   'a2ui.build.status.awaitingReview': '確認待ち',
-  'a2ui.build.status.untested': '未実行',
+  'a2ui.build.status.idle': '未実行',
   'a2ui.checklist.title': 'チェックリスト',
   'a2ui.checklist.empty': 'チェックリストは空です',
   'a2ui.checklist.toggle': (text: string) => `「${text}」の完了状態を切り替える`,

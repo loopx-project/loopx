@@ -5943,14 +5943,14 @@ export const en: Messages = {
   'a2ui.pr.testStatus.failed': 'Tests failed',
   'a2ui.pr.testStatus.untested': 'Tests not run',
   'a2ui.build.worktreesTitle': 'Worktree executions',
-  'a2ui.build.worktreesSummary': (running: number, passed: number, failed: number, total: number) =>
-    `${running} running · ${passed} passed · ${failed} failed / ${total} total`,
+  'a2ui.build.worktreesSummary': (running: number, completed: number, failed: number, total: number) =>
+    `${running} running · ${completed} completed · ${failed} failed / ${total} total`,
   'a2ui.build.worktreesWindow': (shown: number, total: number) => `latest ${shown} of ${total} shown`,
   'a2ui.build.status.running': 'Running',
-  'a2ui.build.status.passed': 'Passed',
+  'a2ui.build.status.completed': 'Completed',
   'a2ui.build.status.failed': 'Failed',
   'a2ui.build.status.awaitingReview': 'Awaiting review',
-  'a2ui.build.status.untested': 'Untested',
+  'a2ui.build.status.idle': 'Not running',
   'a2ui.checklist.title': 'Checklist',
   'a2ui.checklist.empty': 'Nothing on this checklist yet',
   'a2ui.checklist.toggle': (text: string) => `Toggle "${text}"`,

@@ -627,10 +627,10 @@ function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAft
 
 const WORKTREE_STATUS: Record<WorktreeExecutionStatus, { tone: Tone; icon: Icon | null }> = {
   running: { tone: 'info', icon: IconFlask },
-  passed: { tone: 'positive', icon: IconCheckCircle },
+  completed: { tone: 'positive', icon: IconCheckCircle },
   failed: { tone: 'danger', icon: IconXCircle },
   awaitingReview: { tone: 'warn', icon: IconAlertTriangle },
-  untested: { tone: 'neutral', icon: null },
+  idle: { tone: 'neutral', icon: null },
 };
 
 function DiffPreview({ component, resolve, ctx }: NodeProps<A2UIDiffPreview>) {
@@ -663,7 +663,7 @@ function DiffPreview({ component, resolve, ctx }: NodeProps<A2UIDiffPreview>) {
 
   const executionTasks = ctx.data.executionTasks;
   const runningCount = executionTasks?.running ?? 0;
-  const passedCount = executionTasks?.completed ?? 0;
+  const completedCount = executionTasks?.completed ?? 0;
   const failedCount = executionTasks?.failed ?? 0;
   const totalCount = executionTasks?.total ?? worktrees.length;
   const hasMoreTasks = totalCount > worktrees.length;
@@ -673,7 +673,7 @@ function DiffPreview({ component, resolve, ctx }: NodeProps<A2UIDiffPreview>) {
       <div className="gs-card-head">
         <h3 className="gs-title">{t('a2ui.build.worktreesTitle')}</h3>
         <span className="gs-meta" data-testid="build-worktrees-summary">
-          {t('a2ui.build.worktreesSummary', runningCount, passedCount, failedCount, totalCount)}
+          {t('a2ui.build.worktreesSummary', runningCount, completedCount, failedCount, totalCount)}
           {hasMoreTasks && ` · ${t('a2ui.build.worktreesWindow', worktrees.length, totalCount)}`}
         </span>
       </div>

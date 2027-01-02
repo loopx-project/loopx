@@ -2115,11 +2115,11 @@ test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test s
   assert.equal(stalePrLoop?.cycle?.pr?.testStatus, 'untested', 'running testStatus fails closed outside building stage');
 
   assert.equal(classifyWorktreeTask({ status: 'running', settledAt: null }), 'running');
-  assert.equal(classifyWorktreeTask({ status: 'running', settledAt: '2026-12-22T05:00:00Z' }), 'untested', 'settled task must never render as running');
-  assert.equal(classifyWorktreeTask({ status: 'completed', settledAt: '2026-12-22T05:00:00Z' }), 'passed');
+  assert.equal(classifyWorktreeTask({ status: 'running', settledAt: '2026-12-22T05:00:00Z' }), 'idle', 'settled task must never render as running');
+  assert.equal(classifyWorktreeTask({ status: 'completed', settledAt: '2026-12-22T05:00:00Z' }), 'completed');
   assert.equal(classifyWorktreeTask({ status: 'failed', settledAt: '2026-12-22T05:00:00Z' }), 'failed');
   assert.equal(classifyWorktreeTask({ status: 'idle', awaitingReview: true, settledAt: null }), 'awaitingReview');
-  assert.equal(classifyWorktreeTask({ status: 'queued_workspace', settledAt: null }), 'untested');
+  assert.equal(classifyWorktreeTask({ status: 'queued_workspace', settledAt: null }), 'idle');
 
   const diffSpec = spec([{ id: 'diff', type: 'DiffPreview', pr: bind('/pr') }], 'diff');
   const data = {
@@ -2128,7 +2128,7 @@ test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test s
       total: 4, running: 1, completed: 1, failed: 1, awaitingReview: 0, updatedAt: '2026-12-22T06:38:00Z',
       items: [
         { id: 't1', title: 'Active worker', status: 'running', awaitingReview: false, agent: 'codex', model: 'gpt-5.3-codex', worktree: 'wt-builder-1', branch: 'codex/fix-tls', updatedAt: '2026-12-22T06:38:00Z', settledAt: null, resultSummary: null, errorMessage: null },
-        { id: 't2', title: 'Passed worker', status: 'completed', awaitingReview: false, agent: 'claude', model: 'claude-sonnet-4-6', worktree: 'wt-builder-2', branch: 'codex/ticks', updatedAt: '2026-12-22T06:34:00Z', settledAt: '2026-12-22T06:34:00Z', resultSummary: '48 passed', errorMessage: null },
+        { id: 't2', title: 'Docs worker', status: 'completed', awaitingReview: false, agent: 'claude', model: 'claude-sonnet-4-6', worktree: 'wt-builder-2', branch: 'codex/ticks', updatedAt: '2026-12-22T06:34:00Z', settledAt: '2026-12-22T06:34:00Z', resultSummary: '文档整理完成，未运行测试', errorMessage: null },
         { id: 't3', title: 'Failed worker', status: 'failed', awaitingReview: false, agent: 'agy-cli', model: 'gemini-2.5-pro', worktree: 'wt-qa-1', branch: 'codex/mobile', updatedAt: '2026-12-22T06:36:00Z', settledAt: '2026-12-22T06:36:00Z', resultSummary: null, errorMessage: '390px target overlap' },
         { id: 't4', title: 'Settled stale row', status: 'running', awaitingReview: false, agent: 'codex', model: null, worktree: 'wt-stale', branch: 'codex/stale', updatedAt: '2026-12-22T05:00:00Z', settledAt: '2026-12-22T05:00:00Z', resultSummary: null, errorMessage: null },
       ],
@@ -2143,7 +2143,9 @@ test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test s
   const rendered = await render(canvas({ surface: diffSpec, ctx: context(data), fallback: null }));
   const rows = rendered.root.findAllByProps({ className: 'gs-worktree-row' });
   assert.equal(rows.length, 4);
-  assert.deepEqual(rows.map(r => r.props['data-status']), ['running', 'passed', 'failed', 'untested']);
+  assert.deepEqual(rows.map(r => r.props['data-status']), ['running', 'completed', 'failed', 'idle']);
+  assert.match(says(rows[1]!), /已完成/);
+  assert.doesNotMatch(says(rows[1]!), /测试通过/, 'completed task without test evidence must render 已完成 rather than 测试通过');
   const text = words(rendered.toJSON());
   assert.match(text, /wt-builder-1/);
   assert.match(text, /codex\/fix-tls/);
@@ -2151,6 +2153,13 @@ test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test s
   assert.match(text, /暂无代码变更预览/);
   assert.doesNotMatch(text, /还没有拉取请求/, 'existing PR with empty diff must not say no pull request');
   assert.doesNotMatch(text, /0 files · \+0 \/ -0/, 'empty diff omits noisy zero-file stats');
+
+  // Without an attached PR, a completed doc task shows 已完成 and never claims 测试通过; with pr.testStatus='passed', PR test badge remains visible.
+  const noPrView = await render(canvas({ surface: diffSpec, ctx: context({ ...data, pr: null }), fallback: null }));
+  assert.match(words(noPrView.toJSON()), /已完成/);
+  assert.doesNotMatch(words(noPrView.toJSON()), /测试通过/);
+  const passedPrView = await render(canvas({ surface: diffSpec, ctx: context({ ...data, pr: { ...data.pr, testStatus: 'passed' as const } }), fallback: null }));
+  assert.match(words(passedPrView.toJSON()), /测试通过/, 'explicit PR testStatus=passed remains visible');
 });
 
 test('Build DiffPreview keeps full aggregate counts when only the latest 20 task rows are returned', async tc => {
@@ -2187,7 +2196,7 @@ test('Build DiffPreview keeps full aggregate counts when only the latest 20 task
   const rows = page.root.findAllByProps({ className: 'gs-worktree-row' });
   assert.equal(rows.length, 20);
   assert.equal(rows.filter(row => row.props['data-status'] === 'running').length, 19);
-  assert.equal(rows.find(row => says(row).includes('settled-running'))?.props['data-status'], 'untested');
+  assert.equal(rows.find(row => says(row).includes('settled-running'))?.props['data-status'], 'idle');
   assert.ok(rows.every(row => row.props['data-status'] !== 'failed'), 'the older failed task is outside the 20-row window');
   assert.equal(summary(), expectedSummary(23, 0, 1, 25), 'the out-of-window failure remains in the aggregate summary');
   assert.match(summary(), /1 失败/);

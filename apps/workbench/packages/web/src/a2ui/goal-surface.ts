@@ -1520,11 +1520,11 @@ export function historyTailState(history: unknown, freshness: unknown): MetricFr
 }
 
 export type MetricTrendTone = 'neutral' | 'positive' | 'warn' | 'danger';
-export type WorktreeExecutionStatus = 'running' | 'passed' | 'failed' | 'awaitingReview' | 'untested';
+export type WorktreeExecutionStatus = 'running' | 'completed' | 'failed' | 'awaitingReview' | 'idle';
 
 /**
- * Classifies one worktree execution task honestly: never claims "running" if `settledAt` is set
- * or the status is queued/idle/cancelled.
+ * Classifies one worktree execution task honestly by task lifecycle (never inferring test pass/fail
+ * without an explicit test-result field, and never claiming "running" if `settledAt` is set).
  */
 export function classifyWorktreeTask(task: {
   status: string;
@@ -1533,10 +1533,10 @@ export function classifyWorktreeTask(task: {
 }): WorktreeExecutionStatus {
   const settled = typeof task.settledAt === 'string' && task.settledAt.trim().length > 0;
   if (task.status === 'failed') return 'failed';
-  if (task.status === 'completed') return 'passed';
+  if (task.status === 'completed') return 'completed';
   if (task.awaitingReview) return 'awaitingReview';
   if (task.status === 'running' && !settled) return 'running';
-  return 'untested';
+  return 'idle';
 }
 
 const DAEMON_DELTA_RE = /^(-?\d+(?:\.\d+)?)([^>]*?)\s*->\s*(-?\d+(?:\.\d+)?)([^(]*?)\s*\(([+-]?\d+(?:\.\d+)?)([^)]*)\)$/;
