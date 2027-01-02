@@ -1253,19 +1253,23 @@ def test_execute_wake_keeps_host_clocks_out_of_fresh_and_resumed_input(
         "print(json.dumps({'type': 'thread.started', 'thread_id': 'planning-fixture-session'}))\n"
     )
     before = Path(env["LOOPX_REGISTRY"]).with_name("state.md").read_bytes()
-    old_deadline = env["LOOPX_PHASE_DEADLINE_EPOCH"]
+    capture = Path(env["LOOPX_CODEX_HOME"]) / "execute-input.txt"
+    deadlines = [env["LOOPX_PHASE_DEADLINE_EPOCH"]]
     for offset in [900, 500]:
         deadline = str(time.time() + offset)
         current = env | {"LOOPX_TASK_STAGE": "execute",
                          "LOOPX_PHASE_DEADLINE_EPOCH": deadline,
                          "LOOPX_CODEX_TURN_TIMEOUT_SEC": "120"}
+        # Each wake needs its own capture, free of both current and earlier clocks.
+        capture.unlink(missing_ok=True)
+        deadlines.append(deadline)
         receipt = run_once(current)
         assert receipt["ok"]
         assert receipt.get("execution_observation") == producer
-        body = (Path(env["LOOPX_CODEX_HOME"]) / "execute-input.txt").read_text()
-        assert deadline not in body
+        body = capture.read_text()
+        for clock in deadlines:
+            assert clock not in body
         assert "Absolute phase deadline" not in body
-        assert old_deadline not in body
         assert "Current wake execution limit" not in body
         assert "Existing execution reserve" not in body
         assert "The Host enforces runtime limits externally" not in body
