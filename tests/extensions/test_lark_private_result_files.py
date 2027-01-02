@@ -31,7 +31,7 @@ def file_return(private_return):  # noqa: F811
     (workspace / ref).write_bytes(raw)
     original_runner = transport.runner
     uploads, downloads = [], []
-    state = {"wrong_bytes": False, "download_available": True, "remapped_key": False}
+    state = {"wrong_bytes": None, "download_available": True, "remapped_key": False}
 
     def runner(args, cwd=None, timeout=None):
         if "files" in args and "create" in args:
@@ -46,7 +46,7 @@ def file_return(private_return):  # noqa: F811
             assert args[args.index("--file-key") + 1] == expected
             if not state["download_available"]:
                 return {"returncode": 1, "stdout": ""}
-            raw_bytes = b"wrong bytes" if state["wrong_bytes"] else uploads[0]
+            raw_bytes = uploads[0] if state["wrong_bytes"] is None else state["wrong_bytes"]
             output = Path(cwd) / args[args.index("--output") + 1]
             # lark-cli infers a suffix when the caller omits one.
             if not output.suffix:
@@ -78,24 +78,53 @@ def file_return(private_return):  # noqa: F811
     return sender, session, turn, route, row, provider, transport, replies, workspace, raw, publish, uploads, downloads, state
 
 
-def test_remapped_message_resource_recovers_without_upload_or_send(file_return):
-    sender, _, _, route, _, provider, transport, replies, _, raw, publish, uploads, downloads, state = file_return
-    state["remapped_key"] = True
-    state["download_available"] = False
-    publish()
-    drain(sender.root, sender.server.registry_path, transport.core.controller.store, sender)
-    assert len(replies) == len(uploads) == 1
-    assert reply_status(sender.root, route)[0]["status"] == "verification_required"
-    state["download_available"] = True
-    # Reload the real store; recovery must use the saved message's resource key.
-    from loopx.chat.store import ChatSessionStore
+@pytest.fixture
+def completion_feedback(file_return, monkeypatch):
+    from loopx.extensions.lark import inbox_reply
+
+    *_, downloads, _state = file_return
+    complete = inbox_reply.complete_lark_event_inbox_reactions
+    calls = []
+
+    def observe(**kwargs):
+        calls.append((kwargs["message_id"], len(downloads)))
+        return complete(**kwargs)
+
+    monkeypatch.setattr(inbox_reply, "complete_lark_event_inbox_reactions", observe)
+    return calls
+
+
+@pytest.mark.parametrize("remapped", [False, True], ids=["original", "remapped"])
+def test_snapshot_is_returned_once_and_restart_only_reads_the_saved_message(file_return, completion_feedback, remapped):
     from datetime import datetime, timedelta, timezone
-    recovered = ChatSessionStore(transport.core.controller.store.root.parent)
-    drain(sender.root, sender.server.registry_path, recovered, sender,
-          now=datetime.now(timezone.utc) + timedelta(minutes=10))
+    from loopx.chat.store import ChatSessionStore
+
+    sender, _, _, route, _, _, transport, replies, workspace, raw, publish, uploads, downloads, state = file_return
+    state["remapped_key"] = remapped
+    assert publish()["ok"]
+    if not remapped:
+        (workspace / "result-fixture.bin").write_bytes(b"later workspace edit")
+    state["download_available"] = False
+    store = transport.core.controller.store
+    drain(sender.root, sender.server.registry_path, store, sender)
+    assert len(replies) == len(downloads) == 1 and uploads == [raw]
+    assert not completion_feedback
+    saved = _root(sender.root) / "replies" / route["request_id"] / "conclusion.delivery.json"
+    assert json.loads(saved.read_text())["status"] == "verification_required"
+    assert reply_status(sender.root, route)[0]["status"] == "verification_required"
+
+    # Check immediate retry and delayed recovery with the provider's remapped key.
+    state["download_available"] = True
+    recovered = ChatSessionStore(store.root.parent)
+    retry_at = datetime.now(timezone.utc) + timedelta(minutes=10) if remapped else None
+    drain(sender.root, sender.server.registry_path, recovered, sender, now=retry_at)
     assert reply_status(sender.root, route)[0]["status"] == "delivered"
-    assert len(replies) == len(uploads) == 1 and uploads == [raw]
-    assert len(downloads) == 2
+    assert drain(sender.root, sender.server.registry_path, recovered, sender) == 0
+    assert len(replies) == 1 and uploads == [raw] and len(downloads) == 2
+    assert completion_feedback == [("om_original", 2)]
+    if not remapped:
+        with pytest.raises(ValueError, match="conflicting replacement"):
+            publish()
 
 
 @pytest.mark.parametrize("change", [{"deleted": True}, {"reply_to": "om_elsewhere"}, None])
@@ -131,27 +160,6 @@ def test_resource_read_rechecks_the_saved_post_before_downloading(file_return, m
     assert len(uploads) == len(replies) == 1
     assert len(downloads) == (1 if change is None else 0)
     assert reply_status(sender.root, route)[0]["status"] == ("delivered" if change is None else "explicit_unverified")
-
-
-def test_file_completion_feedback_waits_for_verified_bytes(file_return, monkeypatch):
-    from loopx.extensions.lark import inbox_reply
-
-    sender, _, _, route, _, _, transport, _, _, _, publish, _, _, state = file_return
-    cleanups = []
-    def cleanup(**kwargs):
-        cleanups.append(kwargs["message_id"])
-        return {"ok": True}
-    monkeypatch.setattr(inbox_reply, "complete_lark_event_inbox_reactions", cleanup)
-    state["download_available"] = False
-    publish()
-    drain(sender.root, sender.server.registry_path, transport.core.controller.store, sender)
-    assert cleanups == []
-    state["download_available"] = True
-    from datetime import datetime, timedelta, timezone
-    drain(sender.root, sender.server.registry_path, transport.core.controller.store, sender,
-          now=datetime.now(timezone.utc) + timedelta(minutes=10))
-    assert reply_status(sender.root, route)[0]["status"] == "delivered"
-    assert len(cleanups) == 1
 
 
 @pytest.mark.parametrize("update_id", [None, "file-result"])
@@ -195,34 +203,20 @@ def test_route_failure_after_send_preserves_attempt_without_resending(file_retur
     assert len(replies) == prior_replies + 1 and len(uploads) == 1
 
 
-def test_snapshot_is_returned_once_and_restart_only_reads_the_saved_message(file_return):
-    sender, session, turn, route, row, provider, transport, replies, workspace, raw, publish, uploads, downloads, state = file_return
-    assert publish()["ok"]
-    (workspace / "result-fixture.bin").write_bytes(b"later workspace edit")
-    state["download_available"] = False
-    store = transport.core.controller.store
-    drain(sender.root, sender.server.registry_path, store, sender)
-    assert len(replies) == 1 and uploads == [raw]
-    saved = _root(sender.root) / "replies" / route["request_id"] / "conclusion.delivery.json"
-    assert json.loads(saved.read_text())["status"] == "verification_required"
-    state["download_available"] = True
-    drain(sender.root, sender.server.registry_path, store, sender)
-    assert reply_status(sender.root, {"request_id": route["request_id"]})[0]["status"] == "delivered"
-    assert len(replies) == 1 and uploads == [raw] and len(downloads) == 2
-    assert drain(sender.root, sender.server.registry_path, store, sender) == 0
-    with pytest.raises(ValueError, match="conflicting replacement"):
-        publish()
-
-
-def test_wrong_download_is_not_file_delivery_and_cannot_trigger_a_resend(file_return):
-    sender, _, _, route, _, _, transport, replies, _, _, publish, uploads, _, state = file_return
+def test_wrong_download_is_not_file_delivery_and_cannot_trigger_a_resend(file_return, completion_feedback):
+    sender, _, _, route, _, _, transport, replies, _, raw, publish, uploads, downloads, state = file_return
     publish()
-    state["wrong_bytes"] = True
     store = transport.core.controller.store
+    state["wrong_bytes"] = raw[:-1]
     drain(sender.root, sender.server.registry_path, store, sender)
+    assert len(downloads) == 1
+    assert reply_status(sender.root, route)[0]["status"] == "verification_required"
+    # A length check alone must not validate a different file on retry.
+    state["wrong_bytes"] = raw[:-1] + bytes([raw[-1] ^ 1])
     drain(sender.root, sender.server.registry_path, store, sender)
-    assert reply_status(sender.root, {"request_id": route["request_id"]})[0]["status"] == "explicit_unverified"
-    assert len(replies) == len(uploads) == 1
+    assert len(downloads) == 2 and not completion_feedback
+    assert reply_status(sender.root, route)[0]["status"] == "explicit_unverified"
+    assert len(replies) == 1 and uploads == [raw]
 
 
 def test_file_intake_rejects_escape_symlink_special_files_and_revoked_return(file_return, tmp_path):
