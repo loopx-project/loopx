@@ -1,6 +1,7 @@
 /** Provider-neutral recovery evidence. State equality alone cannot prove that
  * historical decisions, no-change receipts, or receipt lookup survived. */
-import {readAuthorityReceipts, type AuthorityStore, type AuthorityStoreCommittedTransaction} from "./authority_store.ts";
+import {readAuthorityReceipts, type AuthorityStore, type AuthorityStoreCommittedTransaction,
+  type AuthorityStoreHead} from "./authority_store.ts";
 import {canonicalAuthoritySha256} from "./authority_store_codec.ts";
 import {withVerifiedAuthorityArchive, type VerifiedAuthorityArchive} from "./authority_archive_read.ts";
 
@@ -124,8 +125,13 @@ export async function auditAuthorityArchive(path: string, target: AuthorityStore
         (final.cursor === head.cursor && final.provider_revision !== head.provider_revision)) {
       return {...base, status: "mismatch", reason_code: "archive_target_lineage_changed"};
     }
-    if (scope === "exact" && (final.cursor !== head.cursor || final.provider_revision !== proof.provider_revision ||
-        canonicalAuthoritySha256(final.head) !== archive.summary.projection_sha256)) {
+    // Only a strictly newer head can fall outside the verified prefix. At its
+    // end, both reads must agree with the target journal and receipt index.
+    const coversPrefix = (observed: AuthorityStoreHead) => observed.cursor === proof.compared_commits
+      ? observed.provider_revision === proof.provider_revision &&
+        canonicalAuthoritySha256(observed.head) === proof.projection_sha256
+      : scope === "retained_prefix" && BigInt(observed.cursor) > BigInt(proof.compared_commits);
+    if (!coversPrefix(head) || !coversPrefix(final)) {
       return {...base, status: "mismatch", reason_code: "archive_target_changed"};
     }
     return {...base, status: "matched", compared_commits: proof.compared_commits,
