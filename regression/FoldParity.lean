@@ -196,4 +196,52 @@ theorem successorDigestPreservesPredecessor (foldedTodo reqTodo : Nat) (sameDige
     admitReplay true foldedTodo reqTodo true sameDigest false true = true := by
   simp [admitReplay, distinct]
 
+-- A valid observation includes digest verification. Only a heal effect writes a mirror.
+inductive StoreObs where
+  | absent | corrupt | valid (digest : Nat)
+  deriving DecidableEq
+
+inductive StoreEffect where
+  | empty | conflict | agree | healFile | healSqlite
+  deriving DecidableEq
+
+def reconcile (file sql : StoreObs) : StoreEffect :=
+  match file, sql with
+  | .corrupt, _ | _, .corrupt => .conflict
+  | .absent, .absent => .empty
+  | .absent, .valid _ => .healFile
+  | .valid _, .absent => .healSqlite
+  | .valid a, .valid b => if a = b then .agree else .conflict
+
+def admitFoldStore (file sql : StoreObs) (sameEpoch receiptIntact : Bool) : Bool :=
+  match reconcile file sql with
+  | .empty | .conflict => false
+  | _ => sameEpoch && receiptIntact
+
+theorem storeConflict (f s : StoreObs) (e r : Bool)
+    (bad : f = .corrupt ∨ s = .corrupt ∨
+      ∃ a b, f = .valid a ∧ s = .valid b ∧ a ≠ b) :
+    reconcile f s = .conflict ∧ admitFoldStore f s e r = false := by
+  rcases bad with rfl | rfl | ⟨a, b, rfl, rfl, h⟩
+  · simp [admitFoldStore, reconcile]
+  · cases f <;> simp [admitFoldStore, reconcile]
+  · simp [admitFoldStore, reconcile, h]
+
+theorem storeAdmission (f s : StoreObs) (e r : Bool) :
+    admitFoldStore f s e r = true ↔ e ∧ r ∧
+      ∃ d, (f = .valid d ∧ s = .valid d) ∨
+           (f = .absent ∧ s = .valid d) ∨ (f = .valid d ∧ s = .absent) := by
+  cases f <;> cases s <;> simp [admitFoldStore, reconcile]
+  rename_i a b
+  by_cases h : a = b <;> simp [h, Ne.symm]
+
+theorem staleStore (f s : StoreObs) (e r : Bool) (bad : e = false ∨ r = false) :
+    admitFoldStore f s e r = false := by
+  rcases bad with rfl | rfl <;> simp [← Bool.not_eq_true, storeAdmission]
+
+example : reconcile .corrupt (.valid 1) = .conflict := by decide
+example : admitFoldStore (.valid 1) (.valid 2) true true = false := by decide
+example : admitFoldStore (.valid 1) (.valid 1) false true = false := by decide
+example : admitFoldStore .absent (.valid 1) true false = false := by decide
+
 end FoldParity

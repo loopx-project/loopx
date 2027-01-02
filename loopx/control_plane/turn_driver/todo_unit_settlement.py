@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 
 from ...file_lock import exclusive_file_lock
 from ..quota.turn_envelope import (
@@ -27,6 +28,7 @@ from .epoch_prefetch import (
     _PROMPT_GATE_STABILIZATION_MAX_ITERATIONS,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
+    read_verified_prefetch_source,
 )
 from .host_input import (
     HostInputRenderer,
@@ -77,7 +79,7 @@ def _sha256_text(text: str) -> str:
 
 
 def _stable_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -214,30 +216,50 @@ def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, o
             raise
 
 
+def _store_present(path: Path) -> bool:
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(entry.st_mode) or not entry.st_size:
+        raise ValueError("invalid fold store")
+    return True
+
+
+def _read_sqlite_fold_row(path: Path, scope_key: str) -> tuple[str, str] | None:
+    if not _store_present(path):
+        return None
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+        # The shared prefetch database can predate the first fold.
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='semantic_unit_fold_records'").fetchone():
+            return None
+        row = conn.execute(
+            "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
+            (scope_key,),
+        ).fetchone()
+        return (row[0], row[1]) if row is not None else None
+
+
 def _read_store_state(file_path: Path, sqlite_path: Path, scope_key: str) -> tuple[dict[str, object], bool]:
-    """Read File & SQLite semantic-unit state; fail closed on conflicting digests."""
-    file_state: dict[str, object] | None = None
-    if file_path.exists():
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
-        if isinstance(raw, Mapping):
-            file_state = _as_dict(raw)
-    sqlite_state: dict[str, object] | None = None
-    if sqlite_path.exists():
-        with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
-            _ensure_sqlite_table(conn)
-            row = conn.execute(
-                "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
-                (scope_key,),
-            ).fetchone()
-        if row is not None:
-            parsed = json.loads(row[0])
-            if isinstance(parsed, Mapping) and _sha256_text(_stable_json(parsed)) == row[1]:
-                sqlite_state = _as_dict(parsed)
-            else:
+    """Observe both mirrors without initializing or repairing an unreadable store."""
+    file_state = sqlite_state = None
+    try:
+        if _store_present(file_path):
+            file_state = json.loads(file_path.read_text(encoding="utf-8"))
+            if not isinstance(file_state, dict):
                 return {}, True
+            file_digest = _sha256_text(_stable_json(file_state))
+        row = _read_sqlite_fold_row(sqlite_path, scope_key)
+        if row is not None:
+            sqlite_state = json.loads(row[0])
+            if not isinstance(sqlite_state, dict) or _sha256_text(_stable_json(sqlite_state)) != row[1]:
+                return {}, True
+            if file_state is not None and file_digest != row[1]:
+                return {}, True
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+        return {}, True
+
     if file_state is not None and sqlite_state is not None:
-        if _sha256_text(_stable_json(file_state)) != _sha256_text(_stable_json(sqlite_state)):
-            return {}, True
         return file_state, False
     if file_state is not None:
         _write_sqlite_state(sqlite_path, scope_key, file_state)
@@ -302,6 +324,15 @@ class NativeFoldRequest(dict[str, object]):
         self.record_projection = record_projection
 
 
+def _fold_basis_conflict(fold: Mapping[str, object], context_epoch: str) -> str | None:
+    receipt = _as_dict(fold.get("receipt_mu"))
+    if fold.get("context_epoch") != context_epoch or receipt.get("context_epoch") != context_epoch:
+        return "context_epoch_mismatch"
+    if read_verified_prefetch_source(receipt.get("source_ref")) is None:
+        return "source_digest_mismatch"
+    return None
+
+
 def _native_source_matches(
     fold: Mapping[str, object], goal_state_root: Path, goal_id: str, agent_id: str,
 ) -> bool:
@@ -317,8 +348,8 @@ def _native_source_matches(
     try:
         if directory.parent.is_symlink() or directory.is_symlink() or path.is_symlink() or not path.is_file():
             return False
-        raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != source.get("sha256"):
+        raw = read_verified_prefetch_source(source)
+        if raw is None:
             return False
         record = _as_dict(json.loads(raw))
         key = str(record.get("turn_key") or "")
@@ -332,12 +363,14 @@ def _native_source_matches(
         return False
     completion = _as_dict(_as_dict(settled.get("writeback")).get("completion"))
     proof = _as_dict(settled.get("native_revert_anchor"))
+    epoch = _as_dict(settled.get("semantic_unit_anchor")).get("context_epoch")
     bounds = _as_dict(fold.get("reclaim_bounds"))
     return (
         record.get("goal_id") == goal_id == settled.get("goal_id") and record.get("agent_id") == agent_id
         and record.get("todo_id") == fold.get("todo_id") == completion.get("todo_id") == receipt.get("todo_id")
         and record.get("turn_instance_id") == fold.get("turn_instance_id") == receipt.get("turn_instance_id")
         and record.get("completion_receipt_id") == receipt.get("completion_receipt_id")
+        and epoch is not None and epoch == fold.get("context_epoch") == receipt.get("context_epoch")
         and settled.get("turn_key") == key and settled.get("status") in {"committed", "scheduler_action_required"}
         and settled.get("result_kind") == "validated_completion"
         and _as_dict(settled.get("writeback")).get("ok") is True
@@ -414,6 +447,8 @@ def _apply_fold_to_next_request(
     decision = projection.get("decision")
     if decision == "keep_raw":
         fold_payload = _as_dict(projection.get("fold_payload"))
+        if conflict_reason and host_id == "codex-app-server":
+            fold_payload["history_erasure_mode"] = "retain_native_keep_raw"
         return fold_payload, {**dict(request), "semantic_unit_fold": fold_payload}
 
     projected_fold = _as_dict(projection.get("projected_fold"))
@@ -546,6 +581,8 @@ def prepare_turn_semantic_unit_context(
         host_input_renderer=host_renderer_opt,
     )
     updated_request = dict(request)
+    # Only a projection verified for this launch can supply a fold on the wire.
+    updated_request.pop("semantic_unit_fold", None)
     for field in ("parent_prefix", "exploratory_context"):
         if field not in updated_request:
             if field in fold_cfg:
@@ -556,19 +593,20 @@ def prepare_turn_semantic_unit_context(
 
     with exclusive_file_lock(file_path, operation="semantic_unit_prepare"):
         state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
-        if store_conflict and conflict_reason is None:
+        stored = _as_dict(state.get("latest_committed_fold"))
+        prior = _as_dict(_as_dict(existing_journal).get("semantic_unit_fold"))
+        latest_fold = prior or stored
+        if store_conflict:
             conflict_reason = "store_digest_conflict"
-        existing_fold = (
-            _as_dict(existing_journal.get("semantic_unit_fold"))
-            if isinstance(existing_journal, Mapping) and isinstance(existing_journal.get("semantic_unit_fold"), Mapping)
-            else None
-        )
-        latest_fold = existing_fold or (
-            _as_dict(state.get("latest_committed_fold"))
-            if isinstance(state.get("latest_committed_fold"), Mapping)
-            else None
-        )
-        if latest_fold is not None and (not todo_id or str(latest_fold.get("todo_id") or "") != todo_id):
+        elif latest_fold.get("operator") == "FoldToReceipt":
+            conflict_reason = conflict_reason or _fold_basis_conflict(latest_fold, context_epoch)
+            # A retry journal alone cannot establish the current accepted summary.
+            if prior and not conflict_reason and (
+                prior.get("receipt_mu") != stored.get("receipt_mu")
+                or prior.get("receipt_sha256") != stored.get("receipt_sha256")
+            ):
+                conflict_reason = "store_digest_conflict"
+        if store_conflict or (latest_fold and (conflict_reason or latest_fold.get("todo_id") != todo_id)):
             projected_fold, updated_request = _apply_fold_to_next_request(
                 plan=plan,
                 request=updated_request,
@@ -695,6 +733,9 @@ def commit_turn_semantic_unit_fold_after_settlement(
     goal_state_root = journal_path.parent.parent
     file_path, sqlite_path = _store_paths(goal_state_root, scope_key)
 
+    journal_anchor = _as_dict(journal.get("semantic_unit_anchor"))
+    if journal_anchor and journal_anchor.get("context_epoch") != context_epoch:
+        return None
     with exclusive_file_lock(file_path, operation="semantic_unit_settle"):
         state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
         if store_conflict:
@@ -709,6 +750,8 @@ def commit_turn_semantic_unit_fold_after_settlement(
         )
         cached_fold = folds_map.get(replay_key)
         had_cached_replay = isinstance(cached_fold, Mapping)
+        if isinstance(cached_fold, Mapping) and _fold_basis_conflict(cached_fold, context_epoch):
+            return None
         anchor = (
             _as_dict(anchors_map.get(todo_id))
             if isinstance(anchors_map.get(todo_id), Mapping)
@@ -736,6 +779,8 @@ def commit_turn_semantic_unit_fold_after_settlement(
         ):
             return {**_as_dict(cached_fold), "replayed": True, "executed": False}
 
+        if anchor is None and not had_cached_replay:
+            return None
         explicit_source = fold_cfg.get("source_ref")
         source_ref = (
             {str(k): str(v) for k, v in explicit_source.items()}

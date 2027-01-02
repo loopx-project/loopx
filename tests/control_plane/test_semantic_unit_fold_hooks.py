@@ -3749,7 +3749,7 @@ def test_turn_journal_persists_host_capabilities_erasure_mode_and_fallback_reaso
 
 @pytest.mark.parametrize("effect", [
     "ack", "lost_ack", "stale", "steered", "other_thread", "rpc_rejected", "below", "unknown",
-    "missing_receipt", "substituted_receipt", "receipt_link", "foreign_source", "stale_proof",
+    "missing_receipt", "substituted_receipt", "receipt_link", "foreign_source", "stale_proof", "stale_epoch",
 ])
 def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: str) -> None:
     """The ordinary journal and projection must deliver an attested, single-turn native suffix."""
@@ -3860,11 +3860,14 @@ def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: 
         path.write_text("{}")
     if effect == "receipt_link":
         path.symlink_to(path.rename(tmp_path / "indirect.json"))
-    if effect == "stale_proof":
+    if effect in {"stale_proof", "stale_epoch"}:
         old_key = json.loads(path.read_text())["turn_key"]
         old = turn_journal_path(runtime, goal_id=goal_id, turn_key=old_key)
         old_journal = json.loads(old.read_text())
-        old_journal.pop("native_revert_anchor")
+        if effect == "stale_epoch":
+            old_journal["semantic_unit_anchor"]["context_epoch"] = "replaced"
+        else:
+            old_journal.pop("native_revert_anchor")
         old.write_text(json.dumps(old_journal))
     if effect == "stale":
         native.history.insert(0, "later-user-work")
@@ -3935,3 +3938,174 @@ def test_next_fold_carries_pending_obligations_from_delivered_receipt(tmp_path: 
             assert fold["preserved_open_obligations"] == [f"pending-check-{n}" for n in range(index + 1)]
             assert fold["preserved_failure_facts"] == [f"failure-{n}" for n in range(index + 1)]
         trace = [trace[-1]]
+
+
+def _perturb_fold_stores(file: Path, db: Path, file_case: str, sql_case: str) -> None:
+    from contextlib import closing
+    import hashlib
+    import sqlite3
+
+    if file_case == "absent":
+        file.unlink()
+    elif file_case == "corrupt":
+        file.write_bytes(b"[]")
+    elif file_case == "invalid":
+        file.write_bytes(b"{")
+    elif file_case == "different":
+        file.write_text(json.dumps({**json.loads(file.read_bytes()), "anchors": {"extra": {}}}))
+    if sql_case == "database":
+        db.write_bytes(b"not a database")
+    elif sql_case != "valid":
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            if sql_case == "absent":
+                conn.execute("DELETE FROM semantic_unit_fold_records")
+            elif sql_case == "digest":
+                conn.execute("UPDATE semantic_unit_fold_records SET state_sha256 = 'wrong'")
+            else:
+                value = "{" if sql_case == "corrupt" else "null"
+                conn.execute("UPDATE semantic_unit_fold_records SET state_json=?, state_sha256=?",
+                             (value, hashlib.sha256(value.encode()).hexdigest()))
+
+
+def _observe_fold_stores(root: Path, file_case: str, sql_case: str, basis: str = "intact") -> tuple[str, bool]:
+    """Settle one real turn, perturb the observations, then reopen both mirrors and the source."""
+    from contextlib import closing
+    import hashlib
+    import sqlite3
+    from loopx.control_plane.turn_driver import todo_unit_settlement as folds
+
+    text = "long exploratory output " * 1000
+    request = {"parent_prefix": "policy", "exploratory_context": [{"todo_id": "first", "output": text}]}
+    session = {"action": "start_new", "context_epoch": "epoch-1"}
+    args = dict(
+        plan={"session": session, "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]}},
+        goal_id="goal", agent_id="worker", journal_path=root / "turns" / "one.json",
+        turn_key="one", settlement_lineage={"todo_id": "first"},
+        options={"host": "dsh", "host_input_renderer": json.dumps, "semantic_unit_fold": {
+            "enabled": True, "baseline_text": text, "surface_op": "replace",
+        }},
+    )
+    meta, prepared = folds.prepare_turn_semantic_unit_context(
+        **args, request=request, existing_journal=None, needs_host=True,
+    )
+    journal = {**meta, "request": prepared, "writeback": {"ok": True, "completion": {"event_id": "done"}}}
+
+    def commit():
+        return folds.commit_turn_semantic_unit_fold_after_settlement(
+            **args, settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+            result={"result_kind": "validated_completion", "summary": "verified"}, journal=journal,
+        )
+
+    fold = commit()
+    assert fold["operator"] == "FoldToReceipt" and fold["replayed"] is False
+    scope = "turn_driver:goal:worker:epoch-1"
+    file, db = folds._store_paths(root, scope)
+    receipt = root / "semantic_unit_fold" / "receipts" / (hashlib.sha256(b"one").hexdigest() + ".json")
+
+    def reopen():
+        state = json.loads(file.read_bytes())
+        assert state["scope_key"] == scope and state["latest_committed_fold"] == fold
+        assert state["folds"] == {"first:one:done:epoch-1": fold}
+        encoded = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT scope_key,state_json,state_sha256 FROM semantic_unit_fold_records").fetchall() == [
+                (scope, encoded, hashlib.sha256(encoded.encode()).hexdigest()),
+            ]
+        assert list(receipt.parent.glob("*.json")) == [receipt]
+        raw = receipt.read_bytes()
+        assert fold["receipt_mu"]["source_ref"] == {"path": str(receipt), "sha256": hashlib.sha256(raw).hexdigest()}
+        assert json.loads(raw) == {
+            "goal_id": "goal", "agent_id": "worker", "todo_id": "first", "turn_instance_id": "one",
+            "turn_key": "one", "completion_receipt_id": "done", "summary": "verified",
+            "work_evidence": None, "validation_evidence": None,
+        }
+
+    reopen()
+    _perturb_fold_stores(file, db, file_case, sql_case)
+    if basis == "epoch":
+        session["context_epoch"] = "epoch-2"
+    elif basis == "missing":
+        receipt.unlink()
+    elif basis == "tampered":
+        receipt.write_bytes(b"{}")
+
+    def snapshot():
+        return {p: p.read_bytes() for p in [db, *file.parent.rglob("*.json")] if p.exists()}
+
+    before = snapshot()
+    empty = file_case == sql_case == "absent"
+    conflict = file_case not in ("valid", "absent") or sql_case not in ("valid", "absent")
+    next_args = {**args, "turn_key": "two", "settlement_lineage": {"todo_id": "second"}}
+    meta, delivered = folds.prepare_turn_semantic_unit_context(
+        **next_args, request={**request, "semantic_unit_fold": fold} if empty else request,
+        existing_journal={"semantic_unit_fold": fold} if basis == "epoch" else None,
+        needs_host=conflict or basis != "intact",
+    )
+    projected = delivered.get("semantic_unit_fold", {})
+    admitted = projected.get("operator") == "FoldToReceipt"
+    if empty:
+        assert meta is None and delivered == request and snapshot() == before
+        _, retry = folds.prepare_turn_semantic_unit_context(
+            **next_args, request=request, existing_journal={"semantic_unit_fold": fold}, needs_host=True,
+        )
+        assert retry["semantic_unit_fold"]["operator"] == "KeepRaw"
+        assert commit() is None and snapshot() == before
+        return "empty", admitted
+    if conflict or basis != "intact":
+        reason = "store_digest_conflict" if conflict else (
+            "context_epoch_mismatch" if basis == "epoch" else "source_digest_mismatch"
+        )
+        assert meta == {"semantic_unit_fold": projected}
+        assert projected["operator"] == "KeepRaw" and projected["fallback_reason"] == reason
+        assert projected.get("reclaim_bounds") is None
+        assert delivered["exploratory_context"] == request["exploratory_context"]
+        if conflict:
+            assert folds._read_store_state(file, db, scope) == ({}, True)
+        assert snapshot() == before
+        assert commit() is None and snapshot() == before
+        return "conflict" if conflict else "agree", admitted
+    assert admitted and projected["receipt_mu"] == fold["receipt_mu"]
+    assert delivered["exploratory_context"][0]["replaced_by_semantic_unit_fold"] is True
+    reopen()
+    assert commit() == {**fold, "replayed": True, "executed": False}
+    reopen()
+    if file_case == "absent":
+        assert db.read_bytes() == before[db]
+        return "healFile", admitted
+    if sql_case == "absent":
+        assert file.read_bytes() == before[file]
+        return "healSqlite", admitted
+    assert snapshot() == before
+    return "agree", admitted
+
+
+def test_fold_store_observations_match_lean(tmp_path: Path) -> None:
+    import itertools
+    import shutil
+
+    labels = {"absent": ".absent", "corrupt": ".corrupt", "valid": "(.valid 1)", "different": "(.valid 2)"}
+    checks = []
+    for file, sql in [*itertools.product(("absent", "corrupt", "valid"), repeat=2), ("different", "valid")]:
+        effect, admitted = _observe_fold_stores(tmp_path / f"{file}-{sql}", file, sql)
+        pair = f"{labels[file]} {labels[sql]}"
+        checks.extend([
+            f"example : reconcile {pair} = .{effect} := by decide",
+            f"example : admitFoldStore {pair} true true = {str(admitted).lower()} := by decide",
+        ])
+    if shutil.which("lean"):
+        model = (Path(__file__).resolve().parents[2] / "regression" / "FoldParity.lean").read_text()
+        cmd = ["lean", "-DwarningAsError=true", "--stdin"]
+        source = "\n".join([model, "open FoldParity", *checks])
+        subprocess.run(cmd, input=source, check=True, text=True, timeout=60)
+        wrong = "example : admitFoldStore .corrupt (.valid 1) true true = true := by decide"
+        rejected = subprocess.run(cmd, input=source + "\n" + wrong, text=True, capture_output=True, timeout=60)
+        assert rejected.returncode == 1 and "is false" in rejected.stdout
+
+
+@pytest.mark.parametrize("file,sql,basis", [
+    ("invalid", "valid", "intact"), ("valid", "null", "intact"),
+    ("valid", "digest", "intact"), ("valid", "database", "intact"),
+    ("valid", "valid", "epoch"), ("valid", "valid", "tampered"), ("valid", "valid", "missing"),
+])
+def test_fold_store_rejects_invalid_basis(tmp_path: Path, file: str, sql: str, basis: str) -> None:
+    assert not _observe_fold_stores(tmp_path, file, sql, basis)[1]
