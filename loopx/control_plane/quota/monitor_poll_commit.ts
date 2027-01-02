@@ -161,6 +161,7 @@ interface MonitorIndexScanResult {
   prefixDigestAtCheckBytes: string | null;
   hasher: Hash | null;
   matchedRecord: JsonObject | null;
+  matchCount: number;
   parseError: unknown;
 }
 
@@ -180,6 +181,7 @@ async function scanMonitorIndex(
         prefixDigestAtCheckBytes: null,
         hasher: null,
         matchedRecord: null,
+        matchCount: 0,
         parseError: null,
       };
     }
@@ -189,6 +191,7 @@ async function scanMonitorIndex(
   const hasher = createHash("sha256");
   const chunkBuf = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
   let matchedRecord: JsonObject | null = null;
+  let matchCount = 0;
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
@@ -227,6 +230,7 @@ async function scanMonitorIndex(
       throw error;
     }
     if (jsonObject(record.quota_monitor_poll_commit)?.effect_id === options.effectId) {
+      matchCount += 1;
       matchedRecord = record;
     }
   };
@@ -293,6 +297,7 @@ async function scanMonitorIndex(
     prefixDigestAtCheckBytes,
     hasher,
     matchedRecord,
+    matchCount,
     parseError,
   };
 }
@@ -454,20 +459,11 @@ async function ensureContentArtifacts(receipt: DurableMonitorReceipt): Promise<b
   return jsonRepaired || markdownRepaired;
 }
 
-async function ensureIndexArtifact(
+async function ensureArtifacts(
   receipt: DurableMonitorReceipt,
-  contentRepaired: boolean,
   runsDir: string,
-  freshAppend?: FreshMonitorAppendState,
 ): Promise<{ repaired: boolean; indexDigest: string | null }> {
-  if (freshAppend !== undefined) {
-    await appendJsonLine(receipt.index_path, receipt.index_record);
-    return {
-      repaired: true,
-      indexDigest: appendedMonitorIndexDigest(freshAppend, receipt.index_record),
-    };
-  }
-  let repaired = contentRepaired;
+  let tailRepaired = false;
   let scan: MonitorIndexScanResult;
   try {
     scan = await scanMonitorIndex(receipt.index_path, { effectId: receipt.effect_id });
@@ -480,9 +476,14 @@ async function ensureIndexArtifact(
       })
       : null;
     if (recovered === null) throw error;
+    await ensureContentArtifacts(receipt);
     await atomicWriteText(receipt.index_path, recovered);
     scan = await scanMonitorIndex(receipt.index_path, { effectId: receipt.effect_id });
-    repaired = true;
+    tailRepaired = true;
+  }
+  // A matching last row cannot clear an earlier claim for this effect.
+  if (scan.matchCount > 1) {
+    throw new EffectRuntimeRequestError("quota monitor-poll index has duplicate effect claims", "artifact_conflict");
   }
   const match = scan.matchedRecord;
   if (match) {
@@ -494,23 +495,18 @@ async function ensureIndexArtifact(
     if (pythonJson(aligned) !== pythonJson(receipt.index_record)) {
       throw new EffectRuntimeRequestError("quota monitor-poll index record conflicts with its transaction receipt", "artifact_conflict");
     }
+    const repaired = tailRepaired || await ensureContentArtifacts(receipt);
     return { repaired, indexDigest: scan.indexDigest };
   }
   if (scan.byteLength !== receipt.expected_index_bytes || scan.indexDigest !== receipt.expected_index_digest) {
     throw new EffectRuntimeRequestError("quota monitor-poll index history conflicts with its transaction receipt", "artifact_conflict");
   }
+  await ensureContentArtifacts(receipt);
   await appendJsonLine(receipt.index_path, receipt.index_record);
   return {
     repaired: true,
     indexDigest: appendedMonitorIndexDigest(scan, receipt.index_record),
   };
-}
-
-async function ensureArtifacts(
-  receipt: DurableMonitorReceipt,
-  runsDir: string,
-): Promise<{ repaired: boolean; indexDigest: string | null }> {
-  return await ensureIndexArtifact(receipt, await ensureContentArtifacts(receipt), runsDir);
 }
 
 function effectConflict(
@@ -777,16 +773,16 @@ async function evaluateQuotaMonitorPollRequest(
       markdown: monitorMarkdown(record),
       payload,
     } satisfies DurableMonitorReceipt;
-    const [, contentRepaired] = await Promise.all([atomicWriteJson(receiptPath, prepared), ensureContentArtifacts(prepared)]);
+    await Promise.all([atomicWriteJson(receiptPath, prepared), ensureContentArtifacts(prepared)]);
     // The conservative prepared receipt is the durable write-ahead recovery
     // authority; the public index remains the commit proof. Keeping the WAL in
     // that state avoids a second full-receipt fsync without ever publishing a
     // committed receipt before the index append succeeds.
-    const ensured = await ensureIndexArtifact(prepared, contentRepaired, runsDir, scan);
+    await appendJsonLine(indexPath, indexRecord);
     return monitorResult(
       effectiveRequest, fingerprint, "written", record, payload,
       "quota monitor-poll transaction committed by TypeScript",
-      ensured.indexDigest, null, indexRecord,
+      appendedMonitorIndexDigest(scan, indexRecord), null, indexRecord,
     );
   };
   return indexLockHeld ? await commit() : await withFileMutationLock(indexPath, commit);
