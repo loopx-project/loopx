@@ -86,8 +86,12 @@ def _pending_goal_contract(original):
     # A valid source commitment does not fulfill the pending narrative read.
     goal["content"] = {key: value for key, value in goal["content"].items()
                        if key in {"state_file", "revision"}}
-    agent["required_reads"] = [*agent.get("required_reads", []),
-                               {key: value for key, value in goal.items() if key != "content"}]
+    # A delivered Goal has no command. Rebuild its pending read from
+    # the file bound to this capture.
+    agent["required_reads"] = [*agent.get("required_reads", []), {
+        "source": "goal_state", "ordering": goal["ordering"],
+        "command": shlex.join(["cat", "--", goal["content"]["state_file"]]),
+    }]
     contract = compose_turn_decision(source)
     return contract, build_turn_envelope(contract)
 
@@ -326,7 +330,7 @@ def test_generic_dispatch_checks_complete_goal_before_host(
             decision_capture_payload=contract if capture else None, require_decision_capture=capture)
 
     if mode == "pending_goal":
-        with pytest.raises(RuntimeError, match="Goal"):
+        with pytest.raises(RuntimeError, match="Complete Goal source is required"):
             execute()
         assert calls == [] and not marker.exists()
     else:
