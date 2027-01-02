@@ -260,3 +260,77 @@ def test_inspect_with_omitted_optional_flags_preserves_default_behavior(
     assert payload["ok"] is True
     assert payload["goal_id"] is None
     assert payload["source_evidence"] == "diff_only"
+
+
+_REPARSE_SHADOW_HELPER = """\
+def _is_reparse_point(path: Path) -> bool:
+    info = path.lstat()
+    if getattr(info, "st_file_attributes", 0) & 0x400:
+        return True
+    if path.is_symlink():
+        return False
+    if not path.exists():
+        return True
+    return False
+"""
+
+
+def test_shadow_duplicate_kernels_is_default_off_and_opt_in_reads_workspace_sources(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init")
+    git("config", "user.name", "Shadow Fixture")
+    git("config", "user.email", "shadow@example.invalid")
+    (repo / "service.py").write_text("def existing():\n    return 1\n", encoding="utf-8")
+    git("add", "service.py")
+    git("commit", "-m", "base fixture")
+    (repo / "service.py").write_text(
+        "def existing():\n    return 1\n\n" + _REPARSE_SHADOW_HELPER,
+        encoding="utf-8",
+    )
+    diff_file = tmp_path / "change.diff"
+    diff_file.write_text(git("diff", "--no-color"), encoding="utf-8")
+
+    base_args = [
+        "anti-entropy",
+        "inspect",
+        "--format",
+        "json",
+        "--diff-file",
+        str(diff_file),
+        "--workspace",
+        str(repo),
+    ]
+    default_proc = _run_cli(base_args, cwd=tmp_path)
+    assert default_proc.returncode == 0, default_proc.stderr
+    default_payload = json.loads(default_proc.stdout)
+    assert default_payload["ok"] is True
+    assert default_payload["verdict"] == "passed"
+    assert "shadow_duplicate_kernels" not in default_payload
+
+    opt_in_proc = _run_cli([*base_args, "--shadow-duplicate-kernels"], cwd=tmp_path)
+    assert opt_in_proc.returncode == 0, opt_in_proc.stderr
+    opt_in_payload = json.loads(opt_in_proc.stdout)
+    assert opt_in_payload["ok"] is True
+    assert opt_in_payload["verdict"] == "passed"
+    shadow = opt_in_payload["shadow_duplicate_kernels"]
+    assert (shadow["shadow"], shadow["blocking"], shadow["finding_count"]) == (True, False, 1)
+    finding = shadow["findings"][0]
+    assert (finding["kind"], finding["path"], finding["symbol"]) == (
+        "canonical_kernel",
+        "service.py",
+        "_is_reparse_point",
+    )
+    assert finding["canonical_kernel"] == "windows-reparse-0x400"
+    assert finding["line"] == 4

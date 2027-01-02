@@ -19,11 +19,14 @@ cover the protocol and the real callable entry points.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .agent_tool import anti_entropy_inspect
 from .contract import AntiEntropyFinding, RetirementBasis
+from .duplicate_kernel import KernelSpec
+from .loopx_duplicate_kernel_config import LOOPX_CANONICAL_KERNELS
 from .oracles import normalize_repo_path
 
 _INSPECT_CLI_ROUTE = (
@@ -78,6 +81,14 @@ ANTI_ENTROPY_INSPECT_TOOL_DESCRIPTOR: dict[str, Any] = {
                 ),
             },
             "goal_id": {"type": "string", "description": "Associated LoopX goal identifier."},
+            "shadow_duplicate_kernels": {
+                "type": "boolean",
+                "description": (
+                    "Opt in to advisory shadow duplicate-kernel findings from "
+                    "the diff and bound workspace sources; default false and "
+                    "never blocking."
+                ),
+            },
         },
     },
     "cli_route": _INSPECT_CLI_ROUTE,
@@ -156,6 +167,8 @@ def run_anti_entropy_feedback_cycle(
     basis: RetirementBasis | Mapping[str, Any] | None = None,
     goal_id: str | None = None,
     workspace: str | Path | None = None,
+    shadow_duplicate_kernels: bool = False,
+    canonical_kernels: Sequence[KernelSpec] = LOOPX_CANONICAL_KERNELS,
 ) -> dict[str, Any]:
     """Run one inspect round and classify its outcome as actionable feedback.
 
@@ -172,6 +185,8 @@ def run_anti_entropy_feedback_cycle(
         ),
         goal_id=goal_id,
         workspace=workspace,
+        shadow_duplicate_kernels=shadow_duplicate_kernels,
+        canonical_kernels=canonical_kernels,
     )
     receipt = result.get("receipt", {})
     findings = receipt.get("findings", [])
@@ -237,7 +252,7 @@ def run_anti_entropy_feedback_cycle(
         and all_targets_retired
     )
 
-    return {
+    payload: dict[str, Any] = {
         "ok": True,
         "goal_id": goal_id,
         "verdict": verdict,
@@ -250,3 +265,6 @@ def run_anti_entropy_feedback_cycle(
         "inspect_cli_route": _INSPECT_CLI_ROUTE,
         "receipt": receipt,
     }
+    if "shadow_duplicate_kernels" in result:
+        payload["shadow_duplicate_kernels"] = result["shadow_duplicate_kernels"]
+    return payload
