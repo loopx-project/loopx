@@ -145,7 +145,7 @@ export function isManagedRestartInterruptedTurn(turn: JsonObject, slot: ManagedA
     && (
       (turn.status === "failed" && turn.error_code === "server_restarted")
       || (turn.status === "failed" && turn.error_code === "execution_worker_exited"
-        && slot.kind === "advancement_bound" && slot.is_primary && journal === "present")
+        && slot.kind === "advancement_bound" && journal === "present")
       || (turn.status === "interrupted" && turn.error_code == null)
     );
 }

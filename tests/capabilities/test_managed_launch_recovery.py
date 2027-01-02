@@ -22,8 +22,8 @@ def _start_count(capture):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("attempt_recorded", [False, True])
-def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch, provider, attempt_recorded):
+@pytest.mark.parametrize("recorded_at", [0, 1, None])
+def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch, provider, recorded_at):
     import time
     from types import SimpleNamespace
 
@@ -43,7 +43,7 @@ def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch
 
     def interrupt(path, snapshot, **kwargs):
         if snapshot["host_attempt_count"] == 1:
-            if attempt_recorded:
+            if len(journals) == recorded_at:
                 write(path, snapshot, **kwargs)
             journals.append(path)
             raise Exit
@@ -58,27 +58,29 @@ def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch
     def offer():
         return continuation.advance_idle_session(service, actor)
 
-    with monkeypatch.context() as fault:
-        fault.setattr(runtime, "_run_turn", worker)
-        fault.setattr(executor, "_write_journal", interrupt)
-        tid = offer()["turn_id"]
-        with runtime.lock:
-            done = runtime.turn_done_events.get((sid, tid))
-        assert done is None or done.wait(20)
-    assert idle_for_poll(runtime, store.load_session(sid), {})
-    prior = store.load_turn(sid, tid)
-    assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
-    journal, = journals
-    saved = journal.read_bytes()
-    assert json.loads(saved)["host_attempt_count"] == int(attempt_recorded)
+    def lose_worker():
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_run_turn", worker)
+            fault.setattr(executor, "_write_journal", interrupt)
+            tid = offer()["turn_id"]
+            with runtime.lock:
+                done = runtime.turn_done_events.get((sid, tid))
+            assert done is None or done.wait(20)
+        assert idle_for_poll(runtime, store.load_session(sid), {})
+        prior = store.load_turn(sid, tid)
+        assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
+        return prior
+
+    prior = lose_worker()
     assert offer() is None
-    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+    now = time.time_ns() + 3_600_000_000_000
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: now))
     op = prior["client_turn_id"].removeprefix("managed.")
     probe = managed_retry.quota_recovery_probe(service, actor, todo_id=task)
     for change in ({"_managed_source_thread_id": "other"}, {"_automatic_continuation": False},
                    {"execution_dispatch": "committed"}, {"upstream_turn_id": "started"}):
         assert probe(op, op, {**prior, **change}) is None
-    events = store.recovery_events(sid, tid)
+    events = store.recovery_events(sid, prior["turn_id"])
     with monkeypatch.context() as stop:
         stopped = [events[0], {**events[1], "kind": "turn.interrupt_requested"}, events[2]]
         stop.setattr(store, "recovery_events", lambda *args, **kwargs: stopped)
@@ -87,19 +89,35 @@ def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch
         missing.setattr(managed_retry, "_launch_keys", lambda *_: (None, None))
         assert offer() is None
     assert _start_count(capture) == before
-    retry = offer()
-    if attempt_recorded:
-        assert retry is None and _start_count(capture) == before
+    # An exit during recovery has its own journal and advances the same backoff.
+    saved = {}
+    for attempt, (suffix, seconds) in enumerate((("", 60), (".precommit-retry", 120), (".quota-retry.1", 240))):
+        if attempt:
+            prior = lose_worker()
+        assert prior["client_turn_id"] == "managed." + op + suffix
+        path = journals[attempt]
+        saved[path] = path.read_bytes()
+        assert json.loads(saved[path])["host_attempt_count"] == int(attempt == recorded_at)
+        end = datetime.fromisoformat(prior["completed_at"].replace("Z", "+00:00"))
+        due = int(end.timestamp() * 1000) + seconds * 1000
+        now = (due - 1) * 1_000_000
+        assert offer() is None
+        now = due * 1_000_000
+        if attempt == recorded_at:
+            assert offer() is None and _start_count(capture) == before
+            break
     else:
+        retry = offer()
         assert retry and retry["loopx_request"]["todo_id"] == task
-        assert retry["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        assert retry["client_turn_id"] == "managed." + op + ".quota-retry.2"
         result = finish(runtime, retry)["response"]["native_loopx"]
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
         assert _start_count(capture) == before + 1
         following = offer()
-        assert following["client_turn_id"] == prior["client_turn_id"] + ".progress.1"
+        assert following["client_turn_id"] == "managed." + op + ".progress.1"
         assert finish(runtime, following)["status"] == "completed"
-    assert journal.read_bytes() == saved
+    assert all(path.read_bytes() == original for path, original in saved.items())
+
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
