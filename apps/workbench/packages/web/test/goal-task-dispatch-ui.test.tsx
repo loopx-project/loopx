@@ -300,3 +300,64 @@ test('unstarted label appears only after a successful empty session index', asyn
     globalThis.fetch = saved;
   }
 });
+
+const closedSession = {
+  session_id: 'closed-a', goal_id: 'g', channel_id: 'task.a-1', agent_id: 'worker-a',
+  status: 'closed', active_turn_id: null, updated_at: '2026-12-18T00:00:00Z',
+};
+const busySession = {
+  ...closedSession, session_id: 'busy-b', status: 'busy', active_turn_id: 'turn-b', updated_at: '2026-12-18T01:00:00Z',
+};
+const readySession = { ...busySession, session_id: 'ready-b', active_turn_id: null, status: 'ready' };
+const recentlyClosed = { ...closedSession, updated_at: '2026-12-18T02:00:00Z', resumable: false };
+const unrelatedSession = { ...busySession, channel_id: 'task.another-todo', session_id: 'other' };
+
+for (const { name, sessions, expected, label } of [
+  { name: 'a newer active turn alongside old history', sessions: [closedSession, busySession], expected: 'busy-b', label: 'running' },
+  { name: 'an active turn even after history was updated', sessions: [busySession, recentlyClosed], expected: 'busy-b', label: 'running' },
+  { name: 'an active turn before a newer resumable session', sessions: [busySession, { ...readySession, updated_at: recentlyClosed.updated_at, resumable: true }], expected: 'busy-b', label: 'running' },
+  { name: 'an idle resumable session after old history closes', sessions: [{ ...readySession, resumable: true }, recentlyClosed], expected: 'ready-b', label: 'waiting' },
+  { name: 'an older index without resumability metadata', sessions: [readySession, recentlyClosed], expected: 'ready-b', label: 'waiting' },
+  { name: 'explicit resumability rather than a ready label alone', sessions: [{ ...readySession, resumable: true }, { ...recentlyClosed, status: 'ready' }], expected: 'ready-b', label: 'waiting' },
+  { name: 'a confirmed resumable session before a newer legacy ready row', sessions: [{ ...readySession, resumable: true }, { ...readySession, session_id: 'unknown', updated_at: recentlyClosed.updated_at }], expected: 'ready-b', label: 'waiting' },
+  { name: 'a malformed field is not proof of resumability', sessions: [{ ...readySession, resumable: true }, { ...readySession, session_id: 'malformed', updated_at: recentlyClosed.updated_at, resumable: 'false' }], expected: 'ready-b', label: 'waiting' },
+  { name: 'the latest history when no turn is active', sessions: [closedSession, { ...recentlyClosed, session_id: 'last-closed' }], expected: 'last-closed', label: 'failed' },
+  { name: 'two active turns for the same Todo', sessions: [busySession, { ...busySession, session_id: 'busy-c', active_turn_id: 'turn-c' }, closedSession], expected: null, label: 'multipleActive' },
+  { name: 'a turn only on another Todo', sessions: [], expected: null, label: 'unstarted' },
+  { name: 'a session index containing a foreign Goal', sessions: [{ ...busySession, goal_id: 'elsewhere' }], expected: null, label: 'stale' },
+] as const) {
+  test(`Goal task conversation: ${name}`, async () => {
+    const saved = globalThis.fetch;
+    let renderer: ReactTestRenderer | undefined;
+    const opened: TaskSessionOpenTarget[] = [];
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url === '/api/loopx/status.json?goal_id=g') return Response.json(status());
+      if (url === '/api/loopx/api/chat/sessions?goal_id=g') return Response.json({ ok: true, sessions: [unrelatedSession, ...sessions] });
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    try {
+      await act(async () => {
+        renderer = create(React.createElement(GoalTasks, {
+          token: 'tok', goalId: 'g', onOpenTaskSession: target => opened.push(target),
+        }));
+        await tick();
+      });
+      const card = renderer!.root.findByProps({ 'data-task-id': 'a-1' });
+      const buttons = card.findAllByProps({ 'data-task-session': 'a-1' });
+      if (expected) {
+        assert.equal(buttons.length, 1);
+        await act(async () => buttons[0]!.props.onClick());
+        assert.deepEqual(opened, [{
+          goalId: 'g', todoId: 'a-1', sessionId: expected, title: 'Review the existing repair', agentId: 'worker-a',
+        }]);
+      } else {
+        assert.equal(buttons.length, 0, 'no arbitrary conversation shortcut');
+      }
+      assert.ok(textOf(card).includes(t(`loopx.tasks.session.${label}`)));
+    } finally {
+      await act(async () => renderer?.unmount());
+      globalThis.fetch = saved;
+    }
+  });
+}

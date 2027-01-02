@@ -3703,6 +3703,7 @@ export const zh = {
   'loopx.tasks.session.waiting': '独立会话待跟进',
   'loopx.tasks.session.completed': '独立会话已完成',
   'loopx.tasks.session.failed': '独立会话异常',
+  'loopx.tasks.session.multipleActive': '多个独立会话运行中',
   'loopx.tasks.session.stale': '会话状态待更新',
   'loopx.tasks.session.paused': '独立会话已暂停',
   'loopx.tasks.session.unstarted': '独立会话未开工',

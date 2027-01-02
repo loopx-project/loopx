@@ -542,20 +542,42 @@ function taskSessionState(task: Task, session: GoalTaskSession): 'running' | 'wa
   return 'waiting';
 }
 
+type TaskCardSession = GoalTaskSession | 'multiple-active';
+
+function selectTaskCardSessions(sessions: readonly GoalTaskSession[]): Map<string, TaskCardSession> {
+  const byTodo = new Map<string, TaskCardSession>();
+  // Keep the newest within each class. Older indexes can suggest a candidate
+  // by status, but not prove it resumable or break a tie between active turns.
+  const rank = (session: GoalTaskSession) => {
+    if (session.activeTurnId) return 3;
+    if (session.resumable !== undefined) return session.resumable ? 2 : 0;
+    return ['ready', 'busy', 'stale', 'resuming'].includes(session.status ?? '') ? 1 : 0;
+  };
+  for (const session of sessions) {
+    const previous = byTodo.get(session.todoId);
+    if (previous === 'multiple-active') continue;
+    if (previous?.activeTurnId && session.activeTurnId) byTodo.set(session.todoId, 'multiple-active');
+    else if (!previous || rank(session) > rank(previous)) byTodo.set(session.todoId, session);
+  }
+  return byTodo;
+}
+
 interface TaskSessionReadState {
   enabled: boolean;
   loaded: boolean;
   failed: boolean;
 }
 
-function TaskSessionAction({ goalId, task, session, read, onOpen }: {
-  goalId: string;
+function TaskSessionAction({ task, session, read, onOpen }: {
   task: Task;
-  session?: GoalTaskSession | null;
+  session?: TaskCardSession;
   read: TaskSessionReadState;
   onOpen?: (target: TaskSessionOpenTarget) => void;
 }) {
   if (task.role !== 'agent') return null;
+  if (session === 'multiple-active') {
+    return <span className="goal-task-session is-paused">{t(read.failed ? 'loopx.tasks.session.stale' : 'loopx.tasks.session.multipleActive')}</span>;
+  }
   if (!session) {
     if (task.state === 'done' || !task.owner || !read.enabled) return null;
     if (read.failed) {
@@ -574,7 +596,7 @@ function TaskSessionAction({ goalId, task, session, read, onOpen }: {
     data-task-session={task.id} data-session-id={session.sessionId}
     title={t('loopx.tasks.session.channel') + ': ' + taskChannelId(task.id)}
     onClick={() => onOpen({
-      goalId, todoId: task.id, sessionId: session.sessionId,
+      goalId: session.goalId, todoId: task.id, sessionId: session.sessionId,
       title: task.title, agentId: task.owner ?? session.agentId,
     })}>{dot}{label}</button>;
 }
@@ -611,7 +633,7 @@ function TaskCard({
   inFlightMutation?: InFlightCardMutation | null;
   runReceipt?: string | null;
   runFailure?: string | null;
-  taskSession?: GoalTaskSession | null;
+  taskSession?: TaskCardSession;
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: () => void;
@@ -660,7 +682,7 @@ function TaskCard({
           {isRunningNow ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
         </button>
       ) : null}
-      <TaskSessionAction goalId={taskSession?.goalId ?? ''} task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />
+      <TaskSessionAction task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       <DiscussItem task={task} />
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
@@ -791,7 +813,7 @@ function TaskCard({
     {expanded ? <dl className="goal-task-details">
       <div><dt>{t('loopx.tasks.id')}</dt><dd><code>{task.id}</code></dd></div>
       {task.role === 'agent' ? <div><dt>{t('loopx.tasks.session.channel')}</dt><dd><code>{taskChannelId(task.id)}</code></dd></div> : null}
-      {taskSession ? <div><dt>{t('loopx.tasks.session.open')}</dt><dd><code>{taskSession.sessionId}</code></dd></div> : null}
+      {taskSession && taskSession !== 'multiple-active' ? <div><dt>{t('loopx.tasks.session.open')}</dt><dd><code>{taskSession.sessionId}</code></dd></div> : null}
       {task.taskClass ? <div><dt>{t('loopx.tasks.class')}</dt><dd>{task.taskClass}</dd></div> : null}
       {task.cadence ? <div><dt>{t('loopx.monitors.cadence')}</dt><dd>{task.cadence}</dd></div> : null}
       {task.nextDueAt ? <div><dt>{t('loopx.monitors.nextWakeup')}</dt><dd>{formatMonitorTime(task.nextDueAt)}</dd></div> : null}
@@ -845,7 +867,7 @@ function Lane({
   inFlightByCard?: Record<string, InFlightCardMutation>;
   runReceipts?: Record<string, SharedMonitorRunReceipt>;
   runFailures?: Record<string, SharedMonitorRunFailure>;
-  sessionsByTodo?: ReadonlyMap<string, GoalTaskSession>;
+  sessionsByTodo?: ReadonlyMap<string, TaskCardSession>;
   sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: (id: string) => void;
@@ -928,7 +950,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   const taskActivity = useGoalTaskActivity({
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
   });
-  const sessionsByTodo = useMemo(() => new Map(taskActivity.sessions.map(session => [session.todoId, session])), [taskActivity.sessions]);
+  const sessionsByTodo = useMemo(() => selectTaskCardSessions(taskActivity.sessions), [taskActivity.sessions]);
   const sessionRead = useMemo<TaskSessionReadState>(() => ({
     enabled: Boolean(onOpenTaskSession),
     loaded: taskActivity.sessionsLoaded,
