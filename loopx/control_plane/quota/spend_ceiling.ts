@@ -603,11 +603,35 @@ function consumesHeadroom(r: Reservation): boolean {
     || ((r.state === "settled" || r.state === "breached") && !r.usage_visible);
 }
 
-function outstandingForRule(reservations: Reservation[], rule: Rule): number {
-  return reservations
+// Match the decimal spelling of each finite wire number, including exponent
+// notation. Integer token amounts need no decimal conversion.
+function decimalParts(amount: number) {
+  if (Number.isSafeInteger(amount)) return {digits: BigInt(amount), scale: 0};
+  const [mantissa, exponent = "0"] = String(amount).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  return {digits: BigInt(whole + fraction), scale: fraction.length - Number(exponent)};
+}
+
+function ruleHeadroom(rule: Rule, reservations: Reservation[], observed: number, bound: number) {
+  const holds = reservations
     .filter(r => consumesHeadroom(r) && r.unit === rule.unit
       && (rule.agent_id === null || r.agent_id === rule.agent_id))
-    .reduce((sum, r) => sum + heldByReservation(r), 0);
+    .map(heldByReservation);
+  // Align before summing: even the subtotal of two USD holds can drift.
+  const parts = [rule.amount, observed, bound, ...holds].map(decimalParts);
+  const scale = parts.reduce((max, part) => Math.max(max, part.scale), 0);
+  const [limit, used, launch, ...pending] = parts.map(
+    part => part.digits * 10n ** BigInt(scale - part.scale),
+  );
+  const held = pending.reduce((sum, amount) => sum + amount, 0n);
+  const remaining = limit - used - held;
+  return {
+    holdsExhausted: held >= limit,
+    exhausted: remaining <= 0n,
+    exceeds: launch > remaining,
+    // Only the reported headroom is converted back to a JSON number.
+    before: remaining > 0n ? Number(`${remaining}e-${scale}`) : 0,
+  };
 }
 
 export function applicableSpendRule(rules: Rule[], agentId: string | null): Rule | null {
@@ -689,8 +713,9 @@ export type SpendDecision = {
 
 /** Evaluate one rule. Every decision must admit before admission is possible. */
 function evaluateRule(rule: Rule, observation: SpendObservation | null,
-  launchBound: SpendLaunchBound | null, held: number, goalId: string,
+  launchBound: SpendLaunchBound | null, reservations: Reservation[], goalId: string,
   agentId: string | null): SpendDecision {
+  const room = ruleHeadroom(rule, reservations, observation?.observed ?? 0, launchBound?.amount ?? 0);
   const base: SpendDecision = {
     schema_version: SPEND_CEILING_DECISION_SCHEMA,
     goal_id: goalId,
@@ -704,9 +729,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     observed: observation?.observed ?? null,
     coverage: observation?.coverage ?? "unknown",
     launch_bound: null,
-    headroom_before: observation
-      ? Math.max(0, rule.amount - observation.observed - held)
-      : null,
+    headroom_before: observation ? room.before : null,
     warning: null,
   };
   // A declared bound must be expressed in the same unit the rule measures,
@@ -723,7 +746,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     // A hard ceiling never admits on unprovable spend; only soft mode may warn.
     if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
       // Missing history cannot free known reservations or pending settlements.
-      if (held >= rule.amount) return exhausted();
+      if (room.holdsExhausted) return exhausted();
       return {...base, warning: "spend_measurement_unreadable"};
     }
     return {...base, decision: "deny", reason_code: "spend_measurement_unreadable"};
@@ -742,7 +765,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     }
     base.warning = "spend_measurement_incomplete";
   }
-  if (observation.observed + held >= rule.amount) return exhausted();
+  if (room.exhausted) return exhausted();
   if (rule.mode === "soft") {
     // The estimate stays advisory: soft ceilings stop the next launch but
     // cannot stop the current one, so the estimate is reported without
@@ -752,7 +775,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
   if (!launchBound || launchBound.advisory || launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
   }
-  if (observation.observed + held + launchBound.amount > rule.amount) {
+  if (room.exceeds) {
     return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded"};
   }
   return {...base, launch_bound: launchBound.amount};
@@ -805,7 +828,7 @@ export function evaluateSpendDecision(input: {
   }
   const reservations = input.reservations ?? [];
   const decisions = rules.map(rule => evaluateRule(
-    rule, scopedObservation(rule), input.launchBound, outstandingForRule(reservations, rule),
+    rule, scopedObservation(rule), input.launchBound, reservations,
     input.goalId, input.agentId));
   const denied = decisions.filter(d => d.decision === "deny");
   if (denied.length > 0) {

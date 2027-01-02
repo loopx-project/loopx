@@ -150,6 +150,40 @@ test("hard mode denies when observed plus bound exceeds the ceiling", () => {
   assert.equal(fit.headroom_before, 600);
 });
 
+test("USD admission compares every hold before converting headroom for display", () => withRoot(async root => {
+  const scope = {runtime_root: root, goal_id: goal};
+  await manageSpendCeiling({
+    ...scope, operation: "configure", execute: true,
+    unit: "usd", mode: "hard", window: "24h", amount: 0.6,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admit = async (id: string, amount: number) => {
+    const result = await manageSpendCeiling({
+      ...scope, operation: "admit", request_id: id,
+      observations: {"": {unit: "usd", observed: 0.1, coverage: "complete"}},
+      launch_bound: {unit: "usd", amount, source: "host", readback_id: id},
+    });
+    return result.decision as Record<string, unknown>;
+  };
+  assert.equal((await admit("hold-1", 0.1)).decision, "admit");
+  assert.equal((await admit("hold-2", 0.2)).decision, "admit");
+  assert.equal((await admit("over", 0.20000000000000004)).reason_code, "spend_ceiling_exceeded");
+  const exact = await admit("exact", 0.2);
+  assert.equal(exact.decision, "admit");
+  assert.equal(exact.headroom_before, 0.2);
+  assert.equal((await admit("full", 1e-8)).reason_code, "spend_ceiling_exceeded");
+}));
+
+test("USD comparison keeps scientific notation and rejects a real sub-epsilon excess", () => {
+  const decide = (observed: number, amount: number, ceiling: number) => evaluateSpendDecision({
+    goalId: goal, agentId: null, rules: [rule({unit: "usd", amount: ceiling})],
+    observations: {"": {unit: "usd", observed, coverage: "complete"}},
+    launchBound: {unit: "usd", amount, source: "host", readback_id: "r", advisory: false},
+  });
+  assert.equal(decide(1e-8, 2e-8, 3e-8).decision, "admit");
+  assert.equal(decide(1e-20, 0.3, 0.3).reason_code, "spend_ceiling_exceeded");
+});
+
 test("a bound in another unit is a typed mismatch, not a rejection", () => {
   const pairs = [["tokens", "usd"], ["usd", "tokens"]] as const;
   for (const [ruleUnit, boundUnit] of pairs) {

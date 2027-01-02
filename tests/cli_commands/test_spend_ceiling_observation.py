@@ -131,6 +131,53 @@ def test_invalid_row_and_missing_usage_are_not_zero(tmp_path: Path) -> None:
     assert _observed_spend(broken_usage, GOAL_ID, "tokens", "24h")["coverage"] == "partial"
 
 
+@pytest.mark.parametrize(("ceiling", "cost", "bound", "expected"), [
+    (1, 0.5000004, "0.5", "deny"),
+    (1, 0.4999996, "0.5000002", "admit"),
+    (0.3, 0.0100004, "0.2899995", "admit"),
+    (0.3, 0.0100004, "0.2899996", "admit"),
+    (0.3, 0.0100004, "0.2899997", "deny"),
+])
+def test_usd_admission_uses_measured_cost_before_display_rounding(
+    tmp_path: Path, ceiling: float, cost: float, bound: str, expected: str,
+) -> None:
+    root = _runtime(tmp_path, [_run("prior", ago=timedelta(hours=1), usage=_usage(cost_usd=cost))])
+    _configure(tmp_path, root, [{"unit": "usd", "amount": ceiling}])
+    for operation in ("--preview", "--admit"):
+        rc, result = _cli(tmp_path, root, [
+            "spend-ceiling", "--goal-id", GOAL_ID, operation, "--request-id", "next",
+            "--launch-bound-amount", bound, "--launch-bound-unit", "usd",
+            "--launch-bound-source", "host", "--launch-bound-readback-id", "rb",
+        ])
+        assert rc == 0, result
+        assert result["decision"]["decision"] == expected
+        assert result["decision"]["observed"] == cost
+    _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
+    assert len(readback["outstanding_reserved"]) == (1 if expected == "admit" else 0)
+
+
+def test_measured_usd_settlement_replaces_hold_without_double_counting(tmp_path: Path) -> None:
+    root = _runtime(tmp_path, [_run("prior", ago=timedelta(0), usage=_usage(cost_usd=0))])
+    _configure(tmp_path, root, [{"unit": "usd", "amount": 1, "window": "7d"}])
+    command = ["spend-ceiling", "--goal-id", GOAL_ID]
+    rc, admitted = _cli(tmp_path, root, [*command, "--admit", "--request-id", "first",
+        "--launch-bound-amount", "0.7", "--launch-bound-unit", "usd",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb"])
+    assert rc == 0 and admitted["decision"]["decision"] == "admit"
+    cost = 0.6000004
+    row = _run("run", ago=timedelta(0), usage=_usage(cost_usd=cost))
+    with (root / "goals" / GOAL_ID / "runs" / "index.jsonl").open("a", encoding="utf-8") as index:
+        index.write(json.dumps(row) + "\n")
+    rc, settled = _cli(tmp_path, root, [*command, "--settle", "--request-id", "first",
+        "--run-id", "run", "--actual-amount", str(cost), "--terminal-evidence", "completed"])
+    assert rc == 0, settled
+    assert settled["reservation"]["usage_visible"] is True
+    _, readback = _cli(tmp_path, root, command)
+    assert readback["outstanding_reserved"] == []
+    _, preview = _cli(tmp_path, root, [*command, "--preview"])
+    assert preview["decision"]["headroom_before"] == 1 - cost
+
+
 def test_unpriced_window_has_no_usd_bound(tmp_path: Path) -> None:
     rows = [_run("recent", ago=timedelta(hours=1), usage=_usage(input_tokens=10))]
     root = _runtime(tmp_path, rows)

@@ -504,7 +504,27 @@ def test_build_usage_summary_rounds_cost_to_avoid_float_drift() -> None:
     assert summary["totals"]["cost_usd_24h"] == 0.3
 
 
-def test_build_usage_summary_fails_closed_when_total_cost_overflows() -> None:
+@pytest.mark.parametrize(("costs", "measured", "displayed"), [
+    ([0.1, 0.2], 0.3, 0.3),
+    ([0.1, 0.2, 0.0000004], 0.3000004, 0.3),
+])
+def test_usage_cost_precision_is_specific_to_admission(costs, measured, displayed) -> None:
+    now = datetime.now(timezone.utc)
+    history = {"runs": [
+        _run("g1", generated_at=now, usage=_usage(cost_usd=cost, source_snapshot_id=str(i)))
+        for i, cost in enumerate(costs)
+    ]}
+    status = build_usage_summary(history, parse_timestamp=_identity_parse, now=now)
+    spend = build_usage_summary(history, parse_timestamp=_identity_parse, now=now, precise_cost=True)
+    for summary, expected in ((status, displayed), (spend, measured)):
+        for bucket in (summary["totals"], summary["goals"][0]):
+            for window in ("24h", "7d"):
+                cost = bucket[f"cost_usd_{window}"]
+                assert isinstance(cost, float) and cost == expected
+
+
+@pytest.mark.parametrize("precise_cost", [False, True])
+def test_build_usage_summary_fails_closed_when_total_cost_overflows(precise_cost: bool) -> None:
     now = datetime.now(timezone.utc)
     history = {
         "runs": [
@@ -523,7 +543,7 @@ def test_build_usage_summary_fails_closed_when_total_cost_overflows() -> None:
     }
 
     with pytest.raises(UsageRowError, match="cost_usd_7d must be finite"):
-        build_usage_summary(history, parse_timestamp=_identity_parse)
+        build_usage_summary(history, parse_timestamp=_identity_parse, precise_cost=precise_cost)
 
 
 def test_accumulate_usage_fails_closed_when_goal_cost_overflows() -> None:

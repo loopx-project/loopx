@@ -117,7 +117,7 @@ def _observe_scope(
     A rule is compared against the history it actually constrains: the Goal
     rule over the Goal's runs, an agent rule over that agent's runs, and in the
     rule's own 24h or 7d window. ``build_usage_summary`` owns the token and
-    cost aggregation, so a ceiling cannot disagree with the status surface.
+    cost aggregation. USD decisions need the total before status rounding.
 
     Absent history is ``None``. A hole in it is ``partial`` so hard mode fails
     closed instead of reading a fabricated zero: an undecodable or invalid
@@ -140,7 +140,7 @@ def _observe_scope(
     try:
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
-            runtime_root=runtime_root, now=current,
+            runtime_root=runtime_root, now=current, precise_cost=unit == "usd",
         )
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
