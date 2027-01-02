@@ -320,6 +320,93 @@ def test_todo_update_archive_rejects_open_and_archives_only_target_completed_tod
         worker.join()
 
 
+def _workbench_payloads(mutation_requests):
+    module_path = (
+        Path(__file__).resolve().parents[1]
+        / "apps/workbench/packages/web/src/loopx/mutation-payload.ts"
+    )
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to execute Workbench payload builder"
+    script = (
+        "import { pathToFileURL } from 'node:url';"
+        "const mod = await import(pathToFileURL(process.argv[1]).href);"
+        "const rows = JSON.parse(process.argv[2]);"
+        "console.log(JSON.stringify(rows.map(([name, req]) => [name, mod.buildTodoMutationPayload(req)])));"
+    )
+    built = subprocess.run(
+        [node_bin, "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script, str(module_path), json.dumps(mutation_requests)],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    payloads = json.loads(built.stdout)
+    assert [name for name, _ in payloads] == [name for name, _ in mutation_requests]
+    return payloads
+
+
+def test_workbench_user_action_resume_conditions_against_real_core(tmp_path, monkeypatch):
+    server, worker, conn, registry, runtime = _start_chat_server(tmp_path, monkeypatch)
+    try:
+        valid = [
+            f"todo_done:{SEED_TODO_ID}",
+            "pr_merged:example/project#42",
+            "capacity_available:worker",
+            "resume_at:2099-10-01T09:00:00Z",
+        ]
+        invalid = [
+            "tomorrow", "owner_resume", "pr_merged:#0", "todo_done:",
+            "monitor_changed:todo_monitor@", "monitor_changed:todo_monitor@../bad",
+            "resume_at:2026-10-01",
+        ]
+
+        def create_action(text):
+            return add_goal_todo(
+                registry_path=registry, runtime_root_arg=str(runtime), goal_id="gov-goal",
+                role="user", task_class="user_action", bound_agent="codex", text=text,
+            )["todo_id"]
+
+        invalid_target = create_action("Reject invalid pauses")
+        requests = []
+        for condition in invalid + valid:
+            todo_id = invalid_target if condition in invalid else create_action(f"Review item {len(requests)}")
+            requests.append((condition, {
+                "goalId": "gov-goal", "todoId": todo_id, "role": "user", "taskClass": "user_action",
+                "kind": "defer", "agentId": "codex", "summary": "Pause review", "resumeWhen": condition,
+            }))
+
+        def saved_todos():
+            state = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="gov-goal")
+            return {row["todo_id"]: row for row in state["todos"]}
+
+        for idx, (condition, payload) in enumerate(_workbench_payloads(requests)):
+            assert payload["normalized_parameters"]["resume_when"] == condition
+            before = saved_todos()
+            status, body = _request(conn, "POST", "/api/actions/preview", {
+                **payload, "summary": "Pause review", "context": {"kind": "goal", "goal_id": "gov-goal"},
+                "idempotency_key": f"wb-condition-{idx}",
+            })
+            assert saved_todos() == before, condition
+            if condition in invalid:
+                assert status == 400 and body["error_code"] == "invalid_action_preview", body
+                assert "proposal" not in body
+                continue
+
+            assert status == 201, body
+            proposal_id = body["proposal"]["proposal_id"]
+            status, body = _request(conn, "POST", f"/api/actions/{proposal_id}/apply", {})
+            assert status == 200 and body["proposal"]["status"] == "applied", body
+            saved = saved_todos()[requests[idx][1]["todoId"]]
+            assert saved["status"] == "deferred"
+            assert saved["resume_when"] == condition
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
 def test_workbench_todo_mutation_payloads_apply_cleanly_against_real_core(tmp_path, monkeypatch):
     """Execute the actual Workbench buildTodoMutationPayload output for every UI button against real Core."""
     server, worker, conn, registry, runtime = _start_chat_server(tmp_path, monkeypatch)
@@ -381,28 +468,7 @@ def test_workbench_todo_mutation_payloads_apply_cleanly_against_real_core(tmp_pa
             ("archive_user_done", {"goalId": "gov-goal", "todoId": user_action_complete, "role": "user", "taskClass": "user_action", "kind": "archive", "summary": "Archive user"}),
         ]
 
-        module_path = (
-            Path(__file__).resolve().parents[1]
-            / "apps/workbench/packages/web/src/loopx/mutation-payload.ts"
-        )
-        node_bin = shutil.which("node")
-        assert node_bin is not None, "node is required to execute Workbench payload builder"
-        script = (
-            "import { pathToFileURL } from 'node:url';"
-            "const mod = await import(pathToFileURL(process.argv[1]).href);"
-            "const rows = JSON.parse(process.argv[2]);"
-            "console.log(JSON.stringify(rows.map(([name, req]) => [name, mod.buildTodoMutationPayload(req)])));"
-        )
-        built = subprocess.run(
-            [node_bin, "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script, str(module_path), json.dumps(mutation_requests)],
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        payloads = json.loads(built.stdout)
-
+        payloads = _workbench_payloads(mutation_requests)
         for idx, (name, payload) in enumerate(payloads):
             preview_status, preview_body = _request(
                 conn,
