@@ -789,13 +789,13 @@ export function domainPackManifestRequiresZeroEgress(manifest: DomainPackManifes
 
 export function qualifyDomainPackExecution(
   input: DomainPackQualificationInput,
+  treeRequiresZeroEgress = false,
 ): DomainPackQualificationReceipt {
   const validation = validateDomainPackManifest(input.manifest);
   const env = input.env ?? {};
   const rawZeroEgressEnv = env.LOOPX_BYOC_ZERO_EGRESS;
   const zeroEgressEnvInvalid =
     rawZeroEgressEnv !== undefined &&
-    rawZeroEgressEnv !== "" &&
     rawZeroEgressEnv !== "0" &&
     rawZeroEgressEnv !== "1";
   const zeroEgressEnvActive = rawZeroEgressEnv === "1";
@@ -814,7 +814,7 @@ export function qualifyDomainPackExecution(
   }
 
   const byocGuard = input.byoc_guard ?? null;
-  const byocGuardReady = byocGuard === null ? null : Boolean(byocGuard.ready);
+  const byocGuardReady = byocGuard === null ? null : byocGuard.ready === true;
 
   if (!validation.ok || !validation.manifest) {
     return finalizeReceipt({
@@ -831,9 +831,9 @@ export function qualifyDomainPackExecution(
   }
 
   const manifest = validation.manifest;
-  const manifestRequiresZeroEgress = domainPackManifestRequiresZeroEgress(manifest);
+  const requiresZeroEgress = treeRequiresZeroEgress || domainPackManifestRequiresZeroEgress(manifest);
   const zeroEgressEnforced =
-    zeroEgressEnvActive || zeroEgressEnvInvalid || manifestRequiresZeroEgress;
+    zeroEgressEnvActive || zeroEgressEnvInvalid || requiresZeroEgress;
 
   // Enforce explicit owner gate whenever any capability performs external_gated writes.
   const hasExternalGatedCapability = manifest.capabilities.some(
@@ -893,7 +893,7 @@ export function qualifyDomainPackExecution(
       );
     }
 
-    if (manifestRequiresZeroEgress && !zeroEgressEnvActive && !zeroEgressEnvInvalid) {
+    if (requiresZeroEgress && !zeroEgressEnvActive && !zeroEgressEnvInvalid) {
       push(
         "byoc_zero_egress_env_required",
         "env.LOOPX_BYOC_ZERO_EGRESS",
@@ -907,7 +907,7 @@ export function qualifyDomainPackExecution(
         "byoc_guard",
         "OS zero-egress guard status is required when zero-egress is enforced",
       );
-    } else if (!byocGuard.ready || !byocGuard.telemetry_suppressed) {
+    } else if (!byocGuardReady || byocGuard.telemetry_suppressed !== true) {
       const safeReason =
         typeof byocGuard.reason === "string" &&
         IDENTIFIER_RE.test(byocGuard.reason.trim())

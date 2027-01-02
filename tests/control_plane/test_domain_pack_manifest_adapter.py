@@ -111,6 +111,20 @@ def test_qualify_domain_pack_execution_fails_closed_when_os_guard_not_ready(
     )
 
 
+@pytest.mark.parametrize("field", ["ready", "telemetry_suppressed"])
+def test_domain_pack_guard_requires_boolean_evidence(field: str) -> None:
+    guard: dict[str, object] = {"ready": True, "reason": "test_observation", "telemetry_suppressed": True}
+    guard[field] = "false"
+    receipt = adapter.qualify_domain_pack_execution(
+        _sample_manifest(),
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=guard,
+    )
+    assert receipt["qualified"] is False
+    assert receipt["byoc_guard_ready"] is (field != "ready")
+    assert [item["code"] for item in receipt["violations"]] == ["byoc_zero_egress_guard_not_ready"]
+
+
 def test_qualify_domain_pack_execution_blocks_private_local_path_leak() -> None:
     receipt = adapter.qualify_domain_pack_execution(
         _sample_manifest(),
