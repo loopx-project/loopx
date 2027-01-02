@@ -56,7 +56,7 @@ function parseTime(value: string): [number, number] | null {
   return [h, min];
 }
 
-function cronFromPreset(preset: Preset, opts: { time: string; weekday: number; day: string; interval: string }): string | null {
+export function cronFromPreset(preset: Preset, opts: { time: string; weekday: number; day: string; interval: string }): string | null {
   const at = parseTime(opts.time);
   if (!at) return null;
   const [h, m] = at;
@@ -83,13 +83,23 @@ function cronFromPreset(preset: Preset, opts: { time: string; weekday: number; d
 }
 
 /** Which preset a stored expression is, so the form opens the way it was written. */
-function presetFromCron(cron: string): { preset: Preset; time: string; weekday: number; day: string; interval: string } {
+export function presetFromCron(cron: string): { preset: Preset; time: string; weekday: number; day: string; interval: string } {
   const parts = cron.trim().split(/\s+/);
   const base = { preset: 'custom' as Preset, time: '09:00', weekday: 1, day: '1', interval: '30' };
   if (parts.length !== 5) return base;
   const [m, h, dom, mon, dow] = parts;
-  if (mon !== '*' || dom !== '*' || m === '*') return base;
+  if (mon !== '*' || m === '*') return base;
+  if (dom !== '*') {
+    // Monthly is the only preset that names a day of the month.
+    const at = /^\d{1,2}$/.test(dom) && Number(dom) >= 1 && Number(dom) <= 31 && dow === '*' ? parseTime(`${h}:${m}`) : null;
+    return at ? { ...base, preset: 'monthly', time: `${pad(at[0])}:${pad(at[1])}`, day: String(Number(dom)) } : base;
+  }
   if (/^\*\/\d+$/.test(m) && Number(m.slice(2)) >= 1 && Number(m.slice(2)) <= 59 && h === '*' && dow === '*') return { ...base, preset: 'minutes', interval: m.slice(2) };
+  if (h === '*') {
+    // Hourly keeps only the minute; the hour in its HH:MM field is not used.
+    const at = dow === '*' ? parseTime(`0:${m}`) : null;
+    return at ? { ...base, preset: 'hourly', time: `00:${pad(at[1])}` } : base;
+  }
   const at = parseTime(`${h}:${m}`);
   if (!at) return base;
   const shaped = { ...base, time: `${pad(at[0])}:${pad(at[1])}` };
