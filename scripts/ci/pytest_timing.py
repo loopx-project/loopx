@@ -501,6 +501,7 @@ class TimingObserver:
         self.deadline_children: list[dict[str, Any]] = []
         self.in_flight: dict[str, dict[str, Any]] = {}
         self.cases: dict[str, dict[str, Any]] = {}
+        self._longest_candidates: set[str] = set()
         self.phase_seconds = {"setup": 0.0, "call": 0.0, "teardown": 0.0}
         self.finished_cases = 0
         self.invalid_duration_count = 0
@@ -537,18 +538,21 @@ class TimingObserver:
         children: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         now_elapsed = self._elapsed()
+        # Durations only increase. An unchanged case outside the previous
+        # top 25 cannot displace any of those 25, even at rounded ties.
         longest = sorted(
             (
                 {
                     "test_id": test_id,
-                    "display_nodeid": entry["display_nodeid"],
-                    "measured_seconds": round(entry["measured_seconds"], 6),
-                    "finished": entry["finished"],
+                    "display_nodeid": self.cases[test_id]["display_nodeid"],
+                    "measured_seconds": round(self.cases[test_id]["measured_seconds"], 6),
+                    "finished": self.cases[test_id]["finished"],
                 }
-                for test_id, entry in self.cases.items()
+                for test_id in self._longest_candidates
             ),
             key=lambda row: (-row["measured_seconds"], row["test_id"]),
         )[:25]
+        self._longest_candidates = {row["test_id"] for row in longest}
         in_flight_rows = (
             list(self.deadline_in_flight)
             if self.deadline_exceeded
@@ -852,6 +856,8 @@ class TimingObserver:
                 entry = {"display_nodeid": display, "nodeid": report.nodeid,
                          "phases": {}, "measured_seconds": 0.0, "finished": False}
                 self.cases[test_id] = entry
+            if self.diagnostics_path:
+                self._longest_candidates.add(test_id)
             if report.when not in entry["phases"]:
                 entry["phases"][report.when] = report.outcome
                 if valid_duration is None:
