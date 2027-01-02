@@ -220,10 +220,16 @@ export async function readAuthoritySnapshot(store: AuthorityStore): Promise<Auth
 
 export async function readAuthorityReceipts(store: AuthorityStore,
   operationIds: readonly string[]): Promise<AuthorityStoreReceiptBatchResult> {
-  if (operationIds.length < 1 || operationIds.length > 64) throw new TypeError("receipt batch requires 1..64 operations");
-  if (store.readReceipts !== undefined) return store.readReceipts(operationIds);
+  const length = operationIds.length;
+  if (!Array.isArray(operationIds) || length < 1 || length > 64) {
+    throw new TypeError("receipt batch requires 1..64 operations");
+  }
+  // Capture the bounded slots before either read path yields to the caller.
+  // A caller-owned iterator can disagree with the indexed request.
+  const admitted = Array.from({length}, (_, index) => operationIds[index]);
+  if (store.readReceipts !== undefined) return store.readReceipts(admitted);
   const results: AuthorityStoreReceiptResult[] = [];
-  for (const id of operationIds) results.push(await store.readReceipt(id));
+  for (const id of admitted) results.push(await store.readReceipt(id));
   return {status: "receipts", results};
 }
 
