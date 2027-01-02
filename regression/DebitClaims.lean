@@ -119,3 +119,83 @@ theorem recovery (s : Store) (h : Safe s) (free : s.owner = none) (pid : Nat) :
   rcases cases' with hz | ho <;> simp [retry, step, *]
 
 end DebitClaims.Writer
+
+namespace DebitClaims.Amount
+
+-- A physical row can be unique and still state the wrong quantity. The
+-- ledger reads one slot count per row: any whole number, with a negative
+-- count clamped to zero, or an opaque value that is not a count at all.
+inductive Raw where
+  | whole (n : Int)
+  | opaque
+  deriving DecidableEq
+
+def read : Raw → Option Nat
+  | .whole n => some n.toNat
+  | .opaque => none
+
+-- An unreadable row is reported, never folded into a zero spend.
+structure Ledger where
+  spent : Nat := 0
+  unreadable : Nat := 0
+  deriving DecidableEq
+
+def observe (l : Ledger) (r : Raw) : Ledger :=
+  match read r with
+  | some a => {l with spent := l.spent + a}
+  | none => {l with unreadable := l.unreadable + 1}
+
+def known (rows : List Raw) : Nat := (rows.filterMap read).sum
+def lost (rows : List Raw) : Nat := (rows.filter fun r => (read r).isNone).length
+
+theorem scan (rows : List Raw) (l : Ledger) :
+    (rows.foldl observe l).spent = l.spent + known rows ∧
+    (rows.foldl observe l).unreadable = l.unreadable + lost rows := by
+  induction rows generalizing l with
+  | nil => simp [known, lost]
+  | cons r rest ih =>
+    obtain ⟨h1, h2⟩ := ih (observe l r)
+    simp only [List.foldl_cons]
+    rcases hr : read r with _ | a <;>
+      simp_all [observe, known, lost] <;> omega
+
+theorem unreadableReported (rows : List Raw) (r : Raw) (bad : read r = none) (h : r ∈ rows) :
+    0 < (rows.foldl observe {}).unreadable := by
+  have := (scan rows {}).2
+  have : 0 < lost rows := by
+    unfold lost
+    apply List.length_pos_of_mem (a := r)
+    simp [h, bad]
+  omega
+
+-- A clean ledger means every row stated a count, so the spend is the sum of
+-- exactly those counts.
+theorem cleanStatesEvery (rows : List Raw) (clean : (rows.foldl observe {}).unreadable = 0)
+    (r : Raw) (h : r ∈ rows) : (read r).isSome = true := by
+  cases hr : read r with
+  | some _ => rfl
+  | none => have := unreadableReported rows r hr h; omega
+
+-- The recorded commit adds the stated amount to the prior spend.
+def Commits (before after slots : Nat) (row : Raw) : Prop :=
+  after = before + slots ∧ read row = some slots
+
+theorem commitDelta (prior : List Raw) (row : Raw) (before after slots : Nat)
+    (hb : (prior.foldl observe {}).spent = before) (c : Commits before after slots row) :
+    ((prior ++ [row]).foldl observe {}).spent = after := by
+  rw [List.foldl_append]
+  simp [observe, c.2, hb, c.1]
+
+-- A row written for a positive integer amount is read back as that amount.
+theorem writerRow (n : Nat) : read (.whole n) = some n := by simp [read]
+
+-- Cardinality does not fix the amount: both histories hold one row.
+example : ([Raw.whole 1].foldl observe {}).spent ≠ ([Raw.whole 2].foldl observe {}).spent := by decide
+-- A clamped negative and an unreadable value both fail to establish a count.
+example : read (.whole (-3)) = some 0 := by decide
+example : read .opaque = none := by decide
+-- A second physical row with the same amount doubles the spend.
+example : ([Raw.whole 1, .whole 1].foldl observe {}).spent = 2 := by decide
+example : ([Raw.opaque].foldl observe {}) = ⟨0, 1⟩ := by decide
+
+end DebitClaims.Amount
