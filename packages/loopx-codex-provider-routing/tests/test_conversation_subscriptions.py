@@ -235,3 +235,57 @@ def test_pinned_login_rechecks_only_transient_reads(tmp_path, monkeypatch, case)
         with pytest.raises(expected):
             pin.read(refresh=case == "refresh")
     assert len(calls) == (2 if case in ("revoked", "refresh") else 3)
+
+
+@pytest.mark.parametrize("case", ["launch", "account", "persistent", "revoked", "replaced", "new", "provider_busy"])
+def test_saved_pin_rechecks_brief_vault_contention(tmp_path, monkeypatch, case):
+    from loopx_codex_provider_routing import native, native_account_store as vault
+
+    home = tmp_path / "profile"
+    manager = vault.Accounts(tmp_path, {"home": home, "frontend": home}, None, None, None)
+    owner = NativeAccounts(tmp_path / "state", clock=lambda: 100)
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state.update(policy={"enabled": True, "slots": ["first"]}, adapter={"profile": {"home": str(home)}},
+                 action="ready", accounts=[{"slot": "first", "availability": "available", "observed_at": 90}])
+    atomic(owner.path, state)
+    monkeypatch.setattr(owner, "observer_health", lambda _: {"state": "healthy"})
+    reads = []
+    account = SimpleNamespace(read_private=lambda path: reads.append(path) or b"synthetic",
+                              identity=lambda _: "a" * 64, auth_kind=lambda _: "subscription")
+    host = SimpleNamespace(manager=manager, accounts=account, status=lambda **kw: {
+        "active_slot": "first", "slots": ["first"], "current_login_matches": True, "recovery_required": False})
+    monkeypatch.setattr(native_host, "NativeHost", lambda *args, **kw: host)
+    waits = []
+
+    with contextlib.ExitStack() as holder:
+        holder.enter_context(vault.credential_lock(tmp_path) if case == "account" else manager.lock())
+
+        def release(seconds):
+            assert not waits and not reads
+            waits.append(seconds)
+            if case != "persistent":
+                holder.close()
+            with owner._lock():
+                if case == "revoked":
+                    state["policy"]["enabled"] = False
+                    atomic(owner.path, state)
+                if case == "replaced":
+                    account.identity = lambda _: "b" * 64
+            if case == "provider_busy":
+                holder.enter_context(owner._lock())
+
+        monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: 0, sleep=release))
+
+        def resume():
+            return owner.conversation_subscription(codex_home=home, slot="first",
+                                                   account_ref=None if case == "new" else "a" * 64)
+
+        if case in ("launch", "account"):
+            assert resume().account_ref == "a" * 64
+        else:
+            error = native_host.HostError if case in ("revoked", "replaced") else BlockingIOError
+            with pytest.raises(error):
+                resume()
+        assert waits == ([] if case == "new" else [0.05])
+        assert reads == ([manager.slot("first"), manager.auth] if case in ("launch", "account", "replaced") else [])

@@ -6,7 +6,7 @@ Python owns private file/process IO; native_policy.ts owns availability/order.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -659,9 +659,23 @@ class ConversationSubscription:
     def _observe(self, *, login=False, refresh=False, previous=None):
         from .native_host import model_login
 
-        with self.provider._lock(wait_seconds=8, wait_for_observation=self.account_ref is not None):
-            state, owner = self.provider._conversation_owner(self.home)
-            with owner.manager.lock(enrollment=True):
+        for retry in (False, True):
+            if retry:
+                time.sleep(0.05)
+            with ExitStack() as locks:
+                locks.enter_context(self.provider._lock() if retry else self.provider._lock(
+                    wait_seconds=8, wait_for_observation=self.account_ref is not None))
+                state, owner = self.provider._conversation_owner(self.home)
+                try:
+                    locks.enter_context(owner.manager.lock(enrollment=True))
+                except BlockingIOError:
+                    # Only resolving a saved pin gets a second vault lock attempt.
+                    # Release the provider first and never renew its wait budget.
+                    # Login reads have their own retry and refresh must not retry.
+                    if retry or login or self.account_ref is None:
+                        raise
+                    continue
+
                 # A saved preference remains bound to its original identity even
                 # when this fresh process borrows another authorized subscription.
                 route, current = self.provider._conversation_slots(
@@ -698,6 +712,7 @@ class ConversationSubscription:
                     if previous is not None and previous != result["chatgptAccountId"]:
                         raise HostError("subscription_changed")
                     return result
+                return
 
     @property
     def epoch(self) -> tuple[str, str]:
