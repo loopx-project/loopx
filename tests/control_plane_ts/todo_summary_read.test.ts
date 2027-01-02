@@ -52,6 +52,23 @@ test("explicit due partitions recheck both the schedule and watch-only role at r
   assert.deepEqual(empty.watch_due, []);
 });
 
+test("a stale due count does not open the next monitor's poll window", () => {
+  const input = {...summary, source_open_count: 2, due_count: 1,
+    rows: [{...monitor, expires_at: 101}, {...monitor, identity: "later", due_at: 200}],
+    lanes: {monitor_open_items: [0, 1], monitor_due_items: [0]}};
+  assert.equal(readTodoSummary(input).future_only, false);
+  const expired = readTodoSummary({...input, now: 101});
+  assert.deepEqual(expired.monitors, [1]);
+  assert.deepEqual(expired.due, []);
+  assert.equal((expired.counts as Record<string, unknown>).monitor_due, 1);
+  assert.equal(expired.future_only, true);
+  assert.equal(expired.next_change, 200);
+  const ready = readTodoSummary({...input, now: 200});
+  assert.equal(ready.future_only, false);
+  assert.deepEqual(ready.due, []); // never widen the selected display lane
+  assert.deepEqual(ready.poll_candidates, [1]);
+});
+
 test("scope applies to every fallback and the first executable item", () => {
   const job = {...monitor, task_class: "advancement_task"};
   const result = readTodoSummary({...summary, rows: [

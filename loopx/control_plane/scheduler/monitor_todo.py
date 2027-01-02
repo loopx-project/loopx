@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Mapping
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ..runtime.time import now_utc
+from ..runtime.time import now_utc as now_utc
 from ..todos.contract import (
     TODO_STATUS_OPEN,
     TODO_TASK_CLASS_MONITOR,

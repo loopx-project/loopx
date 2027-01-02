@@ -79,7 +79,7 @@ def _projected_monitor_handle(summary: TodoSummaryRead) -> dict[str, Any] | None
         *_external_dependency_monitors_needing_first_observation(summary),
         *summary.gaps,
     ]
-    monitor_items = actionable_items or summary.monitors
+    monitor_items = actionable_items or summary.poll_candidates or summary.monitors
     for item in monitor_items:
         target_key = str(item.get("target_key") or "").strip()
         if not target_key:
