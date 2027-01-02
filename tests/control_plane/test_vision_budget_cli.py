@@ -61,100 +61,9 @@ def _load_fixture(name: str, *, via_subprocess: bool = False):
     spec = importlib.util.spec_from_file_location(name, source)
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
-    if via_subprocess:
-        return fixture
-
-    def _run_cli(
-        registry_path: Path,
-        runtime: Path,
-        *,
-        output_format: str = "json",
-        vision_path: Path | None = None,
-        inline_vision_args: list[str] | None = None,
-        check: bool,
-        extra_args: list[str] | None = None,
-        dry_run: bool = True,
-        include_agent_id: bool = True,
-        autonomous_replan_recorded: bool = True,
-    ) -> subprocess.CompletedProcess[str]:
-        command = [
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            output_format,
-            "refresh-state",
-            "--goal-id",
-            fixture.GOAL_ID,
-            "--classification",
-            "goal_vision_patch_recorded",
-            "--delivery-batch-scale",
-            "single_surface",
-            "--delivery-outcome",
-            "outcome_progress",
-            "--no-global-sync",
-        ]
-        if autonomous_replan_recorded:
-            command.append("--autonomous-replan-recorded")
-        if include_agent_id:
-            command.extend(["--agent-id", fixture.AGENT_ID])
-        if vision_path is not None:
-            command.extend(["--agent-vision-json", str(vision_path)])
-        if inline_vision_args:
-            command.extend(inline_vision_args)
-        if extra_args:
-            command.extend(extra_args)
-        if dry_run:
-            command.append("--dry-run")
-        return _run_loopx_cli_in_process(command, cwd=fixture.REPO_ROOT, check=check)
-
-    def _run_status(registry_path: Path, runtime: Path) -> dict:
-        return fixture.payload(
-            _run_loopx_cli_in_process(
-                [
-                    "--registry",
-                    str(registry_path),
-                    "--runtime-root",
-                    str(runtime),
-                    "--format",
-                    "json",
-                    "status",
-                    "--goal-id",
-                    fixture.GOAL_ID,
-                ],
-                cwd=fixture.REPO_ROOT,
-                check=True,
-            )
-        )
-
-    def _run_quota(registry_path: Path, runtime: Path) -> dict:
-        return fixture.payload(
-            _run_loopx_cli_in_process(
-                [
-                    "--registry",
-                    str(registry_path),
-                    "--runtime-root",
-                    str(runtime),
-                    "--format",
-                    "json",
-                    "quota",
-                    "should-run",
-                    "--context-delivery",
-                    "off",
-                    "--goal-id",
-                    fixture.GOAL_ID,
-                    "--agent-id",
-                    fixture.AGENT_ID,
-                ],
-                cwd=fixture.REPO_ROOT,
-                check=True,
-            )
-        )
-
-    fixture.run_cli = _run_cli
-    fixture.run_status = _run_status
-    fixture.run_quota = _run_quota
+    if not via_subprocess:
+        # Keep the smoke's arguments, including its disposable delivery workspace.
+        fixture._run_loopx_cli = _run_loopx_cli_in_process
     return fixture
 
 
@@ -191,6 +100,10 @@ def test_cli_collects_budget_diagnostics_before_writes_and_preserves_corrected_p
                              dry_run=False, autonomous_replan_recorded=False)
     accepted = fixture.payload(result)
     assert accepted["appended"] is True
+    workspace = accepted["delivery_workspace"]
+    assert workspace["identity_kind"] == "local_goal"
+    assert workspace["workspace_identity"] == f"loopx:{fixture.GOAL_ID}"
+    assert json.loads(index.read_text().splitlines()[-1])["delivery_workspace"] == workspace
     cold = fixture.run_status(registry, runtime)
     goal = next(g for g in cold["run_history"]["goals"] if g["id"] == fixture.GOAL_ID)
     assert goal["latest_runs"][0]["agent_vision"]["vision_patch"] == packet["vision_patch"]
