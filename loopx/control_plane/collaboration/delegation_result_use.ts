@@ -68,7 +68,7 @@ export function qualifyDelegationResultUse(params: JsonObject): DelegationResult
       }), inputs: inputs(row.inputs)});
   }
   const checked = new Set<string>();
-  const complete = new Set<string>();
+  const deepestVerified = new Map<string, number>();
   const visiting = new Set<string>();
   const unavailable = (reason: DelegationResultUseReason, path: string[]): DelegationResultUse => ({
     state: "unavailable", reason, blocking_operation_id: path.at(-1), path,
@@ -86,14 +86,16 @@ export function qualifyDelegationResultUse(params: JsonObject): DelegationResult
     if (!source.accepted) return unavailable("source_unavailable", next);
     if (!source.artifacts.some(row => row.ref === input.ref && row.sha256 === input.sha256))
       return unavailable("source_version_changed", next);
-    if (complete.has(input.operation_id)) return null;
+    // A deeper visit leaves less room for ancestors, so it must check them
+    // again. Each operation can finish at most once per depth.
+    if ((deepestVerified.get(input.operation_id) ?? 0) >= next.length) return null;
     visiting.add(input.operation_id);
     for (const ancestor of source.inputs) {
       const failure = visit(ancestor, next);
       if (failure) return failure;
     }
     visiting.delete(input.operation_id);
-    complete.add(input.operation_id);
+    deepestVerified.set(input.operation_id, next.length);
     return null;
   }
   for (const input of roots) {
