@@ -765,6 +765,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         selection_fingerprint=selection_fp,
     )
     assert other is not None
+    assert runner._compatible_partitions([first], groups=2)
+    assert not runner._compatible_partitions([first, other], groups=3)  # No room for a third group.
+    assert not runner._compatible_partitions([first, with_partition(other, range(9, 14))], groups=3)
     assert runner._complete_partition([first, other])
     assert not runner._complete_partition([first, with_partition(other, range(10, 15), "b" * 64)])
     assert not runner._complete_partition([first, with_partition(other, range(11, 15))])
@@ -1563,9 +1566,16 @@ def test_release_resume_preserves_partition_when_throttling_workers(
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
     assert run("--shards", "1") == [False]
+    assert run("--max-workers", "2") == [True]
+    # A stale single-group summary must not hide the surviving second group.
+    (out / "pytest-shard-1.xml").write_bytes((out / "pytest-shard-2.xml").read_bytes())
+    assert run("--max-workers", "1") == [False, True]
     assert run("--max-workers", "2", "--no-resume") == [False, False]
     _git(repo, "commit", "--allow-empty", "-m", "freeze again")
     assert run("--max-workers", "1") == [False]
+    # With no usable alternative the old layout still sizes a fresh run.
+    (out / "pytest-shard-1.xml").unlink()
+    assert run("--max-workers", "2") == [False]
 
 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
@@ -1670,6 +1680,12 @@ def pytest_unconfigure(config):
     assert wave["summary"]["passed_count"] == 2 and not wave["passed"]
     assert json.loads(merged.read_text()) == repaired
     monkeypatch.delenv("REVERSE_CASES")
+
+    # Each cached report is valid alone. Their union cannot cover both cases.
+    assert run() == [False, False]
+    repaired = json.loads(merged.read_text())
+    assert repaired.keys() == original.keys()
+    assert run() == [True, True]
 
     # Missing timing evidence requires remeasurement. A failed wave must not
     # replace the last complete scheduling input with a partial one.
