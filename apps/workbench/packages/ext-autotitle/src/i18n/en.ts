@@ -1,7 +1,9 @@
 import type { zh } from './zh';
 
 export const en: typeof zh = {
-  lead: 'After a new thread’s first turn, the agent you choose gives it a short title by the rules below. Titles you set yourself are left alone.',
+  lead: 'After a new thread’s first turn, the agent you choose gives it a short title by the rules below. Thread titles you set yourself are left alone; renaming shared Goals requires the separate opt-in below.',
+  saveFailed: 'The settings could not be saved and are unchanged.',
+  saveRecovered: 'Settings recovered and saved.',
   agent: 'Naming agent',
   autoAgent: 'Automatic',
   autoHint: 'Each thread is named by its own agent on its cheapest model: Luna for Codex, Gemini 3.8 Flash Low for Antigravity, Haiku for Claude. A thread whose agent has no model of known price is not named.',
@@ -15,6 +17,8 @@ export const en: typeof zh = {
   sentHint: 'Only your message; a title in seconds',
   again: 'Name again after the 3rd turn',
   againHint: 'Catches a conversation that drifted; titles you set are left alone',
+  goalTitles: 'Also name newly created Goals',
+  goalTitlesHint: 'Off by default. When enabled, untitled new Goals (including managed Goals) get a shared name through Core, visible to every client reading that Goal. Ordinary thread naming is unchanged.',
   rules: 'Naming rules',
   rulesHint: 'Sent as written. The defaults already ask for a fitting emoji; change them as you like.',
   resetRules: 'Restore default rules',
