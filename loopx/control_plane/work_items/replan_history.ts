@@ -96,6 +96,7 @@ type Trigger = { run_count: number; threshold: number; agent_id: string | null }
       progress_baseline: JsonObject; progress_fingerprint: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "periodic_review_due"; section: "run_history"; text: string; single_todo_id?: string;
+      single_todo_consecutive_turns?: number; single_todo_review_windows?: number;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "blocked_successor_no_progress_repeat"; section: "run_history";
       frontier_identity: string; monitor_target_id: string; latest_generated_at: string }
@@ -312,6 +313,89 @@ function progressTrigger(runs: readonly Run[], request: Request): Trigger | null
     latest_generated_at: first.generatedAt, oldest_counted_generated_at: observed.at(-1)!.generatedAt,
   };
 }
+function isCountablePeriodicWork(
+  row: Run, request: Request, qualified?: ReadonlyMap<string, string | null>,
+): boolean {
+  return !request.neutral.has(row.classification) && Boolean(row.classification) &&
+    (row.classification !== "quota_monitor_poll" || row.monitor.material === true) &&
+    (!qualified || (row.agent !== null && row.turn !== null && qualified.has(JSON.stringify([row.agent, row.turn]))));
+}
+
+function laneAckTurns(runs: readonly Run[], lane: string): ReadonlySet<string> {
+  const ackTurns = new Set<string>();
+  for (const run of runs) {
+    if (run.agent === lane && run.ack && run.turn) {
+      ackTurns.add(JSON.stringify([run.agent, run.turn]));
+    }
+  }
+  return ackTurns;
+}
+
+/** Count an unbroken single-Todo work streak across prior ACK boundaries in this lane.
+ * Fails closed on the first settled work Turn bound to another Todo or missing a verified binding.
+ * Lane-attributed todo-less autonomous replan ACKs mark a review window boundary without counting
+ * as work or breaking the streak. Peer runs, neutral accounting rows, and non-material monitor
+ * polls never extend or break the streak.
+ */
+function singleTodoStreak(
+  request: Request,
+  lane: string,
+  todo: string,
+  qualified?: ReadonlyMap<string, string | null>,
+): { consecutiveTurns: number; reviewWindows: number } | null {
+  const boundTodo = (row: Run) => qualified
+    ? qualified.get(JSON.stringify([row.agent, row.turn])) : row.recordedTodo;
+  const ackTurns = laneAckTurns(request.runs, lane);
+  const seenTurns = new Set<string>();
+  const seenAckBoundaries = new Set<string>();
+  let consecutiveTurns = 0;
+  let reviewWindows = 1;
+  let pendingAckBoundary = false;
+  let ackBoundaryKey: string | null = null;
+  for (const run of request.runs) {
+    if (run.agent && run.agent !== lane) continue;
+    const key = run.turn ? JSON.stringify([run.agent ?? lane, run.turn]) : null;
+    if (!isCountablePeriodicWork(run, request, qualified)) {
+      // Only an explicit accepted ACK row marks a review window boundary.
+      // Neutral accounting rows (e.g. quota_slot_spent) sharing an ACK turn_id
+      // may carry a slightly later timestamp and must never create a duplicate
+      // or out-of-order window boundary.
+      if (run.ack && (key === null || !seenAckBoundaries.has(key))) {
+        pendingAckBoundary = true;
+        ackBoundaryKey = key;
+        if (key !== null) seenAckBoundaries.add(key);
+      }
+      continue;
+    }
+    const isAck = run.ack || (run.agent === lane && key !== null && ackTurns.has(key));
+    if (key && seenTurns.has(key)) continue;
+    if (key) seenTurns.add(key);
+    const runTodo = boundTodo(run);
+    if (isAck && run.agent === lane && runTodo === null) {
+      if (key === null || !seenAckBoundaries.has(key)) {
+        pendingAckBoundary = true;
+        ackBoundaryKey = key;
+        if (key !== null) seenAckBoundaries.add(key);
+      }
+      continue;
+    }
+    if (run.agent !== lane || runTodo !== todo) break;
+    const sameTurnAsAck = key !== null && ackBoundaryKey !== null && key === ackBoundaryKey;
+    if (pendingAckBoundary && !sameTurnAsAck && consecutiveTurns > 0) {
+      reviewWindows += 1;
+      pendingAckBoundary = false;
+      ackBoundaryKey = null;
+    }
+    consecutiveTurns += 1;
+    if (isAck && (key === null || !seenAckBoundaries.has(key))) {
+      pendingAckBoundary = true;
+      ackBoundaryKey = key;
+      if (key !== null) seenAckBoundaries.add(key);
+    }
+  }
+  return reviewWindows >= 2 ? { consecutiveTurns, reviewWindows } : null;
+}
+
 function periodicTrigger(
   runs: readonly Run[], request: Request, qualified?: ReadonlyMap<string, string | null>,
 ): Trigger | null {
@@ -345,13 +429,22 @@ function periodicTrigger(
   const todo = boundTodo(durable[0]);
   const concentrated = durable.length > 1 && lane && todo && isCanonicalTodoId(todo)
     && durable.every(row => row.agent === lane && boundTodo(row) === todo);
+  const streak = concentrated && lane && todo
+    ? singleTodoStreak(request, lane, todo, qualified) : null;
+  const multiWindow = streak !== null && streak.consecutiveTurns > durable.length;
   const review = concentrated
-    ? `. All on ${todo}. Compare its remaining gap with due work. Continue with evidence or close the met Todo.`
+    ? multiWindow
+      ? `. All on ${todo} (${streak.consecutiveTurns} consecutive ${qualified ? "settled " : ""}Turns across ${streak.reviewWindows} review windows). Compare its remaining gap, closeout, or bounded split with due work. Continue with evidence or close the met Todo.`
+      : `. All on ${todo}. Compare its remaining gap with due work. Continue with evidence or close the met Todo.`
     : "";
   return {
     kind: "periodic_review_due", section: "run_history",
     text: `latest ${durable.length} ${qualified ? "settled work Turns" : "durable public run records"} since last autonomous replan reached periodic review threshold ${request.periodic}${review}`,
     ...(concentrated ? {single_todo_id: todo} : {}),
+    ...(multiWindow ? {
+      single_todo_consecutive_turns: streak.consecutiveTurns,
+      single_todo_review_windows: streak.reviewWindows,
+    } : {}),
     run_count: durable.length, threshold: request.periodic,
     latest_generated_at: durable[0]!.generatedAt, oldest_counted_generated_at: durable.at(-1)!.generatedAt,
     agent_id: sole(durable.map(run => run.publicAgent)),
@@ -496,6 +589,45 @@ export function periodicCandidateTurns(
     if (seen.has(key)) continue;
     seen.add(key);
     candidates.push({ agent: row.agent, turn: row.turn, key });
+  }
+  return candidates;
+}
+
+export function periodicStreakLane(
+  prepared: PreparedReplanHistory,
+  qualified?: ReadonlyMap<string, string | null>,
+): string | null {
+  if (prepared.request.agent !== null) return prepared.request.agent;
+  const windowLane = sole(prepared.windowRuns.map(run => run.agent));
+  if (windowLane === null) return null;
+  if (!qualified) return windowLane;
+  const verifiedAgents = new Set<string>();
+  for (const row of prepared.windowRuns) {
+    if (!isCountablePeriodicWork(row, prepared.request, qualified)) continue;
+    if (row.agent === null) return null;
+    verifiedAgents.add(row.agent);
+  }
+  return verifiedAgents.size === 1 && verifiedAgents.has(windowLane)
+    ? windowLane
+    : null;
+}
+
+export function periodicStreakCandidateTurns(
+  prepared: PreparedReplanHistory,
+  lane: string,
+  alreadyChecked: ReadonlySet<string>,
+): readonly Readonly<{ agent: string; turn: string; key: string; ack: boolean }>[] {
+  const ackTurns = laneAckTurns(prepared.request.runs, lane);
+  const seen = new Set<string>(alreadyChecked);
+  const candidates: { agent: string; turn: string; key: string; ack: boolean }[] = [];
+  for (const row of prepared.request.runs) {
+    if (row.agent !== lane || !row.turn || !row.classification) continue;
+    if (prepared.request.neutral.has(row.classification)) continue;
+    if (row.classification === "quota_monitor_poll" && row.monitor.material !== true) continue;
+    const key = JSON.stringify([row.agent, row.turn]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ agent: row.agent, turn: row.turn, key, ack: ackTurns.has(key) });
   }
   return candidates;
 }
