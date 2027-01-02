@@ -144,11 +144,28 @@ def _journal_path(run_dir: str | Path, invocation_id: str) -> Path:
 
 
 def _read_journal(path: Path) -> dict[str, Any]:
+    from .extensions_regular_file_io import (
+        DEFAULT_EXTENSION_FILE_MAX_BYTES,
+        open_regular_binary_read,
+    )
+
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        with open_regular_binary_read(path) as stream:
+            opened = os.fstat(stream.fileno())
+            if opened.st_size > DEFAULT_EXTENSION_FILE_MAX_BYTES:
+                raise ValueError(
+                    "governed capability invocation journal is unreadable"
+                )
+            raw = stream.read(DEFAULT_EXTENSION_FILE_MAX_BYTES + 1)
+            if len(raw) > DEFAULT_EXTENSION_FILE_MAX_BYTES:
+                raise ValueError(
+                    "governed capability invocation journal is unreadable"
+                )
+            value = json.loads(raw.decode("utf-8"))
+            mode_bits = opened.st_mode
     except FileNotFoundError as exc:
         raise ValueError("governed capability invocation does not exist") from exc
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(
             "governed capability invocation journal is unreadable"
         ) from exc
@@ -157,7 +174,7 @@ def _read_journal(path: Path) -> dict[str, Any]:
         or value.get("schema_version") != GOVERNED_CAPABILITY_RUN_SCHEMA_VERSION
     ):
         raise ValueError("governed capability invocation journal is invalid")
-    if os.name != "nt" and path.stat().st_mode & 0o077:
+    if os.name != "nt" and mode_bits & 0o077:
         raise ValueError("governed capability invocation journal must use mode 0600")
     return value
 

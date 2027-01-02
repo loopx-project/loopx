@@ -124,6 +124,8 @@ def repository_search_roots() -> tuple[Path, ...]:
 
 
 def _compute_ts_module_tree_digest(entry_file: Path, allowed_root: Path) -> str:
+    from .extensions_regular_file_io import read_regular_bytes
+
     visited: dict[str, str] = {}
     pending = [entry_file]
     while pending:
@@ -131,7 +133,7 @@ def _compute_ts_module_tree_digest(entry_file: Path, allowed_root: Path) -> str:
         try:
             resolved = current.resolve(strict=True)
             resolved.relative_to(allowed_root)
-            raw_bytes = resolved.read_bytes()
+            raw_bytes = read_regular_bytes(resolved)
         except (OSError, ValueError) as exc:
             raise ValueError("TypeScript module import escapes allowed root") from exc
         rel_key = Path(os.path.relpath(resolved, entry_file.parent)).as_posix()

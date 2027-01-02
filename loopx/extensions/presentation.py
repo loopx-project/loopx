@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from ..control_plane.runtime.public_safety import SECRET_LIKE_SURFACE_PATTERN
 from ..file_lock import exclusive_file_lock
@@ -584,14 +583,17 @@ def _extension_projection_path(
     surface_id: str,
 ) -> Path:
     root = default_extension_projection_root(state_file).resolve()
-    candidate = (root / extension_id / f"{surface_id}.json").resolve()
+    raw_candidate = root / extension_id / f"{surface_id}.json"
+    resolved_candidate = raw_candidate.resolve()
     try:
-        candidate.relative_to(root)
+        resolved_candidate.relative_to(root)
     except ValueError as exc:
         raise ValueError(
             "extension projection path must remain within the canonical projection root"
         ) from exc
-    return candidate
+    if raw_candidate.is_symlink():
+        return raw_candidate.parent.resolve() / raw_candidate.name
+    return resolved_candidate
 
 
 def _declared_surface(
@@ -727,37 +729,20 @@ def _validate_persisted_envelope(
 
 
 def _atomic_write_projection(path: Path, payload: PayloadView) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.tmp.",
-        dir=path.parent,
+    from .extensions_regular_file_io import atomic_write_private_text
+
+    atomic_write_private_text(
+        path,
+        json.dumps(
+            dict(payload),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        mode=0o600,
+        reject_existing_symlink=True,
     )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(
-                dict(payload),
-                handle,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            )
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-        if os.name == "posix":
-            directory_fd = os.open(
-                path.parent,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _ensure_active_surface_unchanged(
@@ -885,9 +870,11 @@ def publish_extension_projection(
             ),
         )
         _atomic_write_projection(projection_path, envelope)
+        from .extensions_regular_file_io import read_regular_json
+
         try:
-            readback_raw = json.loads(projection_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            readback_raw = read_regular_json(projection_path)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise ValueError("published projection readback is unreadable") from exc
         readback = _validate_persisted_envelope(
             readback_raw,
@@ -1011,7 +998,11 @@ def collect_active_extension_presentation_surfaces(
                 extension_id=extension_id,
                 surface_id=str(surface["id"]),
             )
-            if not projection_path.exists():
+            from .extensions_regular_file_io import read_regular_json
+
+            try:
+                raw = read_regular_json(projection_path)
+            except FileNotFoundError:
                 items.append(
                     _surface_status_item(
                         extension_id=extension_id,
@@ -1021,9 +1012,7 @@ def collect_active_extension_presentation_surfaces(
                     )
                 )
                 continue
-            try:
-                raw = json.loads(projection_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError):
                 items.append(
                     _surface_status_item(
                         extension_id=extension_id,
@@ -1144,11 +1133,13 @@ def read_extension_projection(
         extension_id=safe_extension_id,
         surface_id=safe_surface_id,
     )
-    if not projection_path.exists():
-        raise ValueError("no published projection for the requested surface")
+    from .extensions_regular_file_io import read_regular_json
+
     try:
-        raw = json.loads(projection_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = read_regular_json(projection_path)
+    except FileNotFoundError as exc:
+        raise ValueError("no published projection for the requested surface") from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("published projection is unreadable") from exc
     if isinstance(raw, Mapping) and raw.get("extension_revision") != active_revision:
         raise ValueError("published projection belongs to another revision")
