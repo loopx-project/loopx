@@ -83,7 +83,7 @@ def assert_contains(text: str, needle: str, label: str) -> None:
         raise AssertionError(f"{label} missing {needle!r}")
 
 
-def validate_boundary(path: Path) -> None:
+def read_public(path: Path) -> str:
     text = read(path)
     try:
         label = str(path.relative_to(ROOT))
@@ -92,6 +92,7 @@ def validate_boundary(path: Path) -> None:
     for forbidden in FORBIDDEN_PUBLIC_STRINGS:
         if forbidden in text:
             raise AssertionError(f"{label} contains forbidden string {forbidden!r}")
+    return text
 
 
 def heading_level(line: str) -> int | None:
@@ -342,8 +343,7 @@ def validate_release_notes(
     material_fixes: Sequence[Mapping[str, object]] | None = None,
     channel_bodies: Mapping[str, str] | None = None,
 ) -> None:
-    validate_boundary(path)
-    body = read(path)
+    body = read_public(path)
     if body.count("```") % 2:
         raise AssertionError("release notes contain an unbalanced fenced code block")
 
@@ -556,10 +556,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    for path in [DOC, TEMPLATE, README, DOCS_INDEX, PRODUCT_INDEX, INSTALL_GUIDE]:
-        validate_boundary(path)
+    paths = (DOC, TEMPLATE, README, DOCS_INDEX, PRODUCT_INDEX, INSTALL_GUIDE)
+    checked = {path: read_public(path) for path in paths}
 
-    doc = compact(read(DOC))
+    doc = compact(checked[DOC])
     for required in [
         "Status: stable maintainer contract.",
         "## Supported Install And Update Paths",
@@ -579,6 +579,8 @@ def main() -> None:
         "when its Trusted Publisher gate passes, PyPI",
         "The version source is `loopx.__version__`, mirrored by `pyproject.toml`",
         "examples/release/release-version-contract-smoke.py",
+        "### Improve tests during every release",
+        "每次发布同步精简测试并提速",
         "## Compatibility Gate",
         "examples/release/codex-cli-no-clone-release-verification-smoke.py",
         "examples/release/release-readiness-doc-smoke.py",
@@ -660,7 +662,7 @@ def main() -> None:
     ]:
         assert_contains(doc, required, "release-readiness doc")
 
-    install_guide = compact(read(INSTALL_GUIDE))
+    install_guide = compact(checked[INSTALL_GUIDE])
     for required in [
         "### Verify The Active Layers",
         "loopx update check",
@@ -672,15 +674,15 @@ def main() -> None:
     ]:
         assert_contains(install_guide, required, "installation guide")
 
-    root_readme = read(README)
-    docs_index = read(DOCS_INDEX)
-    product_index = read(PRODUCT_INDEX)
+    root_readme = checked[README]
+    docs_index = checked[DOCS_INDEX]
+    product_index = checked[PRODUCT_INDEX]
     assert_contains(root_readme, "docs/product/release-readiness.md", "root README")
     assert_contains(docs_index, "product/release-readiness.md", "docs index")
     assert_contains(product_index, "release-readiness.md", "product index")
     assert_contains(product_index, "release-note-template.md", "product index")
 
-    template = read(TEMPLATE)
+    template = checked[TEMPLATE]
     for required in [
         "release-readiness.md#personal-feishu-release-guide",
         ENGLISH_DECISION_HEADING,

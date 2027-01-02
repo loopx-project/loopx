@@ -108,6 +108,23 @@ _COMPLETE_ZH_STABILITY = """### 稳定性与质量改进
 """
 
 
+def test_release_checks_one_snapshot_and_rereads_on_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    smoke = _load_smoke_module()
+    notes = tmp_path / "notes.md"
+    notes.write_text("incomplete", encoding="utf-8")
+    read = smoke.read
+
+    def replace_after_read(path: Path) -> str:
+        body = read(path)
+        notes.write_text(_base_notes(), encoding="utf-8")
+        return body
+
+    monkeypatch.setattr(smoke, "read", replace_after_read)
+    with pytest.raises(AssertionError, match="Release Decision"):
+        smoke.validate_release_notes(notes, surfaces=[], expect_no_optional_capability_changes=True)
+    smoke.validate_release_notes(notes, surfaces=[], expect_no_optional_capability_changes=True)
+
+
 def test_v245_six_fix_replay_catches_post_prep_omissions_and_buried_fixes(tmp_path: Path) -> None:
     smoke = _load_smoke_module()
     # Replay the exact pre-fix v2.4.5 tag shape:

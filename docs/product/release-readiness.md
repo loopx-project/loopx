@@ -665,6 +665,26 @@ If a source is unavailable, check access and rerun the command. Pass
 establish that an asset is missing. Always run the required online check again
 before promotion.
 
+### Improve tests during every release
+
+Use qualification timings and failures to find repeated work. Compare the
+existing suites and open PRs in both repositories before adding cases.
+While the frozen candidate runs, work on a separate branch. For each change:
+
+1. Keep the smallest reproducible journey and its failure case in the public
+   [L0/L1 VerifyTree](../../tests/verify_tree/README.md). Add missing recovery
+   or concurrency combinations to the private L2 pack. Keep L3 inputs private.
+   Link existing coverage when it already detects the fault.
+2. Prove the retained check catches the original failure and passes on the fix
+   before removing redundant setup or cases. Compare elapsed time, CPU time,
+   timeouts and coverage on the same workload with the same worker count.
+   Record the revisions, removed work and results in the release evidence.
+3. Review each PR at its exact head. Self-merge only with explicit maintainer
+   authorization covering that PR and repository. Preserve required checks
+   and independent reviews. Land improvements on main. For changes needed in
+   this release, follow the version branch procedure below and requalify
+   affected inputs. Keep all nine release checks.
+
 ### Freeze the version branch before qualification
 
 Select an approved full commit on main with stable ancestry. Use a clean
@@ -884,6 +904,8 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
    all surfaces pass.
 
 ### 多端协同发布执行流水线（中文精要）
+
+**每次发布同步精简测试并提速。** 根据耗时和失败记录，对照两仓现有用例和在途 PR，在独立分支优化。公仓 [L0/L1 VerifyTree](../../tests/verify_tree/README.md) 保留最小可复现流程和反例，私仓 L2 补齐恢复、并发等组合，L3 输入保持私有。已有覆盖可复用时直接引用。先验证保留用例能检出原故障且修复后通过，再删除重复准备步骤或用例。固定负载和并发数，对比实际耗时、CPU 时间、超时和覆盖范围，记录版本、删减项及结果。逐个评审 PR 的精确提交，仅在维护者明确授权的仓库和 PR 范围内自合并，保留必要检查与独立评审。优化先合入主线。本版必需的改动按版本分支流程回移并重验受影响项，保留九项发布检查。
 
 完整发布协同 **Core CLI / PyPI 与 `stable` 分支**、**Desktop 应用与签名热更新**、**`dsh-loopx-plugin`（GitHub Release + npm + `awesome-dsh-plugin`）** 及 **双语 Release Notes 与个人飞书使用指南**，按 5 个阶段并行推进：
 
