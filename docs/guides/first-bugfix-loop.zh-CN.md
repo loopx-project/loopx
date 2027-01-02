@@ -58,7 +58,10 @@ loopx doctor
 ```
 
 先处理 `doctor` 报出的 Python、Node.js 或 CLI 就绪问题。升级沿用同一个安装渠道，
-不要为了绕过环境错误同时安装多个互相竞争的副本。
+不要为了绕过环境错误同时安装多个互相竞争的副本。若机器保留了旧版 `~/.codex/loopx`
+与当前 `~/.loopx`，在此尚未接入的练习目录裸跑 `loopx doctor` 会提示
+`local_state_route: conflict`；可先执行 `loopx --runtime-root ~/.loopx doctor`
+核对当前运行时的 CLI 与 Node.js 就绪状态，迁移旧状态前再分别检查两个目录。
 
 - **Codex App：** 把复制出来的项目设为工作目录，在项目对话里发送下面的 `$loopx`
   请求。App 使用 heartbeat automation 自动续跑。
@@ -113,6 +116,7 @@ Codex App 中确认对应的 heartbeat automation 已实际保存。若当前宿
 
 | 看到什么 | 下一步检查什么 |
 | --- | --- |
+| `doctor` 报 `local_state_route: conflict` | 机器同时存在 `~/.loopx` 与旧版 `~/.codex/loopx` 且当前目录尚未生成 `.loopx/registry.json`；先用 `loopx --runtime-root ~/.loopx doctor` 检查就绪状态，迁移前分别核对两个目录 |
 | 找不到 `$loopx` | 在当前宿主使用的安装环境运行 `loopx workflow-skills --install`，必要时重启宿主 |
 | 只有初始化命令包，没有修复 | 在同一宿主完成上述激活，再接着做原任务，不另建 Goal |
 | Python 或导入错误 | 先修本机 Python 环境，再判断购物车逻辑 |
