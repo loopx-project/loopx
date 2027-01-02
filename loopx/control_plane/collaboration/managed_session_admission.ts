@@ -640,7 +640,7 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
-  const restartRecovery = isManagedRestartInterruptedTurn(prior);
+  const restartRecovery = isManagedRestartInterruptedTurn(prior, parsed, basis.journal);
   const transientPrehost = !review && result !== null && effects !== null
     && isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal);
   if (review) {
@@ -676,7 +676,7 @@ function quotaRecoveryAttempt(
       && isDeepStrictEqual(inspection.effects, [])
     );
     if (!restartable) return {retry_allowed: false};
-    return afterDelay("server_restarted");
+    return afterDelay(prior.error_code === "execution_worker_exited" ? prior.error_code : "server_restarted");
   }
   if (transientPrehost) {
     if (!sameRequest || !validTarget) return {retry_allowed: false};

@@ -98,6 +98,15 @@ export function beforeValidation(observation: JsonObject): boolean {
     });
 }
 
+/** The host result survived, but the caller lost the checkpoint acknowledgement.
+ * This observation alone grants neither another launch nor a settlement. */
+export function interruptedTaskValidation(result: JsonObject): boolean {
+  const observed = object(result.journal_observation);
+  return result.error_code == null && interruptedInvocation(result) && interruptedInvocationEffects(result)
+    && !("agent_selection" in result || "host_failure" in result || "scheduler" in result)
+    && observed.scope === "original_turn" && observed.status === "observed" && beforeValidation(observed);
+}
+
 export function beforeWriteback(observation: JsonObject): boolean {
   return beforePreparation(observation) && reachedWriteback(observation)
     && object(observation.recorded_effects).state_written === false;

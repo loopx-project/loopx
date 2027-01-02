@@ -137,13 +137,15 @@ export function isManagedPreDispatchFailure(turn: JsonObject): boolean {
     && PRE_DISPATCH_ERROR_CODES.has(turn.error_code);
 }
 
-/** True when Chat restarted or interrupted mid-turn before emitting any output or response.
- * Recovery still requires separate journal proof that zero state or quota committed. */
-export function isManagedRestartInterruptedTurn(turn: JsonObject): boolean {
+/** Losing a worker during preparation requires a positive journal match.
+ * Admission still verifies that the original host never started. */
+export function isManagedRestartInterruptedTurn(turn: JsonObject, slot: ManagedAttemptSlot, journal: unknown): boolean {
   return turn.response === null
     && turn.delta_count === 0
     && (
       (turn.status === "failed" && turn.error_code === "server_restarted")
+      || (turn.status === "failed" && turn.error_code === "execution_worker_exited"
+        && slot.kind === "advancement_bound" && journal === "present")
       || (turn.status === "interrupted" && turn.error_code == null)
     );
 }

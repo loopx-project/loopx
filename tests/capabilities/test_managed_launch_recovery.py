@@ -22,6 +22,105 @@ def _start_count(capture):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recorded_at", [0, 1, None])
+def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch, provider, recorded_at):
+    import time
+    from types import SimpleNamespace
+
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.control_plane.turn_driver import executor
+    from loopx.managed_runtime.session_poll import idle_for_poll
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    write, run = executor._write_journal, runtime._run_turn
+    journals = []
+    before = _start_count(capture)
+
+    class Exit(BaseException):
+        pass
+
+    def interrupt(path, snapshot, **kwargs):
+        if snapshot["host_attempt_count"] == 1:
+            if len(journals) == recorded_at:
+                write(path, snapshot, **kwargs)
+            journals.append(path)
+            raise Exit
+        return write(path, snapshot, **kwargs)
+
+    def worker(**kwargs):
+        try:
+            run(**kwargs)
+        except Exit:
+            pass
+
+    def offer():
+        return continuation.advance_idle_session(service, actor)
+
+    def lose_worker():
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_run_turn", worker)
+            fault.setattr(executor, "_write_journal", interrupt)
+            tid = offer()["turn_id"]
+            with runtime.lock:
+                done = runtime.turn_done_events.get((sid, tid))
+            assert done is None or done.wait(20)
+        assert idle_for_poll(runtime, store.load_session(sid), {})
+        prior = store.load_turn(sid, tid)
+        assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
+        return prior
+
+    prior = lose_worker()
+    assert offer() is None
+    now = time.time_ns() + 3_600_000_000_000
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: now))
+    op = prior["client_turn_id"].removeprefix("managed.")
+    probe = managed_retry.quota_recovery_probe(service, actor, todo_id=task)
+    for change in ({"_managed_source_thread_id": "other"}, {"_automatic_continuation": False},
+                   {"execution_dispatch": "committed"}, {"upstream_turn_id": "started"}):
+        assert probe(op, op, {**prior, **change}) is None
+    events = store.recovery_events(sid, prior["turn_id"])
+    with monkeypatch.context() as stop:
+        stopped = [events[0], {**events[1], "kind": "turn.interrupt_requested"}, events[2]]
+        stop.setattr(store, "recovery_events", lambda *args, **kwargs: stopped)
+        assert probe(op, op, prior) is None
+    with monkeypatch.context() as missing:
+        missing.setattr(managed_retry, "_launch_keys", lambda *_: (None, None))
+        assert offer() is None
+    assert _start_count(capture) == before
+    # An exit during recovery has its own journal and advances the same backoff.
+    saved = {}
+    for attempt, (suffix, seconds) in enumerate((("", 60), (".precommit-retry", 120), (".quota-retry.1", 240))):
+        if attempt:
+            prior = lose_worker()
+        assert prior["client_turn_id"] == "managed." + op + suffix
+        path = journals[attempt]
+        saved[path] = path.read_bytes()
+        assert json.loads(saved[path])["host_attempt_count"] == int(attempt == recorded_at)
+        end = datetime.fromisoformat(prior["completed_at"].replace("Z", "+00:00"))
+        due = int(end.timestamp() * 1000) + seconds * 1000
+        now = (due - 1) * 1_000_000
+        assert offer() is None
+        now = due * 1_000_000
+        if attempt == recorded_at:
+            assert offer() is None and _start_count(capture) == before
+            break
+    else:
+        retry = offer()
+        assert retry and retry["loopx_request"]["todo_id"] == task
+        assert retry["client_turn_id"] == "managed." + op + ".quota-retry.2"
+        result = finish(runtime, retry)["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert _start_count(capture) == before + 1
+        following = offer()
+        assert following["client_turn_id"] == "managed." + op + ".progress.1"
+        assert finish(runtime, following)["status"] == "completed"
+    assert all(path.read_bytes() == original for path, original in saved.items())
+
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_ended_worker_before_native_context_recovers_once(steward, tmp_path, monkeypatch, provider):
     from loopx.chat.runtime import WORKER_EXITED_CODE
     from loopx.managed_runtime.session_poll import idle_for_poll
@@ -178,6 +277,22 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
     # that the original transaction finished with its artifacts intact.
     _, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
     runs = root / "goals" / actor["goal_id"] / "runs"
+    if not portfolio:
+        # The original single task cannot yield paid progress without its
+        # debit. A missing row must not trigger a scan of unrelated journals.
+        index = runs / "index.jsonl"
+        snapshot = index.read_bytes()
+        kept = [line for line in snapshot.splitlines(keepends=True)
+                if json.loads(line)["classification"] != "quota_slot_spent"]
+        assert len(kept) == len(snapshot.splitlines()) - 1
+        try:
+            index.write_bytes(b"".join(kept))
+            with monkeypatch.context() as unpaid:
+                unpaid.setattr(managed_progress, "find_loopx_turn_key_by_instance",
+                               lambda *a, **kw: pytest.fail("scanned journals without a debit"))
+                assert recover() is None
+        finally:
+            index.write_bytes(snapshot)
     transaction, = (runs / ".transactions" / "quota-spend").glob("*.json")
     committed = transaction.read_bytes()
     record = json.loads(committed)
@@ -686,13 +801,14 @@ def test_managed_answer_rechecks_authority_before_discarding_it(steward, tmp_pat
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tmp_path, monkeypatch, provider, checkpoint):
     from loopx.capabilities.native_chat import managed_progress
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 
-    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint)
     store, runtime, *_ = steward
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
     registry, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
@@ -750,3 +866,34 @@ def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tm
     records = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("settlement_identity") == identity and row["classification"] == "quota_slot_spent"
                for row in records) == 1
+
+    from loopx.cli_commands.turn_settlement_probes import read_original_settlement
+
+    evidence = read_original_settlement(
+        registry_path=registry, runtime_root=root, goal_ref=saved["plan"].get("goal_ref"),
+        settlement_identity=managed_progress.SettlementIdentity(
+            actor["goal_id"], actor["agent_id"], task, request["turn_instance_id"],
+        ),
+    )
+    assert (evidence.replay_phase == managed_progress.ReceiptBoundReplayPhase.SETTLED) == checkpoint
+    # A committed repair can outlive the Chat event that announced it.
+    # Preserve the original failure and recover only from the original settlement.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "events_after", lambda *_: [])
+        recovered = managed_progress.recovered_progress(store, turn, controller=runtime)
+        if not checkpoint:
+            assert recovered is None
+            return
+        assert recovered and recovered["receipt"] == result["receipt"] and recovered["replayed"]
+        for override in ({"_automatic_continuation": False},
+                         {"loopx_request": {**request, "todo_id": "another"}},
+                         {"loopx_request": {**request, "turn_instance_id": "another"}}):
+            assert not managed_progress.recovered_progress(store, {**turn, **override}, controller=runtime)
+        observed = failure["journal_observation"]
+        for change in ({"completed_phases": ["host_execute"]},
+                       {"recovery_decision": {**observed["recovery_decision"], "reinvoke_host": True}},
+                       {"recorded_effects": {**observed["recorded_effects"], "quota_spent": True}}):
+            altered = {**failure, "journal_observation": {**observed, **change}}
+            bad = {**turn, "response": {**turn["response"], "native_loopx": altered}}
+            assert not managed_progress.recovered_progress(store, bad, controller=runtime)
+    assert capture.read_bytes() == history and json.loads(journal.read_bytes()) == result
