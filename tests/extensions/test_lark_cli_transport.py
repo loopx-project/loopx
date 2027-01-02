@@ -116,6 +116,7 @@ def test_channel_transport_runs_without_presentation_or_control_plane_sources(tm
     assert not (package / "extensions/lark/presentation").exists()
     assert not (package / "control_plane").exists()
     code = """
+import json
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -125,6 +126,13 @@ result = goal_channel_transport.call(cli_transport.default_subprocess_runner,
     [sys.executable, '-c', 'import json; print(json.dumps(dict(ok=True, message="complete")))'])
 assert result['returncode'] == 0
 assert goal_channel_transport.json_payload(result) == {'ok': True, 'message': 'complete'}
+# A partial installation cannot confirm an acknowledged message.
+row = dict(message_id="om_test", chat_id="oc_test", body=dict(content="complete"))
+assert goal_channel_transport.message_readback_verified(
+    runner=lambda *_: {"returncode": 0, "stdout": json.dumps({"data": {"items": [row]}})},
+    cli_bin="lark-cli", profile=None, identity="bot", message_id="om_test",
+    expected_text="complete", expected_chat_id="oc_test",
+) is False
 assert not any(name.startswith(('loopx.control_plane', 'loopx.extensions.lark.presentation'))
     for name in sys.modules)
 """

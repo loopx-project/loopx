@@ -128,13 +128,13 @@ def prepare_lark_reply(
     topic_root: str | None, limit: int | None, markdown: bool,
 ) -> PreparedLarkReply:
     # Keep message bodies and sender information out of the routing projection.
-    return _call_ts_outbound({
+    return cast(PreparedLarkReply, _call_ts_outbound({
         "op": "prepare_reply", "value": text, "limit": limit, "preserveFormat": markdown,
         "policy": policy, "topicRoot": topic_root,
         "source": None if source is None else {
             key: source.get(key) for key in ("chat_type", "chat_mode", "thread_id", "root_id", "parent_id")
         },
-    })
+    }))
 
 
 def split_lark_outbound_text(
@@ -183,3 +183,22 @@ def lark_readback_matches_outbound(
             "verifiedBotAliases": dict(verified_bot_aliases) if verified_bot_aliases is not None else None,
         })
     )
+
+
+def lark_goal_channel_readback_matches(
+    *, payload: Mapping[str, Any], message_id: str, expected_text: str,
+    expected_chat_id: str | None, expected_goal_id: str | None,
+    allow_missing_chat_id: bool = False,
+) -> bool:
+    return invoke_ts_module_export(
+        _TS_OUTBOUND_MODULE,
+        "larkGoalChannelReadbackMatches",
+        {
+            "payload": dict(payload),
+            "messageId": message_id,
+            "expectedText": expected_text,
+            "expectedChatId": expected_chat_id,
+            "expectedGoalId": expected_goal_id,
+            "allowMissingChatId": allow_missing_chat_id,
+        },
+    ) is True

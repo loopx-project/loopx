@@ -31,10 +31,12 @@ from .goal_channel_contracts import (
     semantic_key,
     serialize_goal_binding_mutation,
 )
+from .identity_shapes import (
+    LARK_APP_ID_PATTERN as APP_ID_PATTERN,
+    LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
+    LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
+)
 from .goal_channel_transport import (
-    APP_ID_PATTERN,
-    CHAT_ID_PATTERN,
-    MESSAGE_ID_PATTERN,
     auth_verified,
     call,
     chat_verified,
@@ -169,7 +171,7 @@ def deliver_blocked_notices(
         "readback_verified": False,
         "delivery_postcondition": {"satisfied": True, "blocks_delivery": False},
     }
-    if not enabled:
+    if raw_binding is None or not enabled:
         return result
     result["delivery_postcondition"]["satisfied"] = not notices
     if not external_sink_delivery_authorized:
@@ -232,6 +234,13 @@ def deliver_blocked_notices(
         return result
     receipts = _mapping(raw_binding.get("receipts"))
     changed = _reconcile_receipts(receipts, observed, notices=notices)
+
+    def save_receipts() -> None:
+        save_goal_binding(
+            binding_path=binding_path, payload=payload, goal_id=goal_id,
+            binding={**raw_binding, "receipts": receipts},
+        )
+
     candidates = []
     for notice in notices:
         # A verified steward gate message already explained this exact blocker.
@@ -258,10 +267,19 @@ def deliver_blocked_notices(
                 and existing.get("state") == BlockedNoticeReceiptState.DELIVERED):
             delivered += 1
             continue
-        if not existing.get("delivery_text") and (existing.get("message_id") or (
+        message_id = existing.get("message_id")
+        sent = message_id is not None or existing.get("state") in (
+            BlockedNoticeReceiptState.SENT_UNVERIFIED, BlockedNoticeReceiptState.DELIVERED,
+        )
+        if sent and (not isinstance(message_id, str) or not MESSAGE_ID_PATTERN.fullmatch(message_id)):
+            result.update(ok=False, status="blocked", blocker="readback_mismatch")
+            continue
+        cached = existing.get("delivery_text")
+        attempted = sent or (
             _counter(existing, "attempt_count") > 0
             and existing.get("failure_code") != "steward_notice_unavailable"
-        )):
+        )
+        if attempted and (not isinstance(cached, str) or not cached.strip()):
             # Historical provider attempts did not save their template body.
             # Never replace that body under an already attempted provider key.
             receipts[key] = {**existing, "failure_code": "notification_body_unavailable"}
@@ -284,7 +302,7 @@ def deliver_blocked_notices(
                      (quota_packet.get("blocked_priority_fallback") or {}).get("selected_executable")}}
         try:
             message = render_channel_notice(
-                cached_text=existing.get("delivery_text"),
+                cached_text=cached,
                 facts=facts, synthesizer=synthesizer,
                 registry_path=registry_path, runtime_root=runtime_root,
                 binding_path=binding_path, goal_id=goal_id, chat_id=chat_id,
@@ -296,55 +314,55 @@ def deliver_blocked_notices(
             changed = True
             continue
         existing = {**existing, "delivery_text": message}
-        receipts[key] = existing
-        save_goal_binding(binding_path=binding_path, payload=payload, goal_id=goal_id,
-                          binding={**raw_binding, "receipts": receipts})
-        send = call(
-            runner,
-            lark_args(
-                cli_bin=cli_bin, profile=profile,
-                tail=[
-                    "im", "+messages-send", "--chat-id", chat_id,
-                    "--text", message, "--idempotency-key", provider_idempotency_key(key),
-                    "--as", "bot", "--format", "json",
-                ],
-            ),
-        )
-        message_id = find_first_string(json_payload(send), {"message_id"}, MESSAGE_ID_PATTERN) or ""
-        if send.get("returncode") != 0 or not message_id:
-            receipts[key] = {
-                **existing, "state": BlockedNoticeReceiptState.PENDING,
-                "readback_verified": False, "failure_code": "provider_api_failed",
-            }
-            result.update(ok=False, status="provider_api_failed", blocker="provider_api_failed")
-        else:
-            result["external_write_performed"] = True
-            verified = message_readback_verified(
-                runner=runner, cli_bin=cli_bin, profile=profile, identity="bot",
-                message_id=message_id, expected_text=message,
+        if message_id is None:
+            receipts[key] = existing
+            save_receipts()
+            send = call(
+                runner,
+                lark_args(
+                    cli_bin=cli_bin, profile=profile,
+                    tail=[
+                        "im", "+messages-send", "--chat-id", chat_id,
+                        "--text", message, "--idempotency-key", provider_idempotency_key(key),
+                        "--as", "bot", "--format", "json",
+                    ],
+                ),
             )
-            sent_at = now_iso()
-            receipts[key] = {
-                **existing, "message_id": message_id, "sent_at": sent_at,
-                "verified_at": sent_at if verified else None, "readback_verified": verified,
-                "state": (BlockedNoticeReceiptState.DELIVERED if verified
-                          else BlockedNoticeReceiptState.SENT_UNVERIFIED),
-            }
-            receipts[key].pop("failure_code", None)
-            if verified:
-                delivered += 1
-            else:
-                result.update(ok=False, status="sent_unverified", blocker="readback_mismatch")
-        mutable = {**raw_binding, "receipts": receipts}
-        save_goal_binding(
-            binding_path=binding_path, payload=payload, goal_id=goal_id, binding=mutable,
+            message_id = find_first_string(json_payload(send), {"message_id"}, MESSAGE_ID_PATTERN)
+            if send.get("returncode") != 0 or not message_id:
+                receipts[key] = {
+                    **existing, "state": BlockedNoticeReceiptState.PENDING,
+                    "readback_verified": False, "failure_code": "provider_api_failed",
+                }
+                result.update(ok=False, status="provider_api_failed", blocker="provider_api_failed")
+                save_receipts()
+                changed = False
+                continue
+            result["external_write_performed"] = True
+            existing.update(message_id=message_id, sent_at=now_iso())
+
+        # Commit the provider acknowledgment before reading. A later refresh
+        # can retry this lookup even if the process stops inside the first one.
+        existing.update(
+            state=BlockedNoticeReceiptState.SENT_UNVERIFIED, readback_verified=False, verified_at=None,
         )
+        existing.pop("failure_code", None)
+        receipts[key] = existing
+        save_receipts()
         changed = False
-    if changed:
-        save_goal_binding(
-            binding_path=binding_path, payload=payload, goal_id=goal_id,
-            binding={**raw_binding, "receipts": receipts},
+        if not message_readback_verified(
+            runner=runner, cli_bin=cli_bin, profile=profile, identity="bot",
+            message_id=message_id, expected_text=message, expected_chat_id=chat_id,
+        ):
+            result.update(ok=False, status="sent_unverified", blocker="readback_mismatch")
+            continue
+        existing.update(
+            state=BlockedNoticeReceiptState.DELIVERED, readback_verified=True, verified_at=now_iso(),
         )
+        delivered += 1
+        changed = True
+    if changed:
+        save_receipts()
     result["delivered_count"] = delivered
     result["pending_count"] = len(notices) - delivered
     result["deferred_count"] = deferred

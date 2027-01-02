@@ -35,11 +35,11 @@ from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ...control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from .goal_channel_notice import render_channel_notice
 from .identity_shapes import (
+    LARK_APP_ID_PATTERN as APP_ID_PATTERN,
     LARK_CHAT_ID_SEARCH as CHAT_ID_PATTERN,
     LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
 )
 from .goal_channel_transport import (
-    APP_ID_PATTERN,
     auth_verified,
     call,
     chat_verified,
@@ -359,6 +359,10 @@ def doctor_lark_goal_channel(
             identity="bot",
             message_id=pinned_message_id,
             expected_text=f"LoopX Goal: {goal_id}",
+            expected_goal_id=goal_id,
+            expected_chat_id=chat_id,
+            # A separate pin lookup below verifies this chat even on older CLIs.
+            allow_missing_chat_id=True,
         )
         and pin_readback_verified(
             runner=runner,
@@ -642,18 +646,22 @@ def notify_lark_goal_channel_gate(
     question = public_safe_compact_text(quota_packet.get("gate_prompt")
         or quota_packet.get("operator_question") or quota_packet.get("reason")
         or "A human decision is required.", limit=900)
-    facts = {"goal_id": goal_id,
-        "objective": public_safe_compact_text(goal_objective(goal), limit=500),
-        "decision_notice": _gate_notice_projection(goal_id=goal_id, quota_packet=quota_packet),
-        "continuation": quota_packet.get("blocked_priority_fallback") or {},
-        "kanban_url": str(kanban.get("base_url") or "")}
+    decision = _gate_notice_projection(goal_id=goal_id, quota_packet=quota_packet)
     requests = (quota_packet.get("request_snapshot") or {}).get("items", [])
     blockers, _ = collect_blocked_transition_notices({"attention_queue": {"items": [{
         "goal_id": goal_id, "user_todos": {"items": requests}}]}}, goal_id, quota_packet,
         fallback_assessed=bool(quota_packet.get("blocked_priority_fallback")))
-    request_ids = {r["request_id"] for r in facts["decision_notice"]["items"]}
-    facts["blockers"] = [b for b in blockers if b["task"]["todo_id"] in request_ids]
-    covered_blockers = {b["blocker_identity"]: b["blocker_revision"] for b in facts["blockers"]}
+    request_ids = {item["request_id"] for item in decision["items"]}
+    selected = [b for b in blockers if b["task"]["todo_id"] in request_ids]
+    covered_blockers = {b["blocker_identity"]: b["blocker_revision"] for b in selected}
+    facts = {
+        "goal_id": goal_id,
+        "objective": public_safe_compact_text(goal_objective(goal), limit=500),
+        "decision_notice": decision,
+        "continuation": quota_packet.get("blocked_priority_fallback") or {},
+        "kanban_url": str(kanban.get("base_url") or ""),
+        "blockers": selected,
+    }
     gate_identity = quota_human_gate_identity(quota_packet)
     state_generation = quota_human_gate_state_generation(quota_packet)
     reminder_generation = quota_human_gate_reminder_generation(quota_packet)
