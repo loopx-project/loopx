@@ -3238,6 +3238,7 @@ export const ja: Messages = {
   },
   'loopx.objective': '目標',
   'loopx.notConnected': 'LoopX コアは未接続です（プロキシ未整備または Python サービス停止中）。',
+  'loopx.storageUpgradeRequired': 'この目標はストレージの更新が必要です。所有者がバックアップを作成し、loopx coordination-shadow prepare-import --help でインポートの手順を確認してください。移行後に再試行してください。',
   'loopx.coreDown': 'LoopX コアに接続できません。しばらくしてからもう一度お試しください。',
   'loopx.badData': (detail: string) => `LoopX 状態の解析に失敗：${detail}`,
   'loopx.unavailable': (detail: string) => `LoopX コアは利用できません：${detail}`,

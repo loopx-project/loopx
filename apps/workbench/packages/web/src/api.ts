@@ -1,7 +1,7 @@
 import type { LarkBotEventConflict } from '@loopx/lark';
 import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
-import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
+import { goalDetailUnavailable, parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
 import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
@@ -2583,6 +2583,7 @@ export class Api {
     try {
       answer = await this.request('GET', `/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, undefined, { signal });
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 503) throw goalDetailUnavailable(cause.details);
       if (cause instanceof ApiError) throw new LoopxStatusError(cause.status === 404 ? 'not-connected' : 'unavailable', cause.message);
       throw cause;
     }

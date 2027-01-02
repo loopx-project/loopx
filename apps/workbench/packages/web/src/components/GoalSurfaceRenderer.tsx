@@ -58,7 +58,7 @@ type Load =
     document: GoalSurfaceDocument;
     detail?: LoopxGoalDetail;
     exploration?: LoopxGoalDetail;
-    detailFailed?: boolean;
+    detailFailure?: string;
     previous?: GoalSurfaceDocument['dataModel'];
     unobserved?: boolean;
     emptyLocal?: boolean;
@@ -294,10 +294,14 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         if (stage === null) setCurrent(saved.document.stage);
         const explore = !saved.refused && saved.document.stage === 'explore';
         const exploration = explore && 'value' in detail && detail.value.goalId === goalId ? detail.value : undefined;
+        const failure = 'cause' in detail ? loopxFailureOf(detail.cause) : null;
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
           detail: 'value' in detail && detail.value.goalId === goalId ? detail.value : undefined,
-          exploration, detailFailed: explore && !exploration && saved.document.source === 'synthesized',
+          exploration,
+          detailFailure: explore && !exploration && saved.document.source === 'synthesized'
+            ? failure?.kind === 'canonical_authority_required' ? failureLabel(failure) : t('loopx.home.readFailed')
+            : undefined,
           unobserved: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
@@ -457,7 +461,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       }
       // The stream may be down. Only use the checked POST result if no newer notification won.
       setSnapshot(previous => previous?.load.kind === 'ready' ? {
-        ...previous, load: { ...previous.load, document: saved.document, detailFailed: false, refused: null },
+        ...previous, load: { ...previous.load, document: saved.document, detailFailure: undefined, refused: null },
       } : previous);
       setGeneration(saved.document.generation);
       if (answer.toast) setOutcome({ actionId: 'regenerate_surface', ok: true, message: answer.toast });
@@ -708,8 +712,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         <button type="button" className="gs-outcome-close" aria-label={t('common.close')} onClick={() => setOutcome(null)}><IconClose size={12} /></button>
       </p>}
 
-    {ready?.detailFailed && renderExploration && <div className="goal-failure goal-home-failure" role="alert">
-      <IconAlertTriangle size={19} /><div>{t('loopx.home.readFailed')}</div>
+    {ready?.detailFailure && renderExploration && <div className="goal-failure goal-home-failure" role="alert">
+      <IconAlertTriangle size={19} /><div>{ready.detailFailure}</div>
       <button type="button" className="ghost" disabled={reading} onClick={reload}>{t('common.retry')}</button>
     </div>}
     {document && ready && !ready.live && <p className="gs-notice" role="status">

@@ -3240,6 +3240,7 @@ export const zh = {
   },
   'loopx.objective': '目标',
   'loopx.notConnected': 'LoopX 核心尚未接入（反代未就绪或 Python 服务未启动）。',
+  'loopx.storageUpgradeRequired': '此目标需要升级存储。请由所有者先备份，再用 loopx coordination-shadow prepare-import --help 查看导入预览说明。迁移后重试。',
   'loopx.coreDown': '暂时无法连接 LoopX 核心服务，请稍后重试。',
   'loopx.badData': (detail: string) => `LoopX 状态解析失败：${detail}`,
   'loopx.unavailable': (detail: string) => `LoopX 核心暂不可用：${detail}`,

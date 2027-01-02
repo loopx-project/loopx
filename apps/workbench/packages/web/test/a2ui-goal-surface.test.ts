@@ -868,11 +868,15 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     assert.ok(shown().includes(t('loopx.home.readFailed')));
     assert.ok(!shown().includes('Explore g'));
     assert.equal(byAction(renderer, 'run_probe').length, 1, 'the independent, valid surface remains available');
+    answers[detailPath] = () => Response.json({ error_code: 'canonical_authority_required' }, { status: 503 });
+    await refresh({});
+    assert.ok(shown().includes(t('loopx.storageUpgradeRequired')));
     answers[detailPath] = readDetail;
     await act(async () => buttonSaying(renderer, t('common.retry')).props.onClick());
     await settle();
     assert.ok(shown().includes('Explore g'));
     assert.ok(!shown().includes(t('loopx.home.readFailed')));
+    assert.ok(!shown().includes(t('loopx.storageUpgradeRequired')));
     assert.equal(posts().length, 0);
     await refresh({ source: 'agent_override' });
     assert.equal(monitoring().length, 0);
