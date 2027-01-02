@@ -96,7 +96,7 @@ function scope(head: JsonObject, goalRef: WireExactGoalRef): JsonObject | null {
   need(value.authority_digest === canonicalAuthoritySha256({goal_ref: goalRef, authority_registry: registry}), "direction authority digest mismatch");
   return value;
 }
-function usage(head: JsonObject, goalRef: WireExactGoalRef): JsonObject[] {
+function usageRecords(head: JsonObject, goalRef: WireExactGoalRef) {
   const rows = head.material_usage_receipts ?? [];
   need(Array.isArray(rows) && rows.length <= GOAL_DIRECTION_LIMITS.receipts, "material usage receipt capacity exceeded");
   const ids = new Set();
@@ -114,8 +114,11 @@ function usage(head: JsonObject, goalRef: WireExactGoalRef): JsonObject[] {
     need(receipt.outcome==="unavailable"?receipt.observed_revision===null:
       typeof receipt.observed_revision==="string"&&ENVELOPED_SHA256_PATTERN.test(receipt.observed_revision),"usage receipt revision invalid");
     need(!ids.has(id), "duplicate usage receipt identity");ids.add(id);
-    return receipt;
+    return {read_operation_id:value.read_operation_id, delivery_digest:value.delivery_digest, receipt};
   });
+}
+function usage(head: JsonObject, goalRef: WireExactGoalRef): JsonObject[] {
+  return usageRecords(head,goalRef).map(row=>row.receipt);
 }
 /** Keep the bounded current read model, retaining every displaced record in the
  * same atomic command receipt/journal. Never evict another Agent/material.
@@ -286,9 +289,19 @@ export async function executeDirectionOperation(store: AuthorityStore, value: un
       "read offer belongs to a different Goal/Agent/operation");
     need(read.delivery_digest===hash(request.delivery_digest)&&read.delivery_digest===canonicalAuthoritySha256(offer),"read delivery acknowledgement differs from original offer");
     currentMaterial(loaded.head,goalRef,{...offer,material_id:offer.material_id});
-    const rows=usage(loaded.head,goalRef);
+    const records=usageRecords(loaded.head,goalRef);
+    const rows=records.map(row=>row.receipt);
     const receiptId="read_"+createHash("sha256").update(canonicalAuthoritySha256({goal_ref:goalRef,agent_id:actor,read_operation_id:readId})).digest("hex").slice(0,24);
-    const existing=rows.find(row=>row.receipt_id===receiptId);
+    // Either identifier claims this offer. A second claim or a conflicting
+    // observation must not become a successful no-change acknowledgement.
+    const claims=records.filter(row=>row.read_operation_id===readId || row.receipt.receipt_id===receiptId);
+    const existing=claims[0]?.receipt;
+    if(existing) {
+      need(claims.length===1 && claims[0].read_operation_id===readId && claims[0].delivery_digest===read.delivery_digest
+        && existing.receipt_id===receiptId && existing.agent_id===actor && existing.material_id===offer.material_id
+        && existing.outcome==="read" && existing.observed_revision===offer.required_revision,
+        "retained usage conflicts with the original material read offer");
+    }
     need(existing || (offer.usage_basis_sha256 === undefined
       ? Number(scope(loaded.head,goalRef)?.usage_generation ?? 0) === 0
         && rows.filter(r=>r.agent_id===actor&&r.material_id===offer.material_id).length===offer.usage_count

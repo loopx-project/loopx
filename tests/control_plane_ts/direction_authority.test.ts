@@ -19,6 +19,76 @@ const material={material_id:"contract",purpose:"Preserve the agreed outcome",top
 function request(operation:string,fields:JsonObject={}):JsonObject{return {operation,goal_ref,source,actor_agent_id:"agent-a",
   observed_at:"2026-10-13T01:00:00.001Z",dry_run:false,...fields};}
 for(const provider of ["file","sqlite"] as const){
+ test(`${provider}: re-acknowledgement requires the retained usage to match the offer`,async t=>{
+  const folder=await mkdtemp(join(tmpdir(),"direction-ack-"));t.after(()=>rm(folder,{recursive:true,force:true}));
+  const open=():AuthorityStore=>provider==="file"?new FileAuthorityStore(folder,goal_ref.goal_id):new SqliteAuthorityStore(folder,goal_ref.goal_id);
+  const invoke=(r:JsonObject)=>executeDirectionOperation(open(),r,async()=>true);
+  const load=async()=>{
+    const state=await open().loadAuthority();
+    assert.ok(state.status==="loaded");
+    return state;
+  };
+  const seed=await open().commitAuthority({expected_provider_revision:null,operation_id:"seed",events:[],receipts:[],
+    next_projection:{goal_id:goal_ref.goal_id,todos:[],leases:[]}});
+  assert.ok(seed.status==="applied");
+  const config=await invoke(request("configure",{actor_agent_id:null,operation_id:"configure",
+    expected_provider_revision:seed.provider_revision,materials:[material]}));
+  const offered=await invoke(request("offer_read",{operation_id:"read",material_id:material.material_id,
+    required_revision:material.revision,authority_digest:config.authority_digest,source_ref_sha256:material.source_ref_sha256,
+    source:{...source,material_observation:{revision:material.revision,content_sha256:sha("original material"),
+      source_ref_sha256:material.source_ref_sha256,byte_count:17}}}));
+  const ack=(operation_id:string)=>request("acknowledge",{operation_id,read_operation_id:"read",delivery_digest:offered.delivery_digest});
+  assert.equal((await invoke(ack("first"))).status,"applied");
+  const before=await load();
+  const records=before.head.material_usage_receipts as JsonObject[];
+  assert.equal(records.length,1);
+  const record=records[0], receipt=record.receipt as JsonObject;
+  assert.equal(record.read_operation_id,"read");
+  assert.equal(record.delivery_digest,offered.delivery_digest);
+  assert.equal(receipt.observed_revision,material.revision);
+  const original=await open().readReceipt("first");
+  assert.ok(original.status==="found");
+  assert.equal(original.receipts.length,1);
+  assert.deepEqual((original.receipts[0].result as JsonObject).receipt,receipt);
+  const again=await invoke(ack("again"));
+  assert.equal(again.status,"no_change");
+  assert.equal(again.changed,false);
+  const confirmed=await load();
+  assert.deepEqual(confirmed.head,before.head);
+  const journal=await open().readReceipt("again");
+  assert.ok(journal.status==="found");
+  assert.equal(journal.cursor,confirmed.cursor);
+  assert.equal(journal.receipts.length,1);
+  assert.deepEqual((journal.receipts[0].result as JsonObject).receipt,receipt);
+  assert.equal((await invoke(ack("again"))).status,"replayed");
+  assert.deepEqual(await open().readReceipt("again"),journal);
+  assert.deepEqual(await load(),confirmed);
+
+  // Commit structurally valid, contradictory history. A new command for
+  // the same offer must neither bless the contradiction nor repair it.
+  const altered=(fields:JsonObject)=>({...record,receipt:{...receipt,...fields}});
+  const conflicts:Record<string,JsonObject[]>={
+    revision:[altered({observed_revision:`sha256:${sha("other")}`})],
+    agent:[altered({agent_id:"agent-b"})],
+    material:[altered({material_id:"other"})],
+    unavailable:[altered({outcome:"unavailable",observed_revision:null})],
+    digest:[{...record,delivery_digest:sha("different delivery")}],
+    operation:[{...record,read_operation_id:"another-read"}],
+    identity:[altered({receipt_id:"another-receipt"})],
+    duplicate:[record,altered({receipt_id:"another-receipt"})],
+  };
+  for(const [name,rows] of Object.entries(conflicts)){
+    const saved=await open().commitAuthority({expected_provider_revision:(await load()).provider_revision,
+      operation_id:`seed-${name}`,events:[],receipts:[],next_projection:{...before.head,material_usage_receipts:rows}});
+    assert.equal(saved.status,"applied");
+    const prior=await load(), id=`retry-${name}`;
+    assert.deepEqual(prior.head.material_usage_receipts,rows);
+    await assert.rejects(invoke(ack(id)),/retained usage/,name);
+    assert.deepEqual(await load(),prior);
+    assert.equal((await open().readReceipt(id)).status,"missing");
+    assert.deepEqual(await open().readReceipt("first"),original);
+  }
+ });
  test(`${provider}: acknowledged delivery replays only its own exact source and preserves work`,async t=>{
   const folder=await mkdtemp(join(tmpdir(),"direction-owner-"));t.after(()=>rm(folder,{recursive:true,force:true}));
   const store:AuthorityStore=provider==="file"?new FileAuthorityStore(folder,goal_ref.goal_id):new SqliteAuthorityStore(folder,goal_ref.goal_id);
