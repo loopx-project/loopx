@@ -268,6 +268,9 @@ class SForgeWorker(CodexAgent):
                 raise ValueError("Warm checkpoint continuation requires a planned native heartbeat worker")
             if getattr(warm_start, "native_child_limit", None) != self.native_child_limit:
                 raise ValueError("Worker native child limit differs from the warm start request")
+            if (getattr(warm_start, "stride_from_turns", None) is not None
+                    and warm_start.normal_cadence != self.replan_after_turns):
+                raise ValueError("Declared warm stride differs from worker cadence")
             warm_start.verify(cwd)
         self.profile, self.cwd = profile, cwd
         if feedback not in FEEDBACK_MODES:
@@ -635,13 +638,15 @@ class SForgeWorker(CodexAgent):
             self.runtime._phase_number = 1
             if self.runtime.execution.uses_loopx:
                 if self.warm_start is not None:
-                    # The sealed Goal, task graph, review counters and strategy
-                    # are the continuing state. Do not bootstrap, seed another
-                    # task, or reset an existing configuration during restore.
-                    if self.native_child_limit is not None:
+                    source_turns = getattr(self.warm_start, "stride_from_turns", None)
+                    # Check child authority and planning horizon before changing the receiver.
+                    if source_turns is not None:
+                        asyncio.run(self.runtime._verify_phase_configuration(
+                            self.environment, cwd=self.cwd, source_turns=source_turns))
+                    elif self.native_child_limit is not None:
                         asyncio.run(self.runtime._verify_phase_configuration(self.environment, cwd=self.cwd))
                     asyncio.run(self.runtime._write_task_document(self.environment, result.stdout))
-                    if self.native_child_limit is None:
+                    if self.native_child_limit is None and source_turns is None:
                         asyncio.run(self.runtime._verify_phase_configuration(self.environment, cwd=self.cwd))
                 else:
                     asyncio.run(self.runtime._prepare_phase(self.environment, result.stdout, cwd=self.cwd))
@@ -655,7 +660,15 @@ class SForgeWorker(CodexAgent):
             else:
                 asyncio.run(self.runtime._write_task_document(self.environment, result.stdout))
             if self.warm_start is not None:
-                self._warm_command("context")
+                value = self._warm_command("context")
+                source_turns = getattr(self.warm_start, "stride_from_turns", None)
+                if source_turns is not None:
+                    stride = value.get("stride") or {}
+                    if (stride.get("from_turns") != source_turns or stride.get("to_turns") != self.replan_after_turns
+                            or stride.get("checkpoint_sha256") != self.warm_start.sha256
+                            or not stride.get("session_id") or stride["session_id"] != value["session"]["session_id"]):
+                        raise RuntimeError("Checkpoint stride receipt differs from the requested comparison")
+                    asyncio.run(self.runtime._verify_phase_configuration(self.environment, cwd=self.cwd))
             if self.warm_start is not None and not self._config.agent_api_base_url:
                 auth = Path(os.environ["CODEX_AUTH_JSON_PATH"]).resolve()
                 asyncio.run(self.environment.upload_file(auth, f"{_CODEX_HOME}/auth.json"))
@@ -733,6 +746,7 @@ class SForgeWorker(CodexAgent):
                 raise RuntimeError("Checkpoint context receipt is unavailable")
             value = json.loads(receipt.stdout)
             (self.log_dir / "checkpoint-context.json").write_text(json.dumps(value))
+            return value
 
     def _install_workspace_instructions(self):
         """Preserve task instructions and verify the policy before model entry."""

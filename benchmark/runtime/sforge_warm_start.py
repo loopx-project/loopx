@@ -40,6 +40,7 @@ class WarmStart:
     destination_config: Path | None = None
     research_sidecar: bool = False
     native_child_limit: int | None = None
+    stride_from_turns: int | None = None
 
     def _selected_research(self, metadata: dict):
         from .research_artifacts import selected_research_components
@@ -80,7 +81,10 @@ class WarmStart:
         if (native["guest_workspace"] != workspace or native["guest_home"] != _CODEX_HOME
                 or not same):
             raise ValueError("Warm start paths, configuration or destination lineage differ")
-        _loopx_components(self.root, metadata, Path(workspace))
+        state = _loopx_components(self.root, metadata, Path(workspace))
+        if self.stride_from_turns is not None:
+            _check_stride(state[1][1], self.stride_from_turns, self.normal_cadence,
+                          self.fresh_replan, self.destination_config)
         from loopx.hosts.codex_checkpoint import checkpoint_destination_config
         from .codex import Execution
 
@@ -170,6 +174,8 @@ class WarmStart:
             protected_files.append(target)
         if research:
             payload["research_component_ids"] = [key for key, _, _ in research]
+        if self.stride_from_turns is not None:
+            payload["stride_from_turns"] = self.stride_from_turns
         if self.fresh_replan:
             payload["fresh_replan"] = True
         with tempfile.TemporaryDirectory() as folder:
@@ -447,6 +453,75 @@ def admit_warm_session(env: dict[str, str], declaration: dict) -> dict:
     return result
 
 
+def _check_stride(source, before, after, fresh_replan, destination_config):
+    if (any(type(n) is not int or not 1 <= n <= 6 for n in (before, after))
+            or fresh_replan is not False or destination_config is not None):
+        raise ValueError("Stride requires a single effective-Turn treatment on the original session")
+    original = json.loads(source.read_bytes())
+    profile = original["goals"][0].get("execution_profile", {})
+    cadence = profile.get("replan_after_effective_turns")
+    if type(cadence) is not int or cadence != before or "replan_after_completed_todos" in profile:
+        raise ValueError("Checkpoint differs from the declared source stride")
+    return original
+
+
+def _apply_stride(env, declaration, native, receipt):
+    """Change only the isolated, bound receiver. Never relax the source seal."""
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+    from loopx.execution_profile import apply_goal_execution_profile_change
+    from loopx.file_lock import write_json_atomic
+
+    registry = Path(_REGISTRY)
+    if (env["LOOPX_REGISTRY"] != _REGISTRY or env["LOOPX_RUNTIME_ROOT"] != _LOOPX_RUNTIME
+            or registry.resolve(strict=True) != registry or receipt.resolve() != receipt
+            or native.get("session_binding_admitted") is not True or native.get("history_verified") is not True
+            or not native.get("session_id")):
+        raise ValueError("Stride requires a verified native binding in its isolated receiver")
+    unit = Path(declaration["root"])
+    metadata = json.loads((unit / "checkpoint.json").read_bytes())["point_metadata"]
+    source = _loopx_components(unit, metadata, Path(env["LOOPX_PROJECT"]))[1][1]
+    before, after = declaration["stride_from_turns"], declaration["normal_cadence"]
+    expected = _check_stride(source, before, after, declaration.get("fresh_replan", False),
+                             declaration.get("destination_config"))
+    source_hash = metadata["loopx_state"]["registry_sha256"]
+    if before != after:
+        apply_goal_execution_profile_change(expected["goals"][0], turn_granularity=None,
+            replan_after_completed_todos=None, clear_replan_after_completed_todos=False,
+            replan_after_effective_turns=after)
+    intent = dict(checkpoint_sha256=declaration["sha256"], source_registry_sha256=source_hash,
+                  session_id=native["session_id"], from_turns=before, to_turns=after)
+    with project_registry_transaction(registry, operation="configure_goal") as transaction:
+        _phase_read_timeout(declaration, 90)
+        current = hashlib.sha256(registry.read_bytes()).hexdigest()
+        saved = None
+        if receipt.exists():
+            saved = json.loads(receipt.read_bytes())
+            if saved != intent and saved != {**intent, "registry_sha256": current}:
+                raise ValueError("Stride receipt or receiver changed")
+        else:
+            if current != source_hash:
+                raise ValueError("Unreceipted stride receiver differs from the seal")
+            write_json_atomic(receipt, intent, mode=0o600, fsync_directory=True)
+        if before != after and current == source_hash and (saved is None or saved == intent):
+            result = configure_goal(registry_path=registry, goal_id=declaration["goal_id"],
+                execution_replan_after_turns=after, execute=True, _registry_transaction=transaction)
+            if not result["ok"] or not result["written"] or result["changed_fields"] != ["execution_profile"]:
+                raise ValueError("Stride configuration was not isolated")
+        raw = registry.read_bytes()
+        actual = json.loads(raw)
+        if before != after:
+            expected["updated_at"] = actual.get("updated_at")
+        # Type-sensitive comparison prevents JSON true from matching a count of one.
+        if (json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True)
+                or (before == after and current != source_hash)):
+            raise ValueError("Unexpected registry change during stride recovery")
+        committed = {**intent, "registry_sha256": hashlib.sha256(raw).hexdigest()}
+        if saved != committed:
+            write_json_atomic(receipt, committed, mode=0o600, fsync_directory=True)
+        return committed
+
+
 def prepare_context(env: dict[str, str], declaration: dict) -> dict:
     """Verify native continuation of the complete retained Goal; seed no work."""
     if any(env[key] != declaration[field] for key, field in
@@ -455,7 +530,14 @@ def prepare_context(env: dict[str, str], declaration: dict) -> dict:
     _phase_read_timeout(declaration, 90)
     native = admit_warm_session(env, declaration)
     _prepare_native_skills(Path(env["CODEX_HOME"]), Path(env["LOOPX_SHARED_SKILLS"]))
-    return {"loopx_state_restored": True, "session": native,
+    receipt = Path(_CONTROL) / "checkpoint-stride.json"
+    treatment = {}
+    if "stride_from_turns" in declaration:
+        treatment["stride"] = _apply_stride(env, declaration, native, receipt)
+        _phase_read_timeout(declaration, 90)
+    elif receipt.exists():
+        raise ValueError("Restored stride declaration is missing")
+    return {"loopx_state_restored": True, "session": native, **treatment,
             "goal_id": declaration["goal_id"], "agent_id": declaration["agent_id"],
             "model_calls": 0, "execution_authority_granted": False,
             "research_continuation_qualified": False}
