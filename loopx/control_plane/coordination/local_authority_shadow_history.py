@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -17,7 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from ..content_digest import ENVELOPED_SHA256_PATTERN
-from .local_authority_shadow_projection import PARTITIONS, sha256_digest, text_digest
+from .local_authority_shadow_projection import (
+    PARTITIONS,
+    ShadowRegularFileError,
+    read_exclusive_regular_bytes,
+    sha256_digest,
+    text_digest,
+)
 from .coordination_state_contract_generated import (
     LOCAL_AUTHORITY_SHADOW_DRAIN_CURSOR_SCHEMA,
     LOCAL_AUTHORITY_SHADOW_OUTBOX_COMMIT_SCHEMA,
@@ -90,8 +97,8 @@ def _as_object(value: object) -> dict[str, Any]:
 
 def _load_json(path: Path) -> dict[str, Any]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeError) as error:
+        raw = json.loads(read_exclusive_regular_bytes(path).decode("utf-8"))
+    except (ShadowRegularFileError, ValueError, UnicodeError) as error:
         raise OutboxError(
             "outbox_file_invalid", f"{path.name} is not valid JSON"
         ) from error
@@ -104,6 +111,22 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise OutboxError("outbox_file_invalid", f"{path.name} is not a JSON object")
     return raw
+
+
+def _require_real_directory(directory: Path) -> bool:
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise OutboxError(
+            "outbox_file_unavailable", "outbox inventory cannot be read"
+        ) from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise OutboxError(
+            "outbox_file_invalid", "outbox partition must be a real directory"
+        )
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +167,8 @@ def _index_entry_files(
 
     prepared: dict[_EntryKey, Path] = {}
     committed: dict[_EntryKey, Path] = {}
+    if not _require_real_directory(directory):
+        return prepared, committed
     try:
         paths = list(directory.iterdir())
     except FileNotFoundError:
@@ -153,10 +178,24 @@ def _index_entry_files(
             "outbox_file_unavailable", "outbox inventory cannot be read"
         ) from error
     for path in paths:
-        if path.name == "drain-cursor.json" and not path.is_symlink():
+        try:
+            info = path.lstat()
+        except OSError as error:
+            raise OutboxError(
+                "outbox_file_unavailable", "outbox inventory cannot be read"
+            ) from error
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or (os.name != "nt" and info.st_nlink > 1)
+        ):
+            raise OutboxError(
+                "outbox_file_invalid", "outbox contains unclassified evidence"
+            )
+        if path.name == "drain-cursor.json":
             continue
         match = _ENTRY_FILE.fullmatch(path.name)
-        if match is None or path.is_symlink() or not path.is_file():
+        if match is None:
             raise OutboxError(
                 "outbox_file_invalid", "outbox contains unclassified evidence"
             )
@@ -269,7 +308,7 @@ def retired_residue(directory: Path) -> list[Path]:
     an exact receipt proof before it can be reclaimed.
     """
 
-    if not directory.is_dir():
+    if not _require_real_directory(directory):
         return []
     watermark = _retired_watermark(directory)
     prepared, committed = _index_entry_files(directory)
@@ -343,11 +382,9 @@ def cursor_path(directory: Path) -> Path:
 
 
 def read_cursor(directory: Path) -> dict[str, Any] | None:
+    if not _require_real_directory(directory):
+        return None
     path = cursor_path(directory)
-    if path.is_symlink():
-        raise OutboxError(
-            "outbox_file_invalid", "cursor must belong to its own partition"
-        )
     try:
         record = _load_json(path)
     except FileNotFoundError:

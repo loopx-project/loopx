@@ -171,3 +171,74 @@ def test_outbox_inventory_cannot_hide_unclassified_or_unreadable_evidence(
             ).write_bytes(b"partial")
     with pytest.raises(outbox.OutboxError):
         outbox.list_entries(directory)
+
+
+def test_outbox_cursor_and_inventory_fail_closed_on_dangling_symlinks_hard_links_and_symlink_dirs(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    if os.name == "nt":
+        pytest.skip("POSIX symlink and hard-link semantics")
+
+    directory = tmp_path / "outbox" / "goal" / "todos"
+    directory.mkdir(parents=True)
+    cursor_file = directory / "drain-cursor.json"
+
+    # Dangling symlink at drain-cursor.json must fail closed instead of returning None.
+    cursor_file.symlink_to(tmp_path / "missing-cursor.json")
+    with pytest.raises(outbox.OutboxError) as failure:
+        outbox.read_cursor(directory)
+    assert failure.value.reason_code == "outbox_file_invalid"
+    cursor_file.unlink()
+
+    # Hard-linked drain-cursor.json must fail closed in both read_cursor and list_entries.
+    external = tmp_path / "external-cursor.json"
+    external.write_text(json.dumps(valid_cursor()), encoding="utf-8")
+    os.link(external, cursor_file)
+    with pytest.raises(outbox.OutboxError) as failure:
+        outbox.read_cursor(directory)
+    assert failure.value.reason_code == "outbox_file_invalid"
+    with pytest.raises(outbox.OutboxError) as failure:
+        outbox.list_entries(directory)
+    assert failure.value.reason_code == "outbox_file_invalid"
+    cursor_file.unlink()
+
+    # Hard-linked prepared entry must fail closed in list_entries.
+    entry_name = "0000000001-local-shadow-tx-" + "a" * 64 + ".prepared.json"
+    entry_path = directory / entry_name
+    entry_path.write_text("{}", encoding="utf-8")
+    alias = tmp_path / "entry-alias.json"
+    os.link(entry_path, alias)
+    with pytest.raises(outbox.OutboxError) as failure:
+        outbox.list_entries(directory)
+    assert failure.value.reason_code == "outbox_file_invalid"
+    alias.unlink()
+    entry_path.unlink()
+
+    # Symlinked partition directory must fail closed across read_cursor, list_entries, and retired_residue.
+    real_dir = tmp_path / "real-partition"
+    real_dir.mkdir()
+    symlink_dir = tmp_path / "outbox" / "goal" / "leases"
+    symlink_dir.symlink_to(real_dir, target_is_directory=True)
+    for fn in (outbox.read_cursor, outbox.list_entries, outbox.retired_residue):
+        with pytest.raises(outbox.OutboxError) as failure:
+            fn(symlink_dir)
+        assert failure.value.reason_code == "outbox_file_invalid"
+
+
+def test_store_bytes_ignores_symlinks_and_dangling_symlinks(tmp_path: Path) -> None:
+    import os
+    from loopx.control_plane.coordination.local_authority_shadow_readback import _store_bytes
+
+    if os.name == "nt":
+        pytest.skip("POSIX symlink semantics")
+    store_dir = tmp_path / "authority-shadow" / "file-v0"
+    store_dir.mkdir(parents=True)
+    regular = store_dir / "authority-store-abc.json"
+    regular.write_bytes(b"12345")
+    external = tmp_path / "external.json"
+    external.write_bytes(b"0" * 500)
+    (store_dir / "linked.json").symlink_to(external)
+    (store_dir / "dangling.json").symlink_to(tmp_path / "missing.json")
+    assert _store_bytes(tmp_path, "goal-a", legacy_observation=False) == 5

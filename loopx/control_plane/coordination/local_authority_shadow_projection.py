@@ -9,6 +9,7 @@ coordination state" means.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -92,6 +93,85 @@ def text_digest(text: str) -> str:
 
 
 MAX_TRANSFER_BYTES: int = COORDINATION_STATE_CONTRACT["source_transfer_limits"]["max_bytes"]
+
+
+class ShadowRegularFileError(ValueError):
+    """Raised when a shadow artifact path is a symlink, hard link, non-regular file, or exceeds the size cap."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _validate_exclusive_regular_stat(
+    info: os.stat_result,
+    *,
+    path: Path,
+    max_bytes: int,
+    allow_hard_links: bool,
+) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        raise ShadowRegularFileError("symlink", f"refusing symbolic link at {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ShadowRegularFileError("not_regular", f"refusing non-regular file at {path}")
+    if not allow_hard_links and os.name != "nt" and info.st_nlink > 1:
+        raise ShadowRegularFileError("hard_link", f"refusing hard-linked file at {path}")
+    if info.st_size > max_bytes:
+        raise ShadowRegularFileError("too_large", f"file exceeds {max_bytes}-byte limit at {path}")
+
+
+def read_exclusive_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TRANSFER_BYTES,
+    allow_hard_links: bool = False,
+) -> bytes:
+    """Open and read an exclusive regular file without following symlinks or blocking on FIFOs.
+
+    Raises FileNotFoundError only when the path genuinely does not exist; dangling
+    symlinks, live symlinks, hard links, directories/FIFOs, inode swaps, and files
+    larger than ``max_bytes`` raise ``ShadowRegularFileError``.
+    """
+
+    before = path.lstat()
+    _validate_exclusive_regular_stat(
+        before, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links
+    )
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ShadowRegularFileError("symlink", f"refusing symbolic link at {path}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ShadowRegularFileError("not_regular", f"refusing non-regular file at {path}") from exc
+        raise
+    try:
+        handle = os.fdopen(descriptor, "rb")
+    except Exception:
+        os.close(descriptor)
+        raise
+    with handle:
+        opened = os.fstat(handle.fileno())
+        _validate_exclusive_regular_stat(
+            opened, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links
+        )
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ShadowRegularFileError("changed", f"file changed before open at {path}")
+        data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ShadowRegularFileError("too_large", f"file exceeds {max_bytes}-byte limit at {path}")
+        after = os.fstat(handle.fileno())
+        _validate_exclusive_regular_stat(
+            after, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links
+        )
+        if after.st_size != len(data):
+            raise ShadowRegularFileError("changed", f"file changed during read at {path}")
+        return data
 
 
 def source_effect_runtime_result(method: str, request: dict[str, Any], **kwargs: Any) -> Any:

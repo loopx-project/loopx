@@ -19,7 +19,11 @@ from .coordination_state_contract_generated import (
     SHADOW_MANAGEMENT_MANIFEST_SCHEMA,
     SHADOW_MANAGEMENT_STATE_SCHEMA,
 )
-from .local_authority_shadow_projection import sha256_digest
+from .local_authority_shadow_projection import (
+    ShadowRegularFileError,
+    read_exclusive_regular_bytes,
+    sha256_digest,
+)
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 
 SHADOW_CAPTURE_PROFILE = "file_outbox_v1"
@@ -107,10 +111,12 @@ def _binding(
 def read_shadow_management_state(runtime_root: Path, goal_id: str) -> dict[str, Any] | None:
     """Validate the closed local journal shape without performing any writes."""
     try:
-        raw = shadow_management_state_path(runtime_root, goal_id).read_text(encoding="utf-8")
+        raw = read_exclusive_regular_bytes(
+            shadow_management_state_path(runtime_root, goal_id)
+        ).decode("utf-8")
     except FileNotFoundError:
         return None
-    except UnicodeError as exc:
+    except (ShadowRegularFileError, UnicodeError) as exc:
         raise ShadowManagementError("shadow_management_state_invalid") from exc
     except OSError as exc:
         raise ShadowManagementError("shadow_management_state_unavailable") from exc
@@ -192,7 +198,7 @@ def read_shadow_bootstrap_source_path(
     directory = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
     path = shadow_management_directory(runtime_root, goal_id) / "operations" / directory / "manifest.json"
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(read_exclusive_regular_bytes(path).decode("utf-8"))
         expected_manifest_schema = (
             SHADOW_MANAGEMENT_EXACT_MANIFEST_SCHEMA
             if state["schema_version"] == SHADOW_MANAGEMENT_EXACT_STATE_SCHEMA

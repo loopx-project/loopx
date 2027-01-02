@@ -2,7 +2,7 @@
  * authorizes cleanup. All callers hold the shadow maintenance guard. */
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {createInterface, type Interface as ReadlineInterface} from "node:readline";
-import {lstat, readFile, readdir, unlink} from "node:fs/promises";
+import {lstat, readdir, unlink} from "node:fs/promises";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import type {JsonObject} from "../effect_program.ts";
@@ -14,6 +14,7 @@ import {outboxEntryIdentity, OUTBOX_ENTRY_FILE_PATTERN} from "./local_authority_
 import {sha256Digest, readOutboxCursor, outboxPartitionDirectory} from "./local_authority_shadow_outbox.ts";
 import {legacyCoordinationTodoLockPath, taskLeaseLockPath} from "./legacy_writer_lock_paths.ts";
 import {readShadowBootstrapSourcePath, type ShadowCaptureBinding} from "./shadow_management.ts";
+import {readExclusiveRegularFile, ShadowRegularFileError} from "./shadow_regular_file_io.ts";
 import {LOCAL_AUTHORITY_SHADOW_OUTBOX_ENTRY_SCHEMA, LOCAL_AUTHORITY_SHADOW_OUTBOX_COMMIT_SCHEMA} from "./coordination_state_contract.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 
@@ -35,7 +36,7 @@ export async function drainInventory(root: string, goal: string, partition: Drai
   const records = new Map<string, JsonObject>();
   for (const name of names.sort()) {
     const path = join(directory, name), info = await lstat(path);
-    ensure(info.isFile() && !info.isSymbolicLink());
+    ensure(info.isFile() && !info.isSymbolicLink() && (process.platform === "win32" || info.nlink <= 1));
     if (name === "drain-cursor.json") continue;
     const match = OUTBOX_ENTRY_FILE_PATTERN.exec(name);
     ensure(match !== null && Number(match[1]) > 0);
@@ -43,7 +44,14 @@ export async function drainInventory(root: string, goal: string, partition: Drai
     const entry = entries.get(seq) ?? {entry_id: id, seq, prepared: false, capture_lineage_id: null,
       prepared_sha256: null, committed_sha256: null};
     ensure(entry.entry_id === id);
-    const bytes = await readFile(path), digest = sha256Digest(bytes);
+    let bytes: Buffer | null;
+    try { bytes = await readExclusiveRegularFile(path); }
+    catch (error) {
+      if (error instanceof ShadowRegularFileError) throw new ShadowLineageError("outbox_file_invalid");
+      throw error;
+    }
+    ensure(bytes !== null);
+    const digest = sha256Digest(bytes);
     let record: JsonObject;
     try {record = requireJsonObject(JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes)), "outbox record");}
     catch {throw new ShadowLineageError("outbox_file_invalid");}
@@ -76,8 +84,15 @@ export async function drainInventory(root: string, goal: string, partition: Drai
 
 export async function verifyDrainFiles(files: [string, string][]): Promise<void> {
   for (const [path, digest] of files) {
-    const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink() || sha256Digest(await readFile(path)) !== digest)
+    let bytes: Buffer | null;
+    try { bytes = await readExclusiveRegularFile(path); }
+    catch (error) {
+      if (error instanceof ShadowRegularFileError || (error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new ShadowLineageError("outbox_file_changed");
+      }
+      throw error;
+    }
+    if (bytes === null || sha256Digest(bytes) !== digest)
       throw new ShadowLineageError("outbox_file_changed");
   }
 }

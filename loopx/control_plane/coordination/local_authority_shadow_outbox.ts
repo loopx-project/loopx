@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
 import { outboxEntryIdentity } from "./local_authority_shadow_identity.ts";
+import { readExclusiveRegularFile, ShadowRegularFileError } from "./shadow_regular_file_io.ts";
 import {
   LOCAL_AUTHORITY_SHADOW_BINDING_SCHEMA,
   LOCAL_AUTHORITY_SHADOW_EXACT_BINDING_SCHEMA,
@@ -114,13 +114,19 @@ export class OutboxCursorError extends Error {
 }
 
 export async function readOutboxCursor(directory: string, partition: string): Promise<JsonObject | null> {
-  let bytes: Uint8Array;
+  let bytes: Uint8Array | null;
   try {
-    bytes = await readFile(join(directory, "drain-cursor.json"));
+    bytes = await readExclusiveRegularFile(join(directory, "drain-cursor.json"), { optional: true });
   } catch (error) {
+    if (error instanceof ShadowRegularFileError) {
+      throw new OutboxCursorError(
+        error.kind === "not_regular" ? "outbox_file_unavailable" : "outbox_file_invalid",
+      );
+    }
     if (isMissing(error)) return null;
     throw new OutboxCursorError("outbox_file_unavailable");
   }
+  if (bytes === null) return null;
   try {
     return decodeOutboxCursor(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), partition);
   } catch {

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
+import stat
 from typing import Any
 
 from ..projects.registry_codec import load_registry
@@ -77,9 +78,21 @@ def _store_bytes(runtime_root: Path, goal_id: str, *, legacy_observation: bool) 
         if legacy_observation
         else runtime_root / "authority-shadow" / "file-v0"
     )
-    if not directory.is_dir():
+    try:
+        dir_info = directory.lstat()
+    except OSError:
         return 0
-    return sum(path.stat().st_size for path in directory.iterdir() if path.is_file())
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        return 0
+    total = 0
+    for path in directory.iterdir():
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+    return total
 
 
 def local_authority_shadow_status(

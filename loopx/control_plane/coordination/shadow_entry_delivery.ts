@@ -2,13 +2,13 @@ import {outboxPartitionProjection} from "./shadow_entry_evidence.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 /** Native delivery of an immutable, witnessed outbox entry. The host selects
  * evidence, never supplies the projection or decides whether a write committed. */
-import {lstat, readFile} from "node:fs/promises";
 import {join, isAbsolute} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import {hasExactAuthorityKeys} from "./authority_store_codec.ts";
 import {FileAuthorityStore} from "./file_authority_store.ts";
+import {readExclusiveRegularFile, ShadowRegularFileError} from "./shadow_regular_file_io.ts";
 import {
   commitLocalAuthorityShadowEntry, commitShadowEntryTransaction, loadValidatedShadowLineage, localAuthorityShadowPartitionDigest,
   ShadowLineageError, type LocalAuthorityShadowDependencies,
@@ -73,15 +73,16 @@ function decode(value: unknown): Selection {
 }
 async function witnessedJson(path: string, digest: string | null): Promise<JsonObject | null> {
   try {
-    const stat = await lstat(path);
-    ensure(stat.isFile() && !stat.isSymbolicLink(), "outbox_file_invalid");
-    const bytes = await readFile(path);
+    const bytes = await readExclusiveRegularFile(path, { optional: true });
+    if (bytes === null) {
+      ensure(digest === null, "outbox_file_changed");
+      return null;
+    }
     ensure(digest !== null && sha256Digest(bytes) === digest, "outbox_file_changed");
     return requireJsonObject(JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes)), "outbox record");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      ensure(digest === null, "outbox_file_changed");
-      return null;
+    if (error instanceof ShadowRegularFileError) {
+      throw new ShadowLineageError("outbox_file_invalid");
     }
     throw error;
   }
