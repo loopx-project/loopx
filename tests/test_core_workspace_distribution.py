@@ -1,17 +1,21 @@
 """Exercise the split Workspace over work first accepted by an installed Core."""
 
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
 import http.client
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlencode
 from zipfile import ZipFile
@@ -22,11 +26,15 @@ from loopx.paths import global_registry_path
 from tests.control_plane.codex_checkpoint_fixture import reference_metadata_oracle, read_cli_policy_payload
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.test_peer_source_store import source_request
-from tests.test_core_distribution import AGENT, GOAL, _assert_committed, _environment, _run
+from tests.managed_effect_runtime_fixture import stop_disposable_effect_runtimes
+from tests.test_core_distribution import (
+    AGENT, GOAL, HOST_SOURCE, VALIDATOR_SOURCE, _assert_committed, _command, _environment,
+    _prepare_task, _resume_without_adapter, _run, _spends,
+)
 from tests.test_core_distribution import task as task
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def wheels():
     core = os.environ.get("LOOPX_CORE_TEST_WHEEL")
     workspace = os.environ.get("LOOPX_WORKSPACE_TEST_WHEEL")
@@ -35,16 +43,131 @@ def wheels():
     return Path(core).resolve(strict=True), Path(workspace).resolve(strict=True)
 
 
+@contextmanager
+def _runtime_root(root, patch):
+    # Installed interpreters use tempfile, including Doctor before task setup.
+    # Never sweep a borrowed runtime directory or another module's locators.
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        patch.setenv(name, str(root))
+    patch.setattr(tempfile, "tempdir", str(root))
+    try:
+        yield
+    finally:
+        stop_disposable_effect_runtimes(root)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def distribution_root(_isolated_worker_effect_runtime, wheels):
+    # The session owns this temp directory and its shared Node compile cache.
+    root = Path(tempfile.mkdtemp(prefix="split-"))
+    with pytest.MonkeyPatch.context() as patch, _runtime_root(root, patch):
+        # Resolve the offline cache before each case replaces HOME.
+        cache = subprocess.check_output(["uv", "cache", "dir"], text=True, timeout=10)
+        patch.setenv("UV_CACHE_DIR", cache.strip())
+        # Give each install private inodes. Adding or removing a sibling hardlink
+        # changes ctime during Effect source hashing, even for read-only files.
+        patch.setenv("UV_LINK_MODE", "clone" if sys.platform == "darwin" else "copy")
+        yield root
+
+
+# Share only immutable installations. Each task still owns its runtime and registry.
+@pytest.fixture(scope="module")
+def shared_core_python(distribution_root, wheels):
+    return _install(distribution_root / "shared-core", wheels[0])
+
+
+@pytest.fixture(scope="module")
+def shared_workspace_python(distribution_root, wheels):
+    return _install(distribution_root / "shared-workspace", *wheels)
+
+
 @pytest.fixture
-def core_python(tmp_path, wheels):
+def core_python(tmp_path, wheels, monkeypatch):
+    with _runtime_root(tmp_path, monkeypatch):
+        yield _install(tmp_path / "environment", wheels[0])
+
+
+def _install(environment, *packages):
     uv = shutil.which("uv")
     assert uv, "uv is required to qualify a clean split installation"
-    environment = tmp_path / "environment"
     subprocess.run([uv, "venv", "--python", sys.executable, str(environment)], check=True, timeout=45)
     python = str(environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-    subprocess.run([uv, "pip", "install", "--offline", "--python", python, str(wheels[0])],
+    subprocess.run([uv, "pip", "install", "--offline", "--python", python, *packages],
                    check=True, timeout=45)
     return python
+
+
+def _assert_replay(python, workspace, runtime, journal, key, run):
+    before = journal.read_bytes()
+    replay = run()
+    assert {"host_invoked", "state_written", "quota_spent"} <= replay["effects"].keys()
+    assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
+    assert journal.read_bytes() == before
+    assert _assert_committed(python, workspace, runtime, replay) == key
+
+
+@pytest.mark.skipif(os.name != "posix", reason="injects SIGKILL during validation")
+@pytest.mark.parametrize(("provider", "recover_with_workspace"), [("sqlite", False), ("file", True)])
+def test_confirmed_turn_recovers_after_original_installation_removed(
+    shared_core_python, shared_workspace_python, tmp_path, monkeypatch, wheels, provider, recover_with_workspace,
+):
+    core_python = shared_workspace_python if recover_with_workspace else shared_core_python
+    try:
+        original = tmp_path / "original-core"
+        original_python = _install(original, wheels[0])
+        workspace, runtime, _, arguments = _prepare_task(
+            tmp_path, monkeypatch, original_python, provider=provider, claim=False,
+        )
+        adapter = workspace / "original-adapter.py"
+        adapter.write_text(HOST_SOURCE)
+        arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([original_python, "-I", str(adapter)])
+        pause = workspace / "pause-validator"
+        pause.touch()
+        process = subprocess.Popen(_command(original_python, arguments), cwd=workspace,
+                                   env=_environment(original_python), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 45
+            while not (workspace / "validator-ready").exists():
+                if process.poll() is not None:
+                    pytest.fail(str(process.communicate()))
+                assert time.monotonic() < deadline, "validator did not start"
+                time.sleep(0.05)
+            journal, = (p for p in (runtime / "goals" / GOAL / "turns").glob("*.json")
+                        if not p.name.endswith(".lock.holder.json"))
+            before = journal.read_bytes()
+            confirmed = json.loads(before)
+            assert "typed_result" in confirmed["completed_phases"]
+            key = confirmed["turn_key"]
+            process.kill()
+            assert process.wait(timeout=10) == -signal.SIGKILL
+        finally:
+            if process.poll() is None:
+                process.kill()
+            pause.unlink()
+            process.communicate(timeout=10)
+
+        # An existing Effect process must not supply code from the deleted install.
+        stop_disposable_effect_runtimes(tmp_path)
+        shutil.rmtree(original)
+        adapter.unlink()
+        assert not original.exists() and not adapter.exists() and _spends(runtime) == 0
+
+        replay = _resume_without_adapter(arguments, key, needs_validator=False)
+        assert "--host-adapter-command-json" not in replay and "--validation-command-json" not in replay
+        refused = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
+        assert refused["status"] == "unavailable" and "--validation-command-json" in refused["reason"]
+        assert not any(refused["effects"].values())
+        assert journal.read_bytes() == before and _spends(runtime) == 0
+        validator = "with open('recovery-validations', 'a') as log: print('called', file=log)\n" + VALIDATOR_SOURCE
+        resume = [*replay, "--validation-command-json", json.dumps([core_python, "-I", "-c", validator])]
+        result = json.loads(_run(core_python, resume, workspace).stdout)
+        assert result["effects"]["host_invoked"] is False and result["effects"]["quota_spent"] is True
+        assert _assert_committed(core_python, workspace, runtime, result) == key
+        _assert_replay(core_python, workspace, runtime, journal, key,
+                       lambda: json.loads(_run(core_python, replay, workspace).stdout))
+        assert (workspace / "recovery-validations").read_text().splitlines() == ["called"]
+    finally:
+        stop_disposable_effect_runtimes(tmp_path)
 
 
 def test_installed_doctor_rejects_changed_workspace_assets_and_recovers(core_python, wheels, tmp_path):
@@ -160,8 +283,11 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/control_plane/collaboration/steward_managed_mode.ts" in core_zip.namelist()
 
 
-def test_core_requests_and_returns_peer_work_without_workspace(core_python, task):
-    workspace, runtime, registry, _ = task
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_core_requests_and_returns_peer_work_without_workspace(shared_core_python, tmp_path, monkeypatch, provider):
+    workspace, runtime, registry, _ = _prepare_task(
+        tmp_path, monkeypatch, shared_core_python, provider=provider, claim=True,
+    )
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     source = "source-fixture"
     # Core must still read the typed store left by a previously installed Workspace.
@@ -169,8 +295,8 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
 
     actions = ChatActionStore(runtime / "chat" / "actions").path
     original_actions = actions.read_bytes()
-    _run(core_python, [*route, "configure-goal", "--goal-id", GOAL, "--registered-agent", AGENT,
-                       "--registered-agent", source, "--execute"], workspace)
+    _run(shared_core_python, [*route, "configure-goal", "--goal-id", GOAL, "--registered-agent", AGENT,
+                              "--registered-agent", source, "--execute"], workspace)
     brief = workspace / "brief.json"
     brief.write_text(json.dumps({
         "schema_version": "collaboration_brief_v0",
@@ -183,8 +309,8 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
     }), encoding="utf-8")
 
     def inbox(action, agent, *args):
-        out = _run(core_python, [*route, "manager-inbox", action, "--goal-id", GOAL,
-                                 "--agent-id", agent, *args], workspace)
+        out = _run(shared_core_python, [*route, "manager-inbox", action, "--goal-id", GOAL,
+                                        "--agent-id", agent, *args], workspace)
         return json.loads(out.stdout)
 
     request_id = inbox("request", source, "--peer-agent-id", AGENT, "--operation-id", "core-peer-review",
@@ -202,8 +328,9 @@ assert "loopx.chat.store" not in sys.modules
 '''
     for agent in (AGENT, source):
         arguments = [*route, "quota", "should-run", "--goal-id", GOAL, "--agent-id", agent, "--dry-run"]
-        result = subprocess.run([core_python, "-I", "-c", probe, json.dumps(arguments)],
-                                cwd=workspace, env=_environment(core_python), capture_output=True, text=True, timeout=45)
+        result = subprocess.run([shared_core_python, "-I", "-c", probe, json.dumps(arguments)],
+                                cwd=workspace, env=_environment(shared_core_python),
+                                capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, (result.stdout, result.stderr)
         view = reference_metadata_oracle(json.loads(result.stdout))
         payload = read_cli_policy_payload(json.dumps(view), returncode=result.returncode)
@@ -221,7 +348,7 @@ assert "loopx.chat.store" not in sys.modules
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_core_forwards_source_backed_peer_context_without_workspace(core_python, tmp_path, monkeypatch, provider):
+def test_core_forwards_source_backed_peer_context_without_workspace(shared_core_python, tmp_path, monkeypatch, provider):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, store, session, turn, receipt = source_request(tmp_path, monkeypatch, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
@@ -242,8 +369,8 @@ def test_core_forwards_source_backed_peer_context_without_workspace(core_python,
                 for path in source_session.rglob("*.json")}
 
     def inbox(action, agent, *args, expected=0):
-        out = _run(core_python, [*route, "manager-inbox", action, "--goal-id", "goal-a",
-                                 "--agent-id", agent, *args], tmp_path, expected=expected)
+        out = _run(shared_core_python, [*route, "manager-inbox", action, "--goal-id", "goal-a",
+                                        "--agent-id", agent, *args], tmp_path, expected=expected)
         return json.loads(out.stdout)
 
     def forward(agent, *, expected=0):
@@ -252,7 +379,7 @@ def test_core_forwards_source_backed_peer_context_without_workspace(core_python,
                      "--brief-file", str(brief), expected=expected)
 
     before = source_records()
-    assert not _python_json(core_python, tmp_path, """
+    assert not _python_json(shared_core_python, tmp_path, """
 import importlib.util, json
 print(json.dumps(importlib.util.find_spec("loopx.chat") is not None and importlib.util.find_spec("loopx.chat.store") is not None))
 """)
@@ -275,6 +402,147 @@ def _python_json(python, cwd, source):
     result = subprocess.run([python, "-I", "-c", source], cwd=cwd, env=_environment(python),
                             capture_output=True, text=True, check=True, timeout=30)
     return json.loads(result.stdout)
+
+
+def _assert_no_services(*roots):
+    # A stdio child can still be exiting on EOF when the parent returns.
+    deadline = time.monotonic() + 5
+    while True:
+        processes = subprocess.check_output(
+            ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,command="], text=True, errors="replace",
+        )
+        survivors = [line.split()[0] for line in processes.splitlines()
+                     if any(str(root) + os.sep in line for root in roots)]
+        if not survivors:
+            break
+        assert time.monotonic() < deadline, f"processes still using this installation or runtime: {survivors}"
+        time.sleep(0.05)
+    for root in roots:
+        assert not (root / "runtime" / "chat").exists()
+
+
+def _normalized_request(raw, root, installation):
+    """Keep the full request, including instructions, reads, leases and hook results."""
+    request = json.loads(raw)
+    contract = request["work_contract"]
+    agent = contract["interaction_contract"]["agent_channel"]
+    assert agent["work_context"]["instruction"] and "required_reads" in agent
+    assert contract["turn_start_capability_hook_dispatch"]["results"]
+    captured = request["detail_ref"]["captured_decision"]
+    assert captured["turn_key"] == request["turn_key"]
+    assert captured["sha256"] == sha256(Path(captured["path"]).read_bytes()).hexdigest()
+    assert contract["contract_binding"]["content_hash"] == request["source_decision_hash"]
+    # These identities digest the individual run's timestamped observations.
+    # Preserve references to the same identity, and leave content_revision intact.
+    identities = {}
+
+    def normalize(value, field=""):
+        if isinstance(value, dict):
+            return {key: normalize(item, key) for key, item in value.items()}
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if field in {"staleness_seconds", "duration_ms"} and isinstance(value, (int, float)):
+            return "<elapsed>"
+        if not isinstance(value, str):
+            return value
+        if field in {"sha256", "source_decision_hash", "content_hash", "next_action_basis",
+                     "revision", "records_sha256"} and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", value):
+            return identities.setdefault(value, f"<identity-{len(identities)}>")
+        # Suggested CLI commands use the interpreter outside the task root.
+        value = value.replace(str(installation) + os.sep, "<installation>" + os.sep)
+        value = value.replace(str(root), "<root>").replace(request["turn_key"].removeprefix("sha256:"), "<turn>")
+        value = re.sub(r"sqlite:[0-9a-f]{32}:", "sqlite:<database>:", value)
+        value = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", "<time>", value)
+        return re.sub(r"^PR observation duration_ms: \d+$", "PR observation duration_ms: <elapsed>", value)
+
+    return json.dumps(normalize(request), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _fixed_journey(root, python, expected):
+    root.mkdir()
+    installation = Path(python).parent.parent
+    _assert_no_services(root, installation)
+    installed = _python_json(python, root, """
+import importlib.metadata, json
+from packaging.utils import canonicalize_name
+print(json.dumps(sorted(canonicalize_name(d.name) for d in importlib.metadata.distributions())))
+""")
+    assert [name for name in installed if name.startswith("loopx")] == expected
+    doctor = json.loads(_run(python, ["--format", "json", "doctor", "--installation-only", "--deep"], root).stdout)
+    assert doctor["ok"]
+    boundary = next(c for c in doctor["checks"] if c["id"] == "node_runtime_dependency_boundary")
+    assert boundary["required"] and boundary["ok"]
+    with pytest.MonkeyPatch.context() as patch:
+        workspace, runtime, registry, arguments = _prepare_task(root, patch, python, provider="sqlite", claim=True)
+        modules = {}
+
+        def measure(step, argv):
+            probe = _python_json(python, workspace, f"""
+import contextlib, io, json, socket, sys, threading
+listeners = []
+listen = socket.socket.listen
+def record_listen(sock, *args, **kwargs):
+    listeners.append(sock.family)
+    return listen(sock, *args, **kwargs)
+socket.socket.listen = record_listen
+from loopx.entrypoint import main
+with contextlib.redirect_stdout(io.StringIO()) as output:
+    code = main({argv!r})
+print(json.dumps(dict(code=code, stdout=output.getvalue(), threads=threading.active_count(), listeners=listeners,
+    modules=sorted(m for m in sys.modules if m == 'loopx' or m.startswith('loopx.')))))
+""")
+            assert probe["code"] == 0, probe["stdout"]
+            assert probe["threads"] == 1 and not probe["listeners"]
+            _assert_no_services(root, installation)
+            modules[step] = probe["modules"]
+            assert not any(name == "loopx.chat" or name.startswith("loopx.chat.") or name in {
+                "loopx.chat_server", "loopx.dashboard_launcher", "loopx.presentation.configuration_api",
+            } for name in modules[step])
+            return probe["stdout"]
+
+        measure("help", ["--help"])
+        measure("commands", ["commands", "--format", "json"])
+        measure("quota", ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                          "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT, "--dry-run"])
+        host = HOST_SOURCE.replace("request=json.load(sys.stdin)", """raw=sys.stdin.buffer.read()
+pathlib.Path("host-request.json").write_bytes(raw)
+request=json.loads(raw)""")
+        arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([python, "-I", "-c", host])
+        result = json.loads(measure("turn", arguments))
+        key = _assert_committed(python, workspace, runtime, result)
+        journal = runtime / "goals" / GOAL / "turns" / f"{key.removeprefix('sha256:')}.json"
+        replay = _resume_without_adapter(arguments, key, needs_validator=False)
+        _assert_replay(python, workspace, runtime, journal, key, lambda: json.loads(measure("replay", replay)))
+        _assert_no_services(root, installation)
+        raw = (workspace / "host-request.json").read_bytes()
+        context = _normalized_request(raw, root, installation)
+        print(expected, len(installed), {step: len(names) for step, names in modules.items()},
+              "request bytes", len(raw), "normalized", len(context))
+        return modules, context, (workspace / "squares.json").read_bytes()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX process inspection and the stdio Effect transport")
+def test_fixed_journey_five_dimension_comparison_core_vs_workspace(
+    tmp_path, wheels, monkeypatch, shared_core_python, shared_workspace_python,
+):
+    # Use the supported pipe transport to measure a journey with no TCP service,
+    # including Core's own Effect runtime.
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+    bare, request, artifact = _fixed_journey(tmp_path / "bare", shared_core_python, ["loopx-core"])
+    plus, other_request, other_artifact = _fixed_journey(
+        tmp_path / "plus", shared_workspace_python, ["loopx-core", "loopx-workspace"],
+    )
+    # Discovery can load Core package parents while locating optional modules.
+    # No executable module owned by the Workspace wheel belongs on these routes.
+    with ZipFile(wheels[1]) as archive:
+        workspace_modules = {name[:-3].replace("/", ".").removesuffix(".__init__")
+                             for name in archive.namelist() if name.endswith(".py")}
+    for step, names in plus.items():
+        assert not workspace_modules.intersection(names), step
+    for step in ("quota", "turn", "replay"):
+        assert bare[step] == plus[step]
+    assert request == other_request
+    assert artifact == other_artifact
 
 
 _RUNTIME_IDENTITY = "from loopx.release_manifest import release_runtime_identity; print(json.dumps(release_runtime_identity()))"
@@ -309,7 +577,14 @@ def _running_workspace(python, cwd, arguments, log_path, port, *, ready_path="/a
                     assert ready.get("readiness", ready)["state"] == "ready"
                     yield ready["runtime_identity"]
                     return
-            pytest.fail(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
+            raise AssertionError(f"Workspace did not become ready at {ready_path}")
+        except BaseException as exc:
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except OSError as error:
+                tail = str(error)
+            exc.add_note(f"{log_path.name} (process.poll()={process.poll()}):\n{tail}")
+            raise
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -394,7 +669,51 @@ print(json.dumps(turn["status"]))
     assert "install the matching loopx-workspace wheel" in absent.stderr
 
 
-def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_python, task, wheels, tmp_path):
+@pytest.fixture(scope="module", autouse=True)
+def workspace_readbacks(request, distribution_root, wheels):
+    # Overlap the two long install/remove journeys with the immutable-wheel
+    # probes. Spawn separately because task preparation changes process globals.
+    # xdist assigns cases after collection, so let each worker run its own case.
+    readback = test_workspace_reads_the_original_task_and_core_replays_after_removal
+    providers = [item.callspec.params["provider"] for item in request.session.items
+                 if item.parent is request.node and item.obj is readback]
+    if not providers or hasattr(request.config, "workerinput"):
+        yield {}
+        return
+    # One worker keeps the two live dashboard/service probes sequential.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        yield {provider: pool.submit(_workspace_readback, distribution_root / provider, wheels, provider)
+               for provider in providers}
+
+
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_workspace_reads_the_original_task_and_core_replays_after_removal(workspace_readbacks, tmp_path, wheels, provider):
+    if workspace_readbacks:
+        elapsed = workspace_readbacks[provider].result()
+    else:
+        elapsed = _workspace_readback(tmp_path / provider, wheels, provider)
+    print(f"{provider} install through replay and cleanup: {elapsed:.2f}s")
+
+
+def _workspace_readback(tmp_path, wheels, provider):
+    started = time.monotonic()
+    tmp_path.mkdir()
+    with pytest.MonkeyPatch.context() as patch, _runtime_root(tmp_path, patch):
+        home = tmp_path / "home"
+        home.mkdir()
+        for name in ("HOME", "USERPROFILE"):
+            patch.setenv(name, str(home))
+        for name in ("CODEX_HOME", "LOOPX_OPERATION_DELIVERY_JOURNAL_DIR",
+                     "ANTIGRAVITY_CONVERSATION_ID", "LOOPX_CHAT_CODEX_MODEL_PROVIDER"):
+            patch.delenv(name, raising=False)
+        patch.setenv("LOOPX_RETURN_WITNESS_DIR", str(home / "return-witnesses"))
+        core_python = _install(tmp_path / "environment", wheels[0])
+        task = _prepare_task(tmp_path, patch, core_python, provider=provider, claim=True)
+        _check_workspace_readback(core_python, task, wheels, tmp_path, check_packaging=provider == "sqlite")
+    return time.monotonic() - started
+
+
+def _check_workspace_readback(core_python, task, wheels, tmp_path, *, check_packaging):
     workspace, runtime, registry, arguments = task
 
     def manager_view(view, *, expected=0):
@@ -439,12 +758,14 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
     for view in workspace_views:
         assert manager_view(view)["ok"]
 
-    installed = _python_json(core_python, workspace, """import contextlib, importlib.metadata as m, importlib.util as u
+    installed = _python_json(core_python, workspace, f"check_packaging = {check_packaging!r}\n" + """
+import contextlib, importlib.metadata as m, importlib.util as u
 import io, json, sys
 from pathlib import Path
 from loopx.entrypoint import main
 core = m.distribution("loopx-core")
 owner = m.distribution("loopx-workspace")
+assert core.locate_file("loopx/control_plane/effect_runtime_server.ts").stat().st_nlink == 1
 assert owner.requires == [f"loopx-core=={core.version}"]
 assert u.find_spec("loopx.cli") is None
 with contextlib.redirect_stdout(io.StringIO()):
@@ -452,68 +773,41 @@ with contextlib.redirect_stdout(io.StringIO()):
     assert main(["commands", "--format", "json"]) == 0
 from loopx.cli_runtime import inspect_workspace_distribution
 assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
-# A stale Core file cannot stand in for an adapter omitted by Workspace.
+# A stale Core file must not mask an incomplete Workspace RECORD.
 record = next(path.locate() for path in owner.files if path.name == "RECORD")
-original = record.read_bytes()
-try:
-    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
-                                if not line.startswith(b"loopx/presentation/configuration_api.py,")))
-    partial = inspect_workspace_distribution(builtin_cli_present=False)
-    assert not partial["ready"] and "loopx.presentation.configuration_api" in partial["unowned_modules"]
-finally:
-    record.write_bytes(original)
-assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+if check_packaging:
+    original = record.read_bytes()
+    for module in ("loopx.presentation.configuration_api", "loopx.capabilities.native_chat.managed_goal_continuation"):
+        prefix = (module.replace(".", "/") + ".py,").encode()
+        try:
+            record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                        if not line.startswith(prefix)))
+            partial = inspect_workspace_distribution(builtin_cli_present=False)
+            assert not partial["ready"] and module in partial["unowned_modules"]
+        finally:
+            record.write_bytes(original)
+        assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+        assert module not in sys.modules
 assert "loopx.presentation.configuration_api" not in sys.modules
 assert "loopx.chat" not in sys.modules
 assert "loopx.chat.server" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
 assert "loopx.chat.store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
-# A stale Core file must not mask an incomplete Workspace RECORD.
-from loopx.cli_runtime import inspect_workspace_distribution
-record = next(entry.locate() for entry in owner.files if entry.name == "RECORD")
-module = "loopx.capabilities.native_chat.managed_goal_continuation"
-prefix = (module.replace(".", "/") + ".py,").encode()
-original = record.read_bytes()
-try:
-    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
-                                if not line.startswith(prefix)))
-    partial = inspect_workspace_distribution(builtin_cli_present=False)
-    assert not partial["ready"] and module in partial["unowned_modules"]
-finally:
-    record.write_bytes(original)
-assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
-assert module not in sys.modules
+assert "loopx.capabilities.native_chat.managed_goal_continuation" not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
     "chat_store": str(Path(owner.locate_file("loopx/chat/store.py"))),
-    "record": str(next(item.locate() for item in owner.files if item.name == "RECORD")),
+    "record": str(record),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
     "support_control": str(Path(owner.locate_file("loopx/cli_commands/support_control.py"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
 """)
-    record = Path(installed["record"])
-    original_record = record.read_bytes()
-    try:
-        for resource in (
-            b"loopx/chat/actions.py,",
-            b"loopx/chat/agent.py,",
-            b"loopx/chat/manager.py,",
-            b"loopx/chat/runtime.py,",
-            b"loopx/chat/server.py,",
-            b"loopx/chat/session_open.py,",
-            b"loopx/chat/store.py,",
-        ):
-            reduced = b"".join(row for row in original_record.splitlines(keepends=True)
-                               if not row.startswith(resource))
-            assert reduced != original_record
-            record.write_bytes(reduced)
-            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
-    finally:
-        record.write_bytes(original_record)
+    if check_packaging:
+        _check_incomplete_record(core_python, workspace, Path(installed["record"]))
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
@@ -521,41 +815,11 @@ print(json.dumps({
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
-    for label, suffix in (
-        ("support_control", ".py.missing"),
-        ("chat_store", ".py.missing"),
-        ("loopx_mode", ".py.missing"),
-        ("bundle_manifest", ".json.missing"),
-    ):
-        target = Path(installed[label])
-        backup = target.with_name(target.name + suffix)
-        target.rename(backup)
-        try:
-            assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
-            commands_payload = json.loads(_run(core_python, ["commands", "--format", "json"], workspace).stdout)
-            listed_names = {
-                match[1]
-                for group in commands_payload["groups"]
-                for entry in group.get("commands", [])
-                if (match := re.match(r"loopx ([a-z0-9-]+)(?: |$)", entry.get("command", "")))
-            }
-            assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
-            partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
-            assert "package_fingerprint" not in partial_identity
-            assert registry_goals() == [GOAL]
-            assert manager_view("agents") == agents
-            assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
-            for blocked in (
-                ["dashboard", "--help"], ["dashboard"], ["chat-endpoint", "--help"], ["chat"], ["serve-status"],
-            ):
-                denied = _run(core_python, blocked, workspace, expected=2)
-                assert "install the matching loopx-workspace wheel" in denied.stderr
-        finally:
-            backup.rename(target)
-        assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == combined
-        assert "loopx chat" in _run(core_python, ["--help"], workspace).stdout
-        assert "chat-endpoint" in _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
-        assert "dashboard" in _run(core_python, ["dashboard", "--help"], workspace).stdout
+    # RECORD and missing-file discovery depend only on the wheels. Keep
+    # every live service, storage read and post-uninstall replay on both stores.
+    if check_packaging:
+        _check_incomplete_workspace(core_python, workspace, installed, combined, registry_goals, manager_view, agents)
+
     native_spend = _python_json(core_python, workspace, f"""
 import json
 from pathlib import Path
@@ -639,10 +903,14 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
                 assert response["error_code"] == "research_analysis_unavailable"
             observed.append((task_view, completed_view))
             if command == "dashboard":
+                # Readiness alone does not exercise the launcher's capability probe.
+                capabilities = json.loads(_read(port, "/api/chat/capabilities"))
+                assert capabilities["ok"] and capabilities["runtime_identity"] == combined
                 assert "Reusing existing LoopX Chat service" in _run(core_python, argv, workspace).stdout
                 module = Path(installed["module"])
                 original = module.read_bytes()
                 try:
+                    module.unlink()  # Do not mutate another installation via a uv hardlink.
                     module.write_bytes(original + b"\n# Disposable service revision check.\n")
                     stale = _run(core_python, argv, workspace, expected=1)
                     assert "different installed runtime" in stale.stdout
@@ -666,3 +934,62 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
     assert not any(replay["effects"][name] for name in ("host_invoked", "state_written", "quota_spent"))
     assert _assert_committed(core_python, workspace, runtime, replay) == turn_key
     assert registry.read_bytes() == registry_bytes and journal.read_bytes() == journal_bytes
+
+
+def _check_incomplete_record(core_python, workspace, record):
+    original_record = record.read_bytes()
+    try:
+        for resource in (
+            b"loopx/chat/actions.py,",
+            b"loopx/chat/agent.py,",
+            b"loopx/chat/manager.py,",
+            b"loopx/chat/runtime.py,",
+            b"loopx/chat/server.py,",
+            b"loopx/chat/session_open.py,",
+            b"loopx/chat/store.py,",
+        ):
+            reduced = b"".join(row for row in original_record.splitlines(keepends=True)
+                               if not row.startswith(resource))
+            assert reduced != original_record
+            record.write_bytes(reduced)
+            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    finally:
+        record.write_bytes(original_record)
+
+
+def _check_incomplete_workspace(core_python, workspace, installed, combined, registry_goals, manager_view, agents):
+    for label, suffix in (
+        ("support_control", ".py.missing"),
+        ("chat_store", ".py.missing"),
+        ("loopx_mode", ".py.missing"),
+        ("bundle_manifest", ".json.missing"),
+    ):
+        target = Path(installed[label])
+        backup = target.with_name(target.name + suffix)
+        target.rename(backup)
+        try:
+            assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
+            commands_payload = json.loads(_run(core_python, ["commands", "--format", "json"], workspace).stdout)
+            listed_names = {
+                match[1]
+                for group in commands_payload["groups"]
+                for entry in group.get("commands", [])
+                if (match := re.match(r"loopx ([a-z0-9-]+)(?: |$)", entry.get("command", "")))
+            }
+            assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
+            partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
+            assert "package_fingerprint" not in partial_identity
+            assert registry_goals() == [GOAL]
+            assert manager_view("agents") == agents
+            assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
+            for blocked in (
+                ["dashboard", "--help"], ["dashboard"], ["chat-endpoint", "--help"], ["chat"], ["serve-status"],
+            ):
+                denied = _run(core_python, blocked, workspace, expected=2)
+                assert "install the matching loopx-workspace wheel" in denied.stderr
+        finally:
+            backup.rename(target)
+        assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == combined
+        assert "loopx chat" in _run(core_python, ["--help"], workspace).stdout
+        assert "chat-endpoint" in _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
+        assert "dashboard" in _run(core_python, ["dashboard", "--help"], workspace).stdout

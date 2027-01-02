@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from importlib.metadata import PathDistribution
+from importlib.metadata import PackageNotFoundError, PathDistribution
 from pathlib import Path
 
 import pytest
@@ -9,9 +9,27 @@ import pytest
 from loopx.python_install_owner import installed_loopx_distribution
 from loopx.release_candidate import (
     REPRESENTATIVE_DISTRIBUTION_PATHS,
+    collect_companion_distribution_diagnostics,
     collect_deep_install_checks,
     collect_python_distribution_checks,
 )
+
+
+def _release_metadata(tmp_path, meta, core=(), *, core_version="2.0", loopx_file=None):
+    installed = {}
+    for name, version in (("loopx", "2.0"), ("loopx-core", core_version)):
+        info = tmp_path / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        metadata = f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n"
+        for requirement in (meta if name == "loopx" else core):
+            metadata += f"Requires-Dist: {requirement}\n"
+        (info / "METADATA").write_text(metadata)
+        record = f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n"
+        if name == "loopx" and loopx_file:
+            record += f"{loopx_file},,\n"
+        (info / "RECORD").write_text(record)
+        installed[name] = PathDistribution(info)
+    return installed
 
 
 @pytest.mark.parametrize(("core_version", "loopx_file", "core_requirement", "expected"), [
@@ -25,20 +43,67 @@ from loopx.release_candidate import (
 def test_only_matched_split_metadata_delegates_runtime_ownership(
     tmp_path: Path, core_version: str, loopx_file: str | None, core_requirement: str, expected: str,
 ) -> None:
-    installed = {}
-    for name, version in (("loopx", "2.0"), ("loopx-core", core_version)):
-        info = tmp_path / f"{name.replace('-', '_')}-{version}.dist-info"
-        info.mkdir()
-        metadata = f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n"
-        if name == "loopx":
-            metadata += f"Requires-Dist: {core_requirement}\n"
-        (info / "METADATA").write_text(metadata)
-        record = f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n"
-        if name == "loopx" and loopx_file:
-            record += f"{loopx_file},,\n"
-        (info / "RECORD").write_text(record)
-        installed[name] = PathDistribution(info)
+    installed = _release_metadata(tmp_path, [core_requirement], core_version=core_version, loopx_file=loopx_file)
     assert installed_loopx_distribution(installed.__getitem__).name == expected
+
+
+@pytest.mark.parametrize(("package", "requirement", "valid"), [
+    ("loopx-core", None, True),
+    ("loopx-core", 'loopx-node-runtime==2.0; extra == "runtime"', True),
+    ("loopx-core", "LoopX.Node_Runtime==2.0; extra == 'runtime'", True),
+    ("loopx", "loopx-node-runtime==2.0", False),
+    ("loopx", "LoopX_Node_Runtime>=2.0", False),
+    ("loopx", 'loopx-node-runtime==2.0; extra == "runtime"', False),
+    ("loopx", 'loopx-node-runtime==2.0; os_name == "posix"', False),
+    ("loopx", "loopx-node-runtime[tools] @ https://example.invalid/node.whl", False),
+    ("loopx", "loopx-node-runtime==", False),
+    ("loopx-core", "loopx-node-runtime==2.0", False),
+    ("loopx-core", 'loopx-node-runtime==2.0; extra == "standard"', False),
+    ("loopx-core", 'loopx-node-runtime==2.0; extra == "runtime" or sys_platform == "linux"', False),
+    ("loopx-core", 'loopx-node-runtime; extra == "runtime" and os_name == "posix"', False),
+    ("loopx-core", "loopx-node-runtime; extra =", False),
+])
+def test_split_node_runtime_dependency_boundary(tmp_path, monkeypatch, package, requirement, valid):
+    from loopx.capabilities.issue_fix import catalog_entry
+
+    companion = catalog_entry.ISSUE_FIX_DISTRIBUTION
+    requirements = {"loopx": ["loopx-core == 2.0", f"{companion}==2.0"], "loopx-core": ["packaging>=25"]}
+    if requirement:
+        requirements[package].append(requirement)
+    installed = _release_metadata(tmp_path, requirements["loopx"], requirements["loopx-core"])
+
+    def lookup(name):
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr("loopx.release_candidate.distribution", lookup)
+    monkeypatch.setattr("loopx.python_install_owner.distribution", lookup)
+    monkeypatch.setattr("loopx.python_install_owner.monolithic_cli_available", lambda: False)
+    monkeypatch.setattr(catalog_entry, "inspect_issue_fix_workflow_distribution", lambda **_: {
+        "distribution": companion, "core_version": "2.0", "version": "2.0", "installed": True, "ready": True,
+    })
+    for with_meta in ([True, False] if package == "loopx-core" else [True]):
+        if not with_meta:
+            del installed["loopx"]
+        companions, checks, fix = collect_companion_distribution_diagnostics()
+        assert [item["distribution"] for item in companions] == [companion]
+        boundary = next(check for check in checks if check["id"] == "node_runtime_dependency_boundary")
+        assert boundary["required"] is True and boundary["ok"] is valid
+        assert all(check["ok"] for check in checks) is valid
+        if valid:
+            assert fix is None
+        else:
+            assert "loopx-core[runtime]" in fix and "example.invalid" not in str(checks)
+
+
+def test_monolithic_wheel_owns_its_node_dependencies(tmp_path, monkeypatch):
+    installed = _release_metadata(
+        tmp_path, ["loopx-core==2.0", "loopx-node-runtime==2.0"], loopx_file="loopx/entrypoint.py",
+    )
+    monkeypatch.setattr("loopx.release_candidate.distribution", installed.__getitem__)
+    monkeypatch.setattr("loopx.python_install_owner.monolithic_cli_available", lambda: False)
+    assert collect_companion_distribution_diagnostics() == ([], [], None)
 
 
 def test_unreadable_metapackage_metadata_does_not_delegate_ownership(tmp_path: Path) -> None:
