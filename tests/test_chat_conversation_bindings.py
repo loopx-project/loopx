@@ -141,10 +141,10 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
 
 
 def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinary, monkeypatch):  # noqa: F811
-    command = "stop"
     from datetime import datetime, timedelta, timezone
     from loopx.capabilities.native_chat import external_conversations
-    from test_lark_private_conversations import connect
+    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
+    from test_lark_private_conversations import assert_read_only_backlog, connect
 
     store, runtime, provider, transport = connect(ordinary)
     fake = ordinary[-2]
@@ -155,8 +155,20 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
         transport.admit("notes-app", provider.event("notes-app", "quota-stop", "typed terminal failure"))
         row = transport.core.pending()[0]
         failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
-        assert failed["error_code"] == "usage_limit_exceeded"
+        assert failed["status"] == "failed" and failed["error_code"] == "usage_limit_exceeded"
         transport.reconcile()
+        saved = json.loads((transport.root / f"{row['request_ref']}.json").read_text())
+        assert saved["status"] == "delivered" and saved["deliveries"]["terminal"]["verified"]
+
+        def assert_backlog(pending):
+            assert_read_only_backlog(transport, row, failed, ordinary[4], provider, store, pending=pending)
+            before = ordinary[4].read_bytes(), list(provider.calls)
+            restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
+                runner=provider, cli_bin="lark-cli")
+            assert_read_only_backlog(restarted, row, failed, ordinary[4], provider, store, pending=pending)
+            assert (ordinary[4].read_bytes(), provider.calls) == before
+
+        assert_backlog(1)
         clock = datetime.now(timezone.utc) + timedelta(seconds=61)
         class AfterBackoff(datetime):
             @classmethod
@@ -167,10 +179,10 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
         assert transport.core._context_recovery_plan(original, discovery_only=True)["recovery_candidate"]
         transport.admit("steward-app", provider.event("steward-app", "unrelated-stop", "/stop"))
         assert transport.core._context_recovery_plan(original, discovery_only=True)["recovery_candidate"]
-        assert transport.health()[row["binding_id"]]["pending_count"] == 1
-        transport.admit("notes-app", provider.event("notes-app", "later-stop", f"/{command}"))
+        assert_backlog(1)
+        transport.admit("notes-app", provider.event("notes-app", "later-stop", "/stop"))
         transport.reconcile()
-        assert transport.health()[row["binding_id"]]["pending_count"] == 0
+        assert_backlog(0)
         calls = ordinary[4].read_bytes()
         assert not transport.core._context_recovery_plan(original, discovery_only=True)["recovery_candidate"]
         assert ordinary[4].read_bytes() == calls
@@ -180,13 +192,7 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
         completed = runtime.wait_for_turn(session_id=newer["session_id"], turn_id=newer["turn_id"], timeout_sec=10)
         assert completed["status"] == "completed"
         transport.reconcile()
-        from loopx.extensions.lark.private_conversations import LarkPrivateConversations
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        before = ordinary[4].read_bytes(), list(provider.calls)
-        assert restarted.health()[row["binding_id"]]["pending_count"] == 0
-        assert (ordinary[4].read_bytes(), provider.calls) == before
-        assert store.load_turn(row["session_id"], row["turn_id"]) == failed
+        assert_backlog(0)
 
 
 def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monkeypatch):  # noqa: F811
