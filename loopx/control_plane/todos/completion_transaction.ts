@@ -304,6 +304,20 @@ function completionIdentity(request: DecodedTransactionRequest): {
   };
 }
 
+export interface ValidationReceiptObservation {
+  revised: boolean;
+  labelMatches: boolean;
+  digest: "missing" | "matching" | "different";
+  passed: boolean;
+}
+
+/** A legacy validator may omit its digest. An explicit binding is never advisory. */
+export function classifyValidationReceipt(o: ValidationReceiptObservation) {
+  if (!o.labelMatches) return "wrong_label";
+  if (o.digest === "different" || (o.revised && o.digest === "missing")) return "wrong_digest";
+  return o.passed ? "accept" : "failed";
+}
+
 function declarationReceipt(
   plan: Extract<TodoCompletionValidationPlanResult, { effect: "reject" }>,
 ): CallerValidationReceipt {
@@ -422,9 +436,11 @@ export function reduceTodoCompletionTransaction(
       validation_label: validationPlan.validation_label,
       validation_timeout_seconds: validationPlan.validation_timeout_seconds,
     });
-    const validationRevision = request.todo.completion_validation_revision;
-    const requiresDigest = Number.isSafeInteger(validationRevision) &&
-      Number(validationRevision) > 0;
+    const {completion_validation_revision: revision = 0} = request.todo;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new EffectRuntimeRequestError("completion_validation_revision must be a non-negative safe integer");
+    }
+    const requiresDigest = revision > 0;
     if (request.validation_receipt === null) {
       return {
         ...base,
@@ -446,30 +462,32 @@ export function reduceTodoCompletionTransaction(
         },
       };
     }
-    const expectedLabel = validationPlan.validation_label ??
-      "todo completion validation";
-    if (request.validation_receipt.command_label !== expectedLabel) {
+    const receipt = request.validation_receipt;
+    const digest = receipt.validation_declaration_sha256;
+    const decision = classifyValidationReceipt({
+      revised: requiresDigest,
+      labelMatches: receipt.command_label === (validationPlan.validation_label ?? "todo completion validation"),
+      digest: digest === undefined ? "missing" : digest === validationDeclarationSha256 ? "matching" : "different",
+      passed: receipt.passed,
+    });
+    if (decision === "wrong_label") {
       throw new EffectRuntimeRequestError(
         "validation_receipt.command_label does not match the authorized effect",
       );
     }
-    if (requiresDigest &&
-        request.validation_receipt.validation_declaration_sha256 !==
-          validationDeclarationSha256) {
+    if (decision === "wrong_digest") {
       throw new EffectRuntimeRequestError(
         "validation_receipt does not match the current validation declaration",
       );
     }
-    if (!request.validation_receipt.passed) {
+    if (decision === "failed") {
       return {
         ...base,
         decision: "reject",
         failure: {
           kind: "validation_failed",
-          summary:
-            request.validation_receipt.summary ??
-            `${request.validation_receipt.command_label} did not pass`,
-          validation_receipt: request.validation_receipt,
+          summary: receipt.summary ?? `${receipt.command_label} did not pass`,
+          validation_receipt: receipt,
         },
       };
     }

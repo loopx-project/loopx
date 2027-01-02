@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {spawnSync} from "node:child_process";
+import {readFileSync} from "node:fs";
+import {mkdtemp, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
+import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
+import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
+import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import {closeAllSqliteAuthorityHandles} from "../../loopx/control_plane/coordination/sqlite_authority_pool.ts";
+import {executeCoordinationTodoTerminalLifecycle as execute,
+  type CoordinationTodoTerminalLifecycleInput} from "../../loopx/control_plane/coordination/todo_terminal_lifecycle.ts";
 
 import {
+  classifyValidationReceipt,
+  type ValidationReceiptObservation,
   reduceTodoCompletionTransaction,
   TODO_COMPLETION_TRANSACTION_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/todos/completion_transaction.ts";
@@ -495,4 +509,164 @@ test("completion policy preserves Python-whitespace agent identity and evidence 
     rejectedAgent.completion_policy_failure.summary,
     /public-safe registered agent id/,
   );
+});
+
+const declaration = {validation_command: null, validation_command_argv: ["check"],
+  validation_label: "focused smoke", validation_timeout_seconds: 5};
+const success = {schema_version: "issue_fix_validation_command_v0", command_label: declaration.validation_label,
+  exit_code: 0, passed: true, status: "passed", summary: "ok",
+  stdout_captured: false, stderr_captured: false, local_path_captured: false};
+
+test("initial receipt cannot substitute another declaration under the same label", () => {
+  const stale = canonicalAuthoritySha256({...declaration, validation_command_argv: ["other"]});
+  for (const revision of [undefined, 0]) {
+    assert.throws(() => reduceTodoCompletionTransaction(request({
+      todo: {...baseTodo, ...declaration, completion_validation_revision: revision},
+      validation_receipt: {...success, validation_declaration_sha256: stale},
+    })), /current validation declaration/);
+  }
+});
+
+test("malformed revisions cannot fall back to legacy settlement", () => {
+  for (const revision of [-1, "1", 0.1, null, Number.MAX_SAFE_INTEGER + 1]) {
+    const todo = {...baseTodo, ...declaration, completion_validation_revision: revision};
+    for (const validation_receipt of [null, success]) {
+      assert.throws(() => reduceTodoCompletionTransaction(request({todo, validation_receipt})),
+        /completion_validation_revision/);
+    }
+  }
+});
+
+for (const Store of [FileAuthorityStore, SqliteAuthorityStore]) {
+  test(`${Store.name}: reopen rejects substituted proof and recovers exactly one completion`, async t => {
+    const root = await mkdtemp(join(tmpdir(), "validation-receipt-"));
+    const goal_id = "goal-proof", todo_id = "todo_proof", operation_id = "finish-proof";
+    const reopen = () => {
+      if (Store === SqliteAuthorityStore) closeAllSqliteAuthorityHandles();
+      return new Store(root, goal_id);
+    };
+    t.after(async () => {
+      if (Store === SqliteAuthorityStore) closeAllSqliteAuthorityHandles();
+      await rm(root, {recursive: true, force: true});
+    });
+    const digest = canonicalAuthoritySha256(declaration);
+    const projection = authorityProjectionFixture(goal_id, [{todo_id, role: "agent", claimed_by: "agent-a",
+      text: "Verify the result", status: "open", done: false, archive_state: "active",
+      completion_validation_required: true, completion_validation_sha256: digest,
+      completion_validation_revision: 0}]);
+    const seed = await reopen().commitAuthority({operation_id: "seed", expected_provider_revision: null,
+      next_projection: projection, events: [], receipts: []});
+    assert.equal(seed.status, "applied");
+    const observe = async () => {
+      const head = await reopen().loadAuthority();
+      const scan = await reopen().scanCommitted(null, 4);
+      assert.equal(head.status, "loaded");
+      assert.equal(scan.status, "page");
+      return {head, transactions: scan.transactions, receipt: await reopen().readReceipt(operation_id)};
+    };
+    const before = await observe();
+    assert.deepEqual(before.head.head, projection);
+    assert.deepEqual(before.receipt, {status: "missing"});
+    const input: CoordinationTodoTerminalLifecycleInput = {
+      goal_id, todo_id, command: "complete", expected_role: "agent", actor_agent_id: "agent-a",
+      operation_identity: {kind: "explicit", operation_id}, registered_agents: ["agent-a"],
+      lifecycle_grants: [], authority_reason: null, decision_outcome: null,
+      lease_idempotency_key: null, lease_expected_version: null, allow_user_gate_auto_acquire: false,
+      requested_no_followup: true, requested_completion_turn_key: "turn-proof",
+      requested_completion_identity_source: "turn_settlement", linked_successor_todo_ids: [],
+      successor_intents: [], note: null, evidence: null, reason: null, clear_claim: false,
+      validation_declaration: declaration, validation_receipt: null, completion_policy_request: null,
+      validation_source_provider_revision: before.head.provider_revision,
+      dry_run: false, now: new Date("2026-09-07T07:00:00Z"),
+    };
+    const plan = await execute(reopen(), input);
+    assert.equal(plan.status, "execute_validation", JSON.stringify(plan));
+    assert.partialDeepStrictEqual(plan, {provider_revision: before.head.provider_revision,
+      validation_effect: {validation_label: declaration.validation_label, validation_argv: ["check"]}});
+    assert.deepEqual(await observe(), before);
+    const proof = {...success, validation_declaration_sha256: digest};
+    const stale = canonicalAuthoritySha256({...declaration, validation_timeout_seconds: 9});
+    for (const invalid of [{...proof, validation_declaration_sha256: stale}, {...proof, command_label: "other"}]) {
+      const rejected = await execute(reopen(), {...input, validation_receipt: invalid});
+      assert.equal(rejected.status, "failed", JSON.stringify(rejected));
+      assert.equal(rejected.reason_code, "invalid_todo_completion_transaction");
+      assert.deepEqual(await observe(), before);
+    }
+    const commit = {...input, validation_receipt: proof};
+    const accepted = await execute(reopen(), commit);
+    assert.equal(accepted.status, "applied", JSON.stringify(accepted));
+    const after = await observe();
+    assert.deepEqual(after.transactions.map(row => row.operation_id), ["seed", operation_id]);
+    assert.deepEqual(after.transactions[0], before.transactions[0]);
+    assert.deepEqual(after.transactions[1].projection, after.head.head);
+    assert.partialDeepStrictEqual(after.head.head.todos, [{todo_id, status: "done",
+      completion_turn_key: "turn-proof", completion_validation_sha256: digest}]);
+    assert.deepEqual(after.receipt, {status: "found", cursor: after.head.cursor,
+      provider_revision: after.head.provider_revision, receipts: after.transactions[1].receipts});
+    assert.equal(after.receipt.status, "found");
+    assert.equal(after.receipt.receipts.length, 1);
+    assert.partialDeepStrictEqual(after.receipt.receipts[0], {operation_id, goal_id, todo_id,
+      command: "complete", result: {changed: true, validation_receipt: proof}});
+    const replay = await execute(reopen(), commit);
+    assert.equal(replay.status, "replayed");
+    assert.equal(replay.changed, false);
+    assert.deepEqual(replay.original_receipt, after.receipt.receipts[0]);
+    assert.deepEqual(await observe(), after);
+  });
+}
+
+function* receiptCases(): Generator<ValidationReceiptObservation> {
+  const flags = [false, true];
+  for (const revised of flags)
+  for (const labelMatches of flags)
+  for (const digest of ["missing", "matching", "different"] as const)
+  for (const passed of flags) yield {revised, labelMatches, digest, passed};
+}
+
+test("all 24 receipt observations agree with allowed proofs and transaction outcomes", () => {
+  const current = canonicalAuthoritySha256(declaration);
+  const other = canonicalAuthoritySha256({...declaration, validation_timeout_seconds: 6});
+  let count = 0;
+  for (const o of receiptCases()) {
+    const allowed = o.revised ? ["matching"] : ["matching", "missing"];
+    const expected = !o.labelMatches ? "wrong_label" : !allowed.includes(o.digest) ? "wrong_digest"
+      : o.passed ? "accept" : "failed";
+    assert.equal(classifyValidationReceipt(o), expected, JSON.stringify(o));
+    const reduce = () => reduceTodoCompletionTransaction(request({
+      todo: {...baseTodo, ...declaration, completion_validation_revision: Number(o.revised)},
+      validation_receipt: {
+        ...success, command_label: o.labelMatches ? success.command_label : "another",
+        passed: o.passed, exit_code: o.passed ? 0 : 1, status: o.passed ? "passed" : "failed",
+        ...(o.digest === "missing" ? {} : {validation_declaration_sha256: o.digest === "matching" ? current : other}),
+      },
+    }));
+    if (expected === "wrong_label") assert.throws(reduce, /command_label does not match/);
+    else if (expected === "wrong_digest") assert.throws(reduce, /current validation declaration/);
+    else if (expected === "failed") {
+      const result = reduce();
+      assert.equal(result.decision, "reject");
+      assert.equal(result.failure.kind, "validation_failed");
+    } else assert.equal(reduce().decision, "commit");
+    count++;
+  }
+  assert.equal(count, 24);
+});
+
+test("Lean checks all 24 validation receipt decisions", t => {
+  const model = readFileSync(new URL("../models/validation_receipt/ValidationReceipt.lean", import.meta.url), "utf8");
+  const input = [model, "open ValidationReceipt"];
+  for (const o of receiptCases()) {
+    const fields = [o.revised, o.labelMatches, `.${o.digest}`, o.passed];
+    input.push(`example : classify ⟨${fields.join(", ")}⟩ = .${classifyValidationReceipt(o)} := rfl`);
+  }
+  assert.equal(input.length - 2, 24);
+  const check = spawnSync(process.env.LEAN_BIN ?? "lean", ["-DwarningAsError=true", "--stdin"],
+    {input: input.join("\n") + "\n", encoding: "utf8"});
+  if (check.error && "code" in check.error && check.error.code === "ENOENT") return t.skip("Lean is not installed");
+  assert.ifError(check.error);
+  assert.equal(check.status, 0, check.stdout + check.stderr);
+  const theorems = [...model.matchAll(/^theorem (\w+)/gm)].map(match => match[1]);
+  assert.equal(theorems.length, 10);
+  assert.deepEqual(check.stdout.trim().split("\n"),
+    theorems.map(name => `'ValidationReceipt.${name}' does not depend on any axioms`));
 });
