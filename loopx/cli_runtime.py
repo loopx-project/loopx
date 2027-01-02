@@ -190,6 +190,9 @@ class LoopXArgumentParser(argparse.ArgumentParser):
         else:
             detail = f"choose from {', '.join(map(repr, names))}"
         suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
+        hint = getattr(action, "_loopx_choice_hints", {}).get(str(value))
+        if hint:
+            suggestion = f"; try: {self._hint_prog()} {hint}"
         raise argparse.ArgumentError(action, f"invalid choice: {value!r} ({detail}){suggestion}")
 
 
