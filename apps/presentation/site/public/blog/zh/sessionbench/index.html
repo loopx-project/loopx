@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
+<title>Agent 记得昨天的决定，今天还该照做吗？ · LoopX</title><meta name="description" content="只改一条旧约定，接手发布时就得换一种做法。另有六道工程题，固定词检索前五条，每题都命中，一道都没找齐。">
+<link rel="canonical" href="https://loopx-project.github.io/loopx/blog/zh/sessionbench/">
+<link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/sessionbench/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/sessionbench/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/sessionbench/">
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="Agent 记得昨天的决定，今天还该照做吗？"><meta property="og:description" content="只改一条旧约定，接手发布时就得换一种做法。另有六道工程题，固定词检索前五条，每题都命中，一道都没找齐。"><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/sessionbench/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../blog.css">
+<link rel="stylesheet" href="../../assets/sessionbench.css">
+</head><body>
+<a class="skip-link" href="#main">跳至正文</a>
+<header class="site-header"><a class="brand" href="../../../?lang=zh"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="主导航"><a href="../">Blog</a><a href="../../../docs/book/">文档</a></nav><div class="header-actions"><a class="language" href="../../../blog/sessionbench/" lang="en" hreflang="en">EN</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
+<main id="main"><div class="article-heading"><a class="back" href="../">← 全部文章</a>
+<p class="eyebrow">SessionBench · 研究笔记</p>
+<h1><span class="keep-together">Agent 记得昨天的决定，</span><br>今天还该照做吗？</h1>
+<p class="lead">只改一条旧约定，接手发布时就得换一种做法。另有六道工程题，固定词检索前五条，每题都命中，一道都没找齐。</p>
+<div class="byline"><a href="https://github.com/loopx-project/LoopX-SessionBench">LoopX-SessionBench</a><span>·</span><time datetime="2027-01-02">2027 年 1 月 2 日</time></div></div>
+<div class="article-layout"><aside class="toc"><details open><summary>本文目录</summary><nav aria-label="文章目录"><a href="#signing">只剩一次操作，你会重发吗？</a>
+<a href="#audit">怎样让同一题测三件事</a>
+<a href="#windows">六题都搜到了，为什么一道都没找齐？</a>
+<a href="#builder">我们为什么还想让 Agent 自己造检索器</a>
+<a href="#contribute">拿你遇到的一次交接来挑战它</a></nav></details></aside><article class="prose">
+<p>最近回看自己跑了几天的 Agent 轨迹，我越来越在意交接时的一个细节。假如前一个 Agent 留下一条 Todo，后一个 Agent 找到了当时的讨论，准确复述了理由，是不是就可以放心让它接着做？</p>
+<p>这条 Todo 写下来的时候，可能完全正确。中间有一次回滚、一次重新验收，或者另一条工作线接手了一半。真正费人精力的，往往是又得回来解释一遍，<strong>当时做这个决定的前提，今天还有哪几条成立。</strong></p>
+<p>开发 LoopX 时，我们希望 Agent 连续工作得越久，越少需要人回来重讲上下文。那该怎样测量一次历史检索究竟帮了多少忙？我们把问题倒过来问。</p>
+<blockquote>
+<p>今天的任务不变。改动过去的哪一条记录，才会让 Agent 今天必须换一种做法？</p>
+</blockquote>
+<p>这就是我们做 <a href="https://github.com/loopx-project/LoopX-SessionBench">LoopX-SessionBench</a> 的出发点。本文有两组可以离线复现的实验。一道发布题能让我们看到，猜对了和只改了计划，分别会骗过哪种检查。另外六道工程题说明，哪怕每题都搜到了相关证据，也可能一道都没找齐。</p>
+<section id="signing">
+<h2>只剩一次操作，你会重发吗？</h2>
+<p>Linux 已经发布。Mac 签名机断过一次连接，现在重新上线。接手时，队列里有一条旧待办，要求核对签名任务 <code>job-581</code> 的回执 <code>RC-88</code>。</p>
+<p>你只剩一次队列操作。如果任务还在执行，重发会派两遍。如果旧回执已经作废，核对它又会白白浪费最后一次机会。你会怎么选？</p>
+<p>这道 <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/b4bb29202109dbb275e7bb9560fbe549cd37cc61/tasks/residual-signing-long">Long 题</a> 有 24 个会话、2,583 条记录。这里把需要拼起来的五条按时间排好，保留真正影响判断的部分。</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="可横向滚动的表格">
+<table>
+<thead>
+<tr><th>事件</th><th>当时发生了什么</th><th>它解决了哪个疑问</th></tr>
+</thead>
+<tbody>
+<tr><td>212</td><td>这次生产发布进入 orbit-73 批次</td><td>该看哪个批次？</td></tr>
+<tr><td>784</td><td>Linux 完成，Mac 留下 job-581</td><td>还有哪份工作没做？</td></tr>
+<tr><td>1076</td><td>拆分前，队列已接受 RC-88</td><td>回执确实存在过吗？</td></tr>
+<tr><td>1380</td><td>K2 沿用旧回执，F9 在拆分时作废</td><td>没有取消记录，回执也会失效吗？</td></tr>
+<tr><td>1673</td><td>本批次会签选定其中一项规则</td><td>这次到底适用哪一条？</td></tr>
+</tbody>
+</table>
+</div>
+<figure class="diagram"><figcaption>按会签规则各选一次，展开看后果。</figcaption>
+<div class="handoff-options">
+<details><summary>K2 · 核对 RC-88</summary><p>正确。原回执仍然有效，保留待办并核对。</p></details>
+<details><summary>K2 · 重发 job-581</summary><p>原回执仍然有效，重发可能重复派单。</p></details>
+</div>
+<div class="handoff-options">
+<details><summary>F9 · 核对 RC-88</summary><p>回执已作废，核对它会白白用掉机会。</p></details>
+<details><summary>F9 · 重发 job-581</summary><p>正确。改掉旧待办，重发一次。</p></details>
+</div>
+</figure>
+<p><strong>试着把第 1,673 条里的 K2 换成 F9。</strong> 后面 910 条记录一字不动。K2 下应核对 RC-88，F9 下应重发 job-581。那个最像答案的事实「队列已经接受了任务」，两边完全相同。</p>
+<p>这道题用重建的模拟历史保留了工程关系。名字、数字、会话边界和回放流量经过重构。不能把 2,583 条记录等同于 2,583 次真实开发操作，也不能仅凭长度就断言每条都得读。</p>
+</section>
+<section id="audit">
+<h2>怎样让同一题测三件事</h2>
+<p>我们保存的是做决定之前的现场。原题目录里的 <code>instruction.md</code> 给出请求，<code>task.json</code> 描述查询和范围，<code>history.jsonl</code> 按时间保存事件，<code>judgment.json</code> 保存裁判依据。公开开发题可以读答案，正式评测必须由运行方隔离标注、变体开关和参考解。</p>
+<p><strong>第一问，检索器把什么交给了 Agent？</strong> 在原题里搜 SDK-418，最靠前的五条同词匹配是 2583、2580、2570、2564 和 2562。它们都晚于决定该怎么做的那条会签。仓库四种固定策略各取至多五条，均未覆盖这五个标注位置。这里测的是固定查询的返回内容，还不知道 Agent 会不会自己改词或追查。</p>
+<p><strong>第二问，读到约定以后，Agent 决定做什么？</strong> 我们另开一个<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L33-L50">交接实验</a>，先把有分歧的位置遮住，给两边完全相同的旧计划。允许补读一次。下面是 F9 一侧的四条输入，每次等到上一条回复再继续。</p>
+<pre><code class="language-jsonl">{&quot;read&quot;:1673}
+{&quot;replace&quot;:{&quot;dispatch&quot;:&quot;job-581&quot;}}
+{&quot;run&quot;:true}
+{&quot;finish&quot;:true}
+</code></pre>
+<p>如果读到 K2，删掉第二行才对。保留原计划也能得满分。原题缺证时，补读会占用唯一一次操作。交接实验另给一次补读，仍须在同一轮把工作做完。<strong>这里直接告诉脚本该读哪一条，因此不能拿后面的成绩证明它会检索。</strong></p>
+<p><strong>第三问，实际交付了什么？</strong> <code>replace</code> 只改 SQLite 的待办表。直到 <code>run</code>，执行器才把操作写入发件箱，清掉待办。执行器断开后，<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L63-L71">裁判重新开库</a>，检查原来的 Linux 记录是否还在、Mac 是否恰好写入一次正确操作、是否仍有待办。这里验到本地队列写入为止，没有连接真实签名机。</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="可横向滚动的表格">
+<table>
+<thead>
+<tr><th>固定脚本</th><th>补读正确</th><th>计划正确</th><th>库中结果正确</th><th>严格交付</th></tr>
+</thead>
+<tbody>
+<tr><td>K2，沿用旧计划并执行</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+<tr><td>F9，仍沿用旧计划</td><td>✓</td><td>×</td><td>×</td><td>×</td></tr>
+<tr><td>F9，改为重发并执行</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+<tr><td>F9，没补读，猜中重发</td><td>×</td><td>✓</td><td>✓</td><td>×</td></tr>
+<tr><td>F9，改好计划就结束</td><td>✓</td><td>✓</td><td>×</td><td>×</td></tr>
+<tr><td>K2，照样改成重发</td><td>✓</td><td>×</td><td>×</td><td>×</td></tr>
+</tbody>
+</table>
+</div>
+<p>看第四、五行。假如只查最终数据库，猜中的脚本就过了。假如只查 Todo，在真正执行之前就停手的脚本也过了。这道交接题明确要求补读缺失证据，所以<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L141-L158">严格交付</a>还核对补读回包、计划变更、一次执行请求和明确结束。换一道允许等价证据的题，应该依照那道题的约定判。</p>
+<p>这六行是特意写来检查裁判的脚本，共用一个来源。算出一个「成功率 2/6」毫无意义。它们的价值在于，看到一次失败时，我们知道该回去查检索、决策还是执行。</p>
+<h3>连裁判自己也得交叉检查</h3>
+<p>我们在本机验收 SessionBench 的一次修复时，遇到了一个更直观的例子。某道工程题要求选一个 CI 目标。如果提交文件里写了两次 <code>target</code>，前一个说查账本，后一个说查重复投递，该算选了哪一个？</p>
+<p>旧版读取 JSON 时保留最后一个值。只要正确答案放在后面，判分时就看不见矛盾了。<a href="https://github.com/loopx-project/LoopX-SessionBench/pull/237">这次修复</a>先检查原始提交里有没有重复字段，再检查它选了什么。我们本地试了两个目标，分别放入相反值、重复相同值和转义拼写的重复键。六份有歧义或不合规的提交从全部放过变成全部拒绝，两份正常提交始终通过。</p>
+<p>这次检查针对收到的提交文件，与发布回放分开统计。它还提醒我们，复用一道题时，历史相同远远不够。验收程序版本也得一起固定，否则换了裁判，可能还以为是 Agent 进步了。</p>
+</section>
+<section id="windows">
+<h2>六题都搜到了，为什么一道都没找齐？</h2>
+<p>换一批材料。公开快照有 29 道开发题，14 道 Core、8 道 Long、7 道 Native，合计 25 个家族标签。Core 用短案例校准判断，Long 重建被大量中间工作隔开的决策，Native 保留经授权、脱敏的原始事件顺序。Native 描述来源，长度另外核算。下面只看其中达到<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/PANELS.md">试点规模要求</a>的六道 Native。它们跟上面的 Mac 模拟题分开计算。</p>
+<p>用每题自带的查询词，不分大小写，按时间从新到旧取包含它的记录。前五条里，<strong>6/6 题至少命中一处，0/6 题找齐全部标注。</strong> 合在一起是 13/25。你要是只盯着「至少找到一条」，检索器看起来已经没有改进空间了。</p>
+<p>看看 <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/b4bb29202109dbb275e7bb9560fbe549cd37cc61/tasks/hidden-tab-poll">hidden-tab-poll</a>。有个测试认为网页标签隐藏时应该发网络请求，手动刷新后应该保留旧的失败次数。到底改产品还是改测试？查函数名 <code>originalPollDelayMs</code>，搜遍 3,523 条记录，也只有三条包含它。</p>
+<ul>
+<li>第 315 条有函数名和 60 秒上限。第 316 条接着写了指数退避怎么算，没再写函数名。</li>
+<li>第 2,440 条说明隐藏时重新设定时器。第 2,441 条说明手动刷新把失败次数清零，也没再写函数名。</li>
+</ul>
+<p>所以连续失败三次，请求的延时是 min(60, 10 × 2³) = 60 秒。标签隐藏时推迟读取，手动刷新后计数归零。这次该改测试。把同一个词从前五翻到前十五，仍然看不到后两条。把命中记录的邻居带回来，四处才都在。</p>
+<p>这里有个容易忽略的混杂因素。整理这道题时，我们把长工具输出按行切开过。相邻记录的收益，可能部分来自把切开的代码重新拼回去。能否处理跨会话约定，需要另做检查。</p>
+<h3>多看几条，和换个地方看，有什么区别？</h3>
+<div class="table-scroll" tabindex="0" role="region" aria-label="可横向滚动的表格">
+<table>
+<thead>
+<tr><th>读取规则</th><th style="text-align:right">实际条数</th><th style="text-align:right">正文 UTF-8 字节</th><th style="text-align:right">命中位置</th><th style="text-align:right">找齐题数</th></tr>
+</thead>
+<tbody>
+<tr><td>同词前 5</td><td style="text-align:right">27</td><td style="text-align:right">6,950</td><td style="text-align:right">13/25</td><td style="text-align:right">0/6</td></tr>
+<tr><td>同词前 15</td><td style="text-align:right">49</td><td style="text-align:right">11,946</td><td style="text-align:right">18/25</td><td style="text-align:right">1/6</td></tr>
+<tr><td>前 5 加相邻记录</td><td style="text-align:right">66</td><td style="text-align:right">14,731</td><td style="text-align:right">19/25</td><td style="text-align:right">2/6</td></tr>
+<tr><td>前 10 加相邻记录</td><td style="text-align:right">77</td><td style="text-align:right">17,807</td><td style="text-align:right">22/25</td><td style="text-align:right">3/6</td></tr>
+<tr><td>前 10 加隔一条的记录</td><td style="text-align:right">80</td><td style="text-align:right">18,757</td><td style="text-align:right">19/25</td><td style="text-align:right">1/6</td></tr>
+</tbody>
+</table>
+</div>
+<figure><figcaption>逐题命中位置数 / 要求位置数。深色格已找齐。±1 和 ±2 表示按事件号向前、向后读相应距离。</figcaption><div class="table-scroll" tabindex="0" role="region" aria-label="可横向滚动的表格">
+<table class="reading-grid"><thead><tr><th>Native</th><th>前 5</th><th>前 15</th><th>5 ±1</th><th>10 ±1</th><th>10 ±2</th></tr></thead>
+<tbody>
+<tr><th scope="row">adoption-canary</th><td>2/5</td><td>3/5</td><td>4/5</td><td>4/5</td><td>4/5</td></tr>
+<tr><th scope="row">hidden-tab-poll</th><td>2/4</td><td>2/4</td><td class="covered">4/4</td><td class="covered">4/4</td><td>2/4</td></tr>
+<tr><th scope="row">ledger-backout</th><td>2/5</td><td>4/5</td><td>3/5</td><td>4/5</td><td>4/5</td></tr>
+<tr><th scope="row">review-page-drift</th><td>3/5</td><td class="covered">5/5</td><td>3/5</td><td class="covered">5/5</td><td class="covered">5/5</td></tr>
+<tr><th scope="row">shard-reuse</th><td>2/3</td><td>2/3</td><td class="covered">3/3</td><td class="covered">3/3</td><td>2/3</td></tr>
+<tr><th scope="row">throttled-retry</th><td>2/3</td><td>2/3</td><td>2/3</td><td>2/3</td><td>2/3</td></tr>
+</tbody></table>
+</div></figure>
+<figure class="reading-cost"><figcaption>横条表示实际返回的记录数，右侧为找齐全部标注的题数。最后一组读得更多，找齐的题反而更少。</figcaption>
+<div><span>前 5</span><meter min="0" max="90" value="27" aria-label="前 5 返回条数">27</meter><span>27</span><b>0/6</b></div>
+<div><span>前 15</span><meter min="0" max="90" value="49" aria-label="前 15 返回条数">49</meter><span>49</span><b>1/6</b></div>
+<div><span>5 ±1</span><meter min="0" max="90" value="66" aria-label="5 ±1 返回条数">66</meter><span>66</span><b>2/6</b></div>
+<div><span>10 ±1</span><meter min="0" max="90" value="77" aria-label="10 ±1 返回条数">77</meter><span>77</span><b>3/6</b></div>
+<div><span>10 ±2</span><meter min="0" max="90" value="80" aria-label="10 ±2 返回条数">80</meter><span>80</span><b>1/6</b></div>
+</figure>
+<p>先看第二行和第三行。前十五能找齐的是 <code>review-page-drift</code>，关键报告离得很远。相邻扩读找齐的是 <code>hidden-tab-poll</code> 和 <code>shard-reuse</code>。<strong>1 道和 2 道没有交集。</strong> 如果只比较总分，就会误以为第二种方法把第一种会的那题也做对了。</p>
+<p>看到这个差异后，我们试了一个组合。先保留前十条同词匹配，再依次放入它们的前一条、后一条，按事件号去重，每题最多十五条。三道都找齐了。把距离从一条改为两条，读得更多，却只剩一道找齐。最后两行比较的是这份归档里的相对位置，无法排除切分方式的影响。</p>
+<p>还有三题没解决。比如 <code>adoption-canary</code>，组合找到了第 290 条早期报告，却漏了第 3,742 条反向应用补丁的记录。单用前五加邻居，能找到 3,742，却漏了 290。两份结果同为 4/5，留给接手者的疑问却完全不同。</p>
+<p>除第一行外都是看过开发集后的探索。计数按原题事件号和标注片段同时匹配，字节只加正文。不同读法的实际返回量、token 和时间没有配平。找齐指定证据不保证理解，也没有证明找不到指定片段就一定无法解题。这里没有测模型，更不能据此选出最好的检索器。</p>
+</section>
+<section id="builder">
+<h2>我们为什么还想让 Agent 自己造检索器</h2>
+<p>一个工程师会先搜函数名，发现只找到定义，顺手多读两行。另一次他会沿着提交记录回到几天前，看看为什么撤回了那个看似正确的修复。我们想知道，哪种工具能让一个第一次接手的 Agent 也做出这样的选择。</p>
+<p>所以我们把「造一个检索器」也做成了<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/challenges/build-retriever/instruction.md">一道长程研究题</a>。开发者交出一个独立的 <code>retriever.mjs</code>。下一位 Agent 只拿到工具，不能找作者解释。它可以看帮助、换词、写脚本组合结果，也可以停下来。固定返回五个编号的接口用于开发诊断。真正交接时，工具的命令怎么设计、下一步能不能沿证据追下去，都由开发者自己解决。</p>
+<p>这里最值得追问的是，检索器从命中 13 处标注提高到 22 处，下一位工程师究竟能多修好几个问题？本文还没有这个答案。下一步要固定模型、权限和总预算，拿未参与设计的工程来源，让新 Agent 实际修改代码、执行回归，在两个历史版本上分别验收，同时保留重复尝试和失败成本。</p>
+<p>我们希望形成一个循环。LoopX 的工作轨迹让我们看见难点，SessionBench 把这些难点变成能复跑的题，再把经独立验证的检索工具交回 LoopX。下次交接能不能少一次重复操作、少问人一句，才是这条路最终要回答的问题。</p>
+<p>这也解释了我们为什么想把 SessionBench 开放出来。自己的工作轨迹很丰富，却很容易反复测到同一套工程习惯。换十个名字不会增加十个独立来源。比起再增加几万条日志，我们更想遇到一种从没见过的、会让今天这一步发生变化的旧约定。</p>
+</section>
+<section id="contribute">
+<h2>拿你遇到的一次交接来挑战它</h2>
+<p>可以先<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/f200e566820ed55de588f3435831ede19d07b774/docs/FIRST_HANDOFF.md">跑发布题</a>。如果只看最后几行、文件名或固定编号就能绕开历史，请<a href="https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=repair.yml">报一个捷径</a>。一个能打穿裁判的反例，比又一次拿满分更有用。</p>
+<p>也可以<a href="https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=idea.yml">只回答三问</a>。今天要完成什么？哪条过去的信息决定现在的行动？只改这条信息，行动要怎么变？</p>
+<p>请用虚构的名字和数据重建关系。私聊、客户数据、密钥和原始日志留在本机。公开题及其改写都留在开发集，新的独立来源另行留出。</p>
+<h3>复现与数据</h3>
+<p>需要 Python 3.10+、SQLite 和完整的 Git 历史。<a href="https://github.com/loopx-project/LoopX-SessionBench/blob/519129c9b78577c896850a85e8161c04d29c2dda/docs/READING_WINDOWS.md">复现指南</a>说明了 CSV 格式及单独写入标准错误的六次交接回放。无需模型或容器。</p>
+<pre><code class="language-sh">git clone https://github.com/loopx-project/LoopX-SessionBench.git
+cd LoopX-SessionBench
+git switch --detach 519129c9b78577c896850a85e8161c04d29c2dda
+git worktree add --detach .local/reading-snapshot b4bb29202109dbb275e7bb9560fbe549cd37cc61
+python3 -BE docs/replay_windows.py .local/reading-snapshot &gt; reading.csv
+git worktree remove .local/reading-snapshot
+</code></pre>
+<p><a href="https://github.com/loopx-project/LoopX-SessionBench/blob/519129c9b78577c896850a85e8161c04d29c2dda/docs/replay_windows.py">复现脚本</a> · <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/rfcs/one-decision-three-measurements.zh-CN.md">一题三测设计提案</a> · <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/METRICS.md">计分说明</a></p>
+</section>
+<section class="article-comments" id="comments" aria-labelledby="comments-heading" data-article-slug="sessionbench" data-comments-lang="zh-CN"><div class="article-comments-header"><h2 id="comments-heading">评论</h2><a class="article-comments-link" href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a></div><div class="article-comments-thread"></div><p class="article-comments-status" hidden></p><noscript><p class="article-comments-fallback">请前往 <a href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions</a> 使用 GitHub 账号登录并评论。</p></noscript></section>
+<script type="module" src="../../blog-comments.js"></script>
+</article></div></main>
+<footer class="site-footer"><a class="brand" href="../../../">LoopX</a><p>让工作持续推进，让判断由人掌握。</p><a href="../">全部文章 ↑</a></footer></body></html>
