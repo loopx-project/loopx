@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import test from "node:test";
-import type {AuthorityStore, AuthorityStoreCommittedTransaction} from "../../loopx/control_plane/coordination/authority_store.ts";
+import type {AuthorityStore, AuthorityStoreCommittedTransaction, AuthorityStoreHead} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {exportAuthorityArchive, restoreAuthorityArchive} from "../../loopx/control_plane/coordination/authority_archive.ts";
@@ -68,6 +68,90 @@ async function seed(store: AuthorityStore, count = 35, divergent = false) {
 }
 
 for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: archive end binds both head reads to the target journal and receipt`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "archive-end-"));
+    try {
+      const source = new FileAuthorityStore(join(root, "source"), "goal");
+      await seed(source, 1);
+      const path = join(root, "archive");
+      const archive = await exportAuthorityArchive(source, "goal", path);
+      const Target = provider === "file" ? FileAuthorityStore : SqliteAuthorityStore;
+      const directory = join(root, "target");
+      await restoreAuthorityArchive(path, new Target(directory, "goal"), archive.archive_sha256);
+      const store = new Target(directory, "goal", {existingOnly: true});
+      const page = await store.scanCommitted(null, 2);
+      assert.equal(page.status, "page");
+      assert.equal(page.transactions.length, 1);
+      const [row] = page.transactions;
+      assert.equal(row.cursor, "1");
+      assert.equal(row.operation_id, "operation-1");
+      assert.deepEqual(row.events, [{kind: "observed", round: 1}]);
+      assert.deepEqual(row.projection, {goal_id: "goal", value: 1});
+      const receipt = await store.readReceipt("operation-1");
+      assert.equal(receipt.status, "found");
+      assert.deepEqual(receipt, {status: "found", cursor: "1", provider_revision: row.provider_revision,
+        receipts: [{changed: false, decision: "same"}]});
+      const original = await store.loadAuthority();
+      assert.equal(original.status, "loaded");
+      const wrongRevision = {...original, provider_revision: archive.source_provider_revision};
+      assert.notEqual(wrongRevision.provider_revision, row.provider_revision);
+      const wrongValue = {...original, head: {...original.head, value: 9}};
+      const checks: string[] = [];
+      const revisions = [row.provider_revision, wrongRevision.provider_revision];
+      const encode = (h: AuthorityStoreHead) =>
+        `⟨${h.cursor}, ${revisions.indexOf(h.provider_revision)}, ${h.head.value}⟩`;
+      const journal = encode({...row, head: row.projection});
+      const check = async (first: AuthorityStoreHead, last: AuthorityStoreHead, expected: "matched" | "mismatch",
+        scope: "exact" | "retained_prefix" = "retained_prefix", overrideRevision?: string) => {
+        let reads = 0;
+        let indexedRevision = -1;
+        const target = observe(store, {
+          loadAuthority: async () => ({...(++reads === 1 ? first : last), status: "loaded"}),
+          readReceipt: async id => {
+            assert.equal(id, row.operation_id);
+            const indexed = await store.readReceipt(id);
+            assert.equal(indexed.status, "found");
+            const revision = overrideRevision ?? indexed.provider_revision;
+            indexedRevision = revisions.indexOf(revision);
+            return {...indexed, provider_revision: revision};
+          },
+          commitAuthority: async () => assert.fail("audit attempted a write"),
+        });
+        const report = await auditAuthorityArchive(path, target, archive.archive_sha256, scope);
+        assert.ok(indexedRevision >= 0);
+        assert.equal(report.execution_authority_granted, false);
+        assert.equal(report.status, expected);
+        if (report.status === "mismatch") assert.equal(report.reason_code,
+          overrideRevision === undefined ? "archive_target_changed" : "archive_receipt_mismatch");
+        checks.push(`example : accepts ${scope === "retained_prefix"} ${journal} ${encode(first)} ${encode(last)} ` +
+          `${indexedRevision} = ${report.status === "matched"} := by decide`);
+      };
+      await check(original, original, "matched");
+      await check(original, original, "matched", "exact");
+      await check(original, original, "mismatch", "retained_prefix", wrongRevision.provider_revision);
+      await check(wrongRevision, wrongRevision, "mismatch");
+      await check(wrongValue, original, "mismatch");
+      await check(original, wrongValue, "mismatch");
+      await check(wrongValue, original, "mismatch", "exact");
+      assert.deepEqual(await store.loadAuthority(), original);
+      assert.equal((await store.commitAuthority({expected_provider_revision: row.provider_revision,
+        operation_id: "later", events: [], receipts: [], next_projection: {goal_id: "goal", value: 2}})).status, "applied");
+      const later = await store.loadAuthority();
+      assert.equal(later.status, "loaded");
+      revisions.push(later.provider_revision);
+      await check(original, later, "matched");
+      await check(later, later, "matched");
+      await check(wrongValue, later, "mismatch");
+      assert.deepEqual(await store.readReceipt(row.operation_id), receipt);
+      if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+        const model = await readFile(new URL("../models/authority_archive/PrefixAudit.lean", import.meta.url), "utf8");
+        const result = spawnSync("lean", ["-DwarningAsError=true", "--stdin"], {encoding: "utf8",
+          input: [model, "open PrefixAudit", ...checks].join("\n"), timeout: 60000});
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+      }
+    } finally { await rm(root, {recursive: true, force: true}); }
+  });
+
   test(`${provider}: audit is read-only, paged, checks every receipt; resume reuses prefix`, async () => {
     const root = await mkdtemp(join(tmpdir(), "archive-audit-"));
     try {
