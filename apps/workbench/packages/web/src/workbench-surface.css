@@ -2041,6 +2041,34 @@
   background: transparent !important;
   padding-top: 0;
   pointer-events: none;
+  /* GPU-composited slide avoids layout reflow, scrollHeight jumps, ResizeObserver
+     feedback loops, and upward popover clipping. .app clips the off-screen slot.
+     Avoid transform/will-change at rest so position: fixed modals inside the slot
+     (e.g. VideoPreview -> PanelDialog) stay anchored to the viewport. */
+  opacity: 1;
+  visibility: visible;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, visibility 0s linear 0s;
+}
+
+.composer-slot.is-collapsed {
+  transform: translateY(calc(100% + 16px));
+  opacity: 0;
+  visibility: hidden;
+  transition: transform 0.22s cubic-bezier(0.4, 0, 1, 1), opacity 0.16s ease, visibility 0s linear 0.22s;
+}
+
+.composer-slot.is-collapsed,
+.composer-slot.is-collapsed * {
+  pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-slot,
+  .composer-slot.is-collapsed,
+  .jump-anchor,
+  .jump-anchor.is-composer-collapsed {
+    transition: none;
+  }
 }
 
 .composer-slot::before,
@@ -2082,13 +2110,28 @@
   pointer-events: auto;
 }
 
-/* Keep the floating back-to-bottom button cleanly above .composer-slot without blocking empty space. */
+/* Keep the floating back-to-bottom and composer-restore buttons centered side-by-side
+   above .composer-slot without blocking empty space, gliding down when the composer collapses. */
 .jump-anchor {
   z-index: 14;
   pointer-events: none;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 10px;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.jump-anchor.is-composer-collapsed {
+  transform: translateY(max(0px, calc(var(--chat-bottom-overlap, 0px) - var(--safe-bottom, 0px))));
+  transition: transform 0.22s cubic-bezier(0.4, 0, 1, 1);
 }
 
 .jump-anchor > .jump-btn {
+  position: relative;
+  bottom: 12px;
+  left: auto;
+  transform: none;
   pointer-events: auto;
   background: var(--surface) !important;
   border: 1px solid var(--wb-border-card) !important;
