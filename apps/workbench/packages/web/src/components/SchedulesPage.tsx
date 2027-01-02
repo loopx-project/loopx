@@ -733,24 +733,7 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
             {runsError ? <p className="panel-error" role="alert">{runsError} <button className="ghost" onClick={() => setRunsRetry(value => value + 1)}>{t('common.retry')}</button></p> : runs === null || runs.length === 0 ? (
               <p className="field-hint">{runs === null ? t('activity.reading') : t('sched.noRuns')}</p>
             ) : (
-              <ul className="sched-runs">
-                {runs.slice(0, 8).map((r) => {
-                  const status = runStatus(r, schedule.activeRun);
-                  return (
-                    <li key={r.id}>
-                      <span className={`sched-dot ${STATUS_DOT[status]}`} aria-hidden="true" />
-                      <span className="sched-run-status">{RUN_LABELS[status]}</span>
-                      <span className="sched-run-time">{whenLabel(r.startedAt)}</span>
-                      {r.message && <span className="sched-run-message" title={r.message}>{r.message}</span>}
-                      {r.threadId && (
-                        <button type="button" className="link" onClick={() => onOpenThread(r.threadId!)}>
-                          {t('sched.viewSession')}
-                        </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+              <RunHistory runs={runs} active={schedule.activeRun} onOpenThread={onOpenThread} />
             )}
             </>}
           </div>
@@ -760,4 +743,46 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
       </SettingsSection>
     </div>
   );
+}
+
+function RunHistory({ runs, active, onOpenThread }: {
+  runs: ScheduleRun[];
+  active?: ScheduleRun | null;
+  onOpenThread: Props['onOpenThread'];
+}) {
+  type Status = ReturnType<typeof runStatus>;
+  const [filter, setFilter] = useState<Status | 'all'>('all');
+  const counts = new Map<Status, number>();
+  const rows = runs.map(run => {
+    const status = runStatus(run, active);
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+    return { run, status } as const;
+  });
+  // A refresh can replace the last running entry with a settled result.
+  const selected = filter !== 'all' && counts.has(filter) ? filter : 'all';
+  return <>
+    {counts.size > 1 && <label className="sched-run-filter">
+      {t('sched.recentRuns', runs.length)}
+      <select value={selected} onChange={event => setFilter(event.target.value as Status | 'all')}>
+        <option value="all">{t('settings.all')}</option>
+        {Array.from(counts, ([status, count]) =>
+          <option key={status} value={status}>{RUN_LABELS[status]} ({count})</option>)}
+      </select>
+    </label>}
+    <ul className="sched-runs">
+      {rows.map(({ run, status }) => selected === 'all' || status === selected ? (
+        <li key={run.id}>
+          <span className={`sched-dot ${STATUS_DOT[status]}`} aria-hidden="true" />
+          <span className="sched-run-status">{RUN_LABELS[status]}</span>
+          <span className="sched-run-time">{whenLabel(run.startedAt)}</span>
+          {run.threadId && (
+            <button type="button" className="link" onClick={() => onOpenThread(run.threadId!)}>
+              {t('sched.viewSession')}
+            </button>
+          )}
+          {run.message && <span className="sched-run-message">{run.message}</span>}
+        </li>
+      ) : null)}
+    </ul>
+  </>;
 }
