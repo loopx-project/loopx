@@ -16,6 +16,7 @@ from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 LARK_TS_SOURCE = Path("packages/loopx-lark/src")
+LARK_VENDOR_LICENSE = LARK_TS_SOURCE / "vendor/agent-lark-ui/LICENSE"
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
@@ -68,7 +69,7 @@ BENCHMARK_CATALOG_FILES = {
     "loopx/capabilities/benchmark_toolkit/catalog_entry.py",
     "loopx/capabilities/benchmark_toolkit/four_arm_contract.py",
 }
-SOURCE_SUFFIXES = {".py", ".ts", ".json", ".mjs", ".js", ".md", ".toml"}
+SOURCE_SUFFIXES = {".py", ".ts", ".mts", ".json", ".mjs", ".js", ".md", ".toml"}
 RECALL_DISTRIBUTION = "loopx-capability-agent-turn-recall"
 PR_REVIEW_DISTRIBUTION = "loopx-capability-pull-request-review"
 ISSUE_FIX_DISTRIBUTION = "loopx-capability-issue-fix"
@@ -245,12 +246,13 @@ def _cli_compat_source(path: Path) -> bool:
 
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
-    sources = _tracked_loopx_sources(repository, (LARK_TS_SOURCE / "*.ts").as_posix())
+    sources = _tracked_loopx_sources(repository, LARK_TS_SOURCE.as_posix())
     if LARK_TS_SOURCE / "index.ts" not in sources:
         raise ValueError("missing shared @loopx/lark sources")
     optional = set().union(*_optional_capability_sources(sources).values())
     sources = [path for path in sources if (
                    path.suffix in SOURCE_SUFFIXES
+                   or path == LARK_VENDOR_LICENSE
                    or path == CORE_METER_WORKER
                    or path.is_relative_to(CORE_METER_ASSETS)
                    or path.match(CORE_ZCODE_IMAGES)
@@ -312,7 +314,7 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         shutil.copyfile(package / name, output / name)
     for name in ("LICENSE", "LICENSE-MIT", "NOTICE"):
         shutil.copyfile(repository / name, output / name)
-    manifest = "recursive-include loopx *.py *.ts *.json *.mjs *.js *.md *.toml\n"
+    manifest = "recursive-include loopx *.py *.ts *.mts *.json *.mjs *.js *.md *.toml LICENSE\n"
     if distribution == META_SOURCE_PACKAGE:
         manifest = "include VERSION requires-release.txt\n"
     elif distribution == WORKSPACE_DISTRIBUTION:

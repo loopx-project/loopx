@@ -70,9 +70,7 @@ class BuildWithFrontend(build_py):
                 if not (root / source / "index.ts").is_file():
                     raise FileNotFoundError("missing shared @loopx/lark sources")
                 target = Path(self.build_lib) / "loopx" / source
-                target.mkdir(parents=True, exist_ok=True)
-                for module in (root / source).glob("*.ts"):
-                    shutil.copyfile(module, target / module.name)
+                shutil.copytree(root / source, target, dirs_exist_ok=True)
 
 
 class WheelWithFrontend(bdist_wheel):

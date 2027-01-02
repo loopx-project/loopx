@@ -2,7 +2,7 @@
 // imported repository TypeScript sources outside apps/workbench into
 // dist/_repo_shared/ (no external node_modules symlinks) and recording their
 // repo-relative paths for Workbench release build-input digests.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
@@ -159,6 +159,29 @@ for (const [sfPath, outJsPath] of emitMap) {
     writeFileSync(`${outJsPath}.map`, JSON.stringify(mapObj));
   }
   writeFileSync(outJsPath, jsText);
+}
+
+const vendorSourceDir = resolve(repoRoot, 'packages/loopx-lark/src/vendor/agent-lark-ui');
+if (existsSync(vendorSourceDir)) {
+  for (const destinationDir of [
+    resolve(distRoot, '_repo_shared/packages/loopx-lark/src/vendor/agent-lark-ui'),
+    resolve(distRoot, 'vendor/agent-lark-ui'),
+  ]) {
+    rmSync(destinationDir, { recursive: true, force: true });
+    mkdirSync(dirname(destinationDir), { recursive: true });
+    cpSync(vendorSourceDir, destinationDir, { recursive: true });
+  }
+  const registerVendorInputs = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const entryPath = resolve(directory, entry.name);
+      if (entry.isDirectory()) {
+        registerVendorInputs(entryPath);
+      } else if (entry.isFile()) {
+        sharedInputs.add(relative(repoRoot, entryPath).split(sep).join('/'));
+      }
+    }
+  };
+  registerVendorInputs(vendorSourceDir);
 }
 
 if (process.env.LOOPX_WORKBENCH_RELEASE_BUILD === '1') {

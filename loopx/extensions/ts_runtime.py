@@ -38,8 +38,8 @@ _LINUX_X86_TYPESCRIPT_V8_FLAGS = ("--liftoff-only", "--no-wasm-tier-up", "--no-w
 _JS_EXPORT_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _TS_MODULE_SPECIFIER_RE = re.compile(r"^[A-Za-z0-9@_.-][A-Za-z0-9@/_.-]{0,239}$")
 _RELATIVE_TS_IMPORT_RE = re.compile(
-    r"""(?:import|export)\s+(?:[^"']*?\s+from\s+)?["'](\.\.?/[^"']+\.(?:ts|mts))["']"""
-    r"""|import\(\s*["'](\.\.?/[^"']+\.(?:ts|mts))["']\s*\)"""
+    r"""(?:import|export)\s+(?:[^"']*?\s+from\s+)?["'](\.\.?/[^"']+\.(?:ts|mts|mjs))["']"""
+    r"""|import\(\s*["'](\.\.?/[^"']+\.(?:ts|mts|mjs))["']\s*\)"""
 )
 
 

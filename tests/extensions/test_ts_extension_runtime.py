@@ -207,3 +207,24 @@ def test_ts_doctor_refusal_cannot_install_or_retain_readiness(tmp_path, export_n
     assert doctor["verified"] is False and doctor["status"] == "provider_unavailable"
     with pytest.raises(ValueError):
         run_standalone_extension("ts-demo-provider", state_file=state, request={}, execute=True)
+
+
+def test_ts_module_tree_digest_includes_vendored_mjs_imports(tmp_path: Path) -> None:
+    from loopx.extensions.ts_runtime import resolve_typescript_module_artifact
+
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    entry = tmp_path / "entry.ts"
+    helper = vendor / "helper.mjs"
+    entry.write_text(
+        'import { helper } from "./vendor/helper.mjs";\nexport const value = helper;\n',
+        encoding="utf-8",
+    )
+    helper.write_text("export const helper = 1;\n", encoding="utf-8")
+
+    first = resolve_typescript_module_artifact(str(entry), search_roots=[tmp_path])
+    assert first is not None
+    helper.write_text("export const helper = 2;\n", encoding="utf-8")
+    second = resolve_typescript_module_artifact(str(entry), search_roots=[tmp_path])
+    assert second is not None
+    assert first.tree_sha256 != second.tree_sha256

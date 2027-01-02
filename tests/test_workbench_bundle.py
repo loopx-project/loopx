@@ -256,6 +256,17 @@ def test_daemon_vendors_repo_shared_ts_without_external_symlinks_and_tracks_dige
         "}\n",
         encoding="utf-8",
     )
+    vendor_src = lark_src / "vendor/agent-lark-ui"
+    vendor_src.mkdir(parents=True)
+    vendor_files = {
+        "hitl-card.mjs": "export const buttonLayout = () => 'vertical';\n",
+        "index.d.mts": "export declare const buttonLayout: () => string;\n",
+        "index.mjs": "export const buttonLayout = () => 'vertical';\n",
+        "package.json": '{"name":"agent-lark-ui","type":"module"}\n',
+        "table-card.mjs": "export const renderTable = () => [];\n",
+    }
+    for name, content in vendor_files.items():
+        (vendor_src / name).write_text(content, encoding="utf-8")
 
     app = repo / "apps/workbench"
     daemon = app / "packages/daemon"
@@ -313,17 +324,27 @@ def test_daemon_vendors_repo_shared_ts_without_external_symlinks_and_tracks_dige
     assert not (app / "node_modules/.loopx-daemon-inputs.json").exists()
     assert not (app / "node_modules/.loopx-web-only-inputs.json").exists()
     recorded = json.loads((app / "node_modules/.loopx-web-inputs.json").read_text(encoding="utf-8"))
-    assert recorded == [
+    assert recorded == sorted([
         "loopx_shared.ts",
         "packages/loopx-lark/src/card-kit.ts",
         "packages/loopx-lark/src/identities.ts",
-    ]
+        *(f"packages/loopx-lark/src/vendor/agent-lark-ui/{name}" for name in vendor_files),
+    ])
+    for destination in (
+        daemon / "dist/_repo_shared/packages/loopx-lark/src/vendor/agent-lark-ui",
+        daemon / "dist/vendor/agent-lark-ui",
+    ):
+        for name in vendor_files:
+            assert (destination / name).read_bytes() == (vendor_src / name).read_bytes()
     # Verify no external symlink escaped apps/workbench and shared_source_digest covers daemon + web inputs.
     assert workbench_bundle.output_digest(app)
     digest_v1 = workbench_bundle.shared_source_digest(app, app)
     (lark_src / "identities.ts").write_text("export const LARK_TAG = 'v2';\n", encoding="utf-8")
     digest_v2 = workbench_bundle.shared_source_digest(app, app)
     assert digest_v1 != digest_v2
+    (vendor_src / "index.mjs").write_text("export const buttonLayout = () => 'horizontal';\n", encoding="utf-8")
+    digest_vendor = workbench_bundle.shared_source_digest(app, app)
+    assert digest_vendor != digest_v2
 
     # Remove packages/loopx-lark completely to prove compiled daemon dist/ is self-contained at runtime.
     shutil.rmtree(repo / "packages/loopx-lark")
