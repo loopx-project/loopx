@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -15,6 +16,7 @@ if str(SMOKE_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from loopx.control_plane.testing.canary_harness import assert_todo_read_unchanged  # noqa: E402
 from todo_lifecycle_fixtures import (  # noqa: E402
     GOAL_ID,
     parsed_agent_summary,
@@ -79,7 +81,7 @@ def assert_deferred_add_and_capacity_resume() -> None:
             "--text",
             "Run when a short worker is available.",
             "--claimed-by",
-            "codex-side-bypass",
+            ACTOR_AGENT_ID,
             "--task-class",
             "advancement_task",
             "--status",
@@ -89,63 +91,64 @@ def assert_deferred_add_and_capacity_resume() -> None:
         )
         assert added["todo"]["status"] == "deferred", added
         todo_id = added["todo_id"]
-        item = next(item for item in parsed_items(state_file) if item["todo_id"] == todo_id)
+        projected = parsed_agent_summary(state_file)
+        item = next(item for item in projected["items"] if item["todo_id"] == todo_id)
         assert item["status"] == "deferred" and item["done"] is True, item
         assert item["resume_when"] == CAPACITY_RESUME, item
 
-        projected = parsed_agent_summary(state_file)
         condition = projected["deferred_items"][0]["resume_condition"]
         assert condition["provider"] == "runtime_available_capabilities", condition
         assert condition["provider_required"] is True, condition
         assert projected["deferred_resume_candidates"] == [], projected
 
-        blocked = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            "codex-side-bypass",
-        )
-        assert blocked["agent_todo_summary"]["current_agent_deferred_resume_count"] == 0, blocked
+        poll = ("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", ACTOR_AGENT_ID)
+        capacity = ("--available-capability", "short_pool")
+        lookup = ("todo", "list", "--goal-id", GOAL_ID, "--todo-id", todo_id)
+        deferred = run_cli(registry_path, *lookup)
+        assert deferred["todo"]["status"] == "deferred", deferred
+        state_before_polls = state_file.read_bytes()
 
-        state_before_polls = state_file.read_text(encoding="utf-8")
-        ready_packets = [
-            run_cli(
-                registry_path,
-                "quota",
-                "should-run",
-                "--goal-id",
-                GOAL_ID,
-                "--agent-id",
-                "codex-side-bypass",
-                "--available-capability",
-                "short_pool",
-            )
-            for _ in range(2)
-        ]
-        for ready in ready_packets:
+        def assert_waiting() -> None:
+            blocked = run_cli(registry_path, *poll)
+            assert blocked["decision"] == "agent_scope_wait", blocked
+            assert blocked["agent_todo_summary"]["current_agent_deferred_resume_count"] == 0, blocked
+            assert blocked["goal_frontier_projection"]["deferred_successors"]["ready_todo_ids"] == [], blocked
+            assert blocked["normal_delivery_allowed"] is False, blocked
+
+        assert_waiting()
+        for _ in range(2):
+            ready = run_cli(registry_path, *poll, *capacity)
             assert ready["effective_action"] == "successor_replan_required", ready
             assert ready["agent_todo_summary"]["current_agent_deferred_resume_count"] == 1, ready
             assert ready["goal_frontier_projection"]["deferred_successors"]["ready_todo_ids"] == [
                 todo_id
             ], ready
             assert ready["execution_obligation"]["contract"] == "deferred_resume_projection", ready
-            next_action = ready["interaction_contract"]["cli_channel"]["next_cli_actions"][0]
-            assert "--clear-resume-when" in next_action, ready
-        assert state_file.read_text(encoding="utf-8") == state_before_polls
+            assert ready["normal_delivery_allowed"] is False, ready
+            contract = ready["interaction_contract"]
+            assert contract["agent_channel"]["delivery_allowed"] is False, contract
+            assert contract["cli_channel"]["spend_allowed_now"] is False, contract
+            args = shlex.split(contract["cli_channel"]["next_cli_actions"][0])
+            verb = args.index("todo")
+            assert args[verb:verb + 2] == ["todo", "update"], args
+            assert args.count("--clear-resume-when") == 1 and "--resume-when" not in args, args
+            for flag, value in (
+                ("--goal-id", GOAL_ID), ("--todo-id", todo_id),
+                ("--agent-id", ACTOR_AGENT_ID), ("--status", "open"),
+            ):
+                assert args.count(flag) == 1 and args[args.index(flag) + 1] == value, args
+        # An observation of capacity cannot persist permission to resume.
+        assert_waiting()
+        assert state_file.read_bytes() == state_before_polls
+        assert_todo_read_unchanged(run_cli(registry_path, *lookup), deferred)
 
+        update = (
+            "todo", "update", "--goal-id", GOAL_ID, "--todo-id", todo_id,
+            "--agent-id", ACTOR_AGENT_ID,
+        )
         conflicting = run_cli_error(
             registry_path,
-            "todo",
-            "update",
-            "--goal-id",
-            GOAL_ID,
-            "--todo-id",
-            todo_id,
-            "--agent-id",
-            ACTOR_AGENT_ID,
+            *update,
             "--resume-when",
             CAPACITY_RESUME,
             "--clear-resume-when",
@@ -156,30 +159,19 @@ def assert_deferred_add_and_capacity_resume() -> None:
 
         still_deferred = run_cli_error(
             registry_path,
-            "todo",
-            "update",
-            "--goal-id",
-            GOAL_ID,
-            "--todo-id",
-            todo_id,
-            "--agent-id",
-            ACTOR_AGENT_ID,
+            *update,
             "--clear-resume-when",
         )
         assert (
             "transition to deferred requires --resume-when" in still_deferred["error"]
         ), still_deferred
 
+        assert_todo_read_unchanged(run_cli(registry_path, *lookup), deferred)
+        assert state_file.read_bytes() == state_before_polls
+
         reopened = run_cli(
             registry_path,
-            "todo",
-            "update",
-            "--goal-id",
-            GOAL_ID,
-            "--todo-id",
-            todo_id,
-            "--agent-id",
-            ACTOR_AGENT_ID,
+            *update,
             "--status",
             "open",
             "--clear-resume-when",
@@ -192,17 +184,7 @@ def assert_deferred_add_and_capacity_resume() -> None:
         item = next(item for item in parsed_items(state_file) if item["todo_id"] == todo_id)
         assert item["status"] == "open" and item.get("resume_when") is None, item
 
-        runnable = run_cli(
-            registry_path,
-            "quota",
-            "should-run",
-            "--goal-id",
-            GOAL_ID,
-            "--agent-id",
-            ACTOR_AGENT_ID,
-            "--available-capability",
-            "short_pool",
-        )
+        runnable = run_cli(registry_path, *poll, *capacity)
         assert runnable["effective_action"] == "normal_run", runnable
         assert runnable["selected_todo"]["todo_id"] == todo_id, runnable
 
