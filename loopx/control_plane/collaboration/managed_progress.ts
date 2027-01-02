@@ -9,7 +9,7 @@ import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
   awaitingScheduler, beforeSpend, beforeValidation, contendedWriteback, interruptedInvocation, interruptedInvocationEffects,
-  interruptedSchedulerRead, interruptedTurnSpend,
+  interruptedSchedulerRead, interruptedTaskValidation, interruptedTurnSpend,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
   recoverableWrite, unpreparedWrite,
 } from "../turn_driver/turn_journal_effect_readback.ts";
@@ -215,12 +215,10 @@ export function recoverableProgress(
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
   // A lost checkpoint reply can strand a returned result one phase earlier
   // than a write interruption. Reuse the original task, source and lease fences.
-  const validate = interrupted && beforeValidation(original) && beforeValidation(inspection)
+  const validate = interruptedTaskValidation(failure) && beforeValidation(inspection)
     && !replan && prior._automatic_continuation === true && facts.later === undefined
     && typeof prior._managed_source_thread_id === "string" && !!prior._managed_source_thread_id
     && prior._managed_source_thread_id === session.upstream_thread_id
-    && failure.error_code == null && interruptedInvocation(failure) && interruptedInvocationEffects(failure)
-    && !("agent_selection" in failure || "host_failure" in failure || "scheduler" in failure)
     && request.validation_command === null && request.advancement_choices === undefined
     && journal.result_kind === "validated_progress" && journal.host_result_kind === journal.result_kind
     && isDeepStrictEqual(validation, {}) && journal.validation_stage === undefined

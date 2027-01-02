@@ -686,13 +686,14 @@ def test_managed_answer_rechecks_authority_before_discarding_it(steward, tmp_pat
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tmp_path, monkeypatch, provider, checkpoint):
     from loopx.capabilities.native_chat import managed_progress
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 
-    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint)
     store, runtime, *_ = steward
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
     registry, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
@@ -750,3 +751,34 @@ def test_returned_progress_survives_lost_checkpoint_and_confirmation(steward, tm
     records = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("settlement_identity") == identity and row["classification"] == "quota_slot_spent"
                for row in records) == 1
+
+    from loopx.cli_commands.turn_settlement_probes import read_original_settlement
+
+    evidence = read_original_settlement(
+        registry_path=registry, runtime_root=root, goal_ref=saved["plan"].get("goal_ref"),
+        settlement_identity=managed_progress.SettlementIdentity(
+            actor["goal_id"], actor["agent_id"], task, request["turn_instance_id"],
+        ),
+    )
+    assert (evidence.replay_phase == managed_progress.ReceiptBoundReplayPhase.SETTLED) == checkpoint
+    # A committed repair can outlive the Chat event that announced it.
+    # Preserve the original failure and recover only from the original settlement.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "events_after", lambda *_: [])
+        recovered = managed_progress.recovered_progress(store, turn, controller=runtime)
+        if not checkpoint:
+            assert recovered is None
+            return
+        assert recovered and recovered["receipt"] == result["receipt"] and recovered["replayed"]
+        for override in ({"_automatic_continuation": False},
+                         {"loopx_request": {**request, "todo_id": "another"}},
+                         {"loopx_request": {**request, "turn_instance_id": "another"}}):
+            assert not managed_progress.recovered_progress(store, {**turn, **override}, controller=runtime)
+        observed = failure["journal_observation"]
+        for change in ({"completed_phases": ["host_execute"]},
+                       {"recovery_decision": {**observed["recovery_decision"], "reinvoke_host": True}},
+                       {"recorded_effects": {**observed["recorded_effects"], "quota_spent": True}}):
+            altered = {**failure, "journal_observation": {**observed, **change}}
+            bad = {**turn, "response": {**turn["response"], "native_loopx": altered}}
+            assert not managed_progress.recovered_progress(store, bad, controller=runtime)
+    assert capture.read_bytes() == history and json.loads(journal.read_bytes()) == result

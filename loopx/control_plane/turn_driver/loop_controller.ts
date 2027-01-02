@@ -16,7 +16,8 @@ import { pythonFieldText } from "../todos/read_codec.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedInvocationEffects, interruptedTurnSpend, interruptedTurnWrite, interruptedSchedulerRead,
+  interruptedInvocation, interruptedInvocationEffects, interruptedTaskValidation, interruptedTurnSpend, interruptedTurnWrite,
+  interruptedSchedulerRead,
   matchesOriginalTask, pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart, unstartedHost,
 } from "./turn_journal_effect_readback.ts";
 import {
@@ -453,7 +454,9 @@ function scheduledFollowup(params: JsonObject): JsonObject {
 
 /** Bind a settled replay to the original host invocation. An ambiguous
  * dispatch leaves only its inspection, never a fabricated failed receipt. */
-function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonObject): boolean {
+function repairedInvocation(
+  run: JsonObject, original: JsonObject, actor: JsonObject, task?: JsonObject,
+): boolean {
   const receipt = object(run.receipt), effects = object(original.effects);
   if (run.replayed !== true || run.dry_run !== false || run.execution_mode !== "isolated-headless"
       || run.status !== "committed" || run.ok !== true || receipt.status !== run.status
@@ -478,6 +481,13 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       && original.quota_slot_spend_count === 0 && failure.turn_key === receipt.turn_key
       && failure.settlement_effect_id === receipt.settlement_effect_id
       && isDeepStrictEqual(failure.lineage, receipt.lineage);
+  }
+  // Only a committed replay of the same automatic single task can substitute
+  // for a missing post-repair event. Other recovery callers have no such proof.
+  if (task?.automatic === true && run.result_kind === "validated_progress" && interruptedTaskValidation(original)) {
+    const request = object(task.request);
+    return !has(request, "advancement_choices") && !has(task, "agent_selection")
+      && !!text(actor.todo_id) && request.todo_id === actor.todo_id;
   }
   const observed = object(original.journal_observation);
   if (interruptedTurnWrite(original, observed) || interruptedTurnSpend(original, observed)) {
@@ -1346,7 +1356,8 @@ export function controllerRequest(params: JsonObject): JsonObject {
           "committed progress does not own the held task generation");
         }
         if (has(params, "interrupted")) requireThat(
-          repairedInvocation(object(params.execution), object(params.interrupted), object(value.lineage)),
+          repairedInvocation(object(params.execution), object(params.interrupted), object(value.lineage),
+            jsonObject(params.original_task) ?? undefined),
           "interrupted Turn does not match this settlement",
         );
         return {ok: true, value};
