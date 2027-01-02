@@ -19,16 +19,21 @@ export function optionalRegisteredTodoAgent(
   return agent;
 }
 
-export function normalizeTodoAgent(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new AuthorityStoreProtocolError(`${label} must be a public-safe agent id`);
-  }
+export const TODO_AGENT_ID_PATTERN = /^[a-z][a-z0-9_.:@-]{0,79}$/u;
+
+export function tryNormalizeTodoAgent(value: unknown): string | null {
+  if (typeof value !== "string") return null;
   // Trim and collapse every Python-equivalent whitespace run to one "-" so ids
   // typed with any Python whitespace (including U+0085 NEL, U+001C..U+001F,
   // tabs, and NBSP) fold exactly like the Python kernel's compact_todo_text path
   // (loopx/control_plane/todos/contract.py normalize_todo_claimed_by).
   const candidate = compactPythonWhitespace(value).toLowerCase().replaceAll(" ", "-");
-  if (!/^[a-z][a-z0-9_.:@-]{0,79}$/u.test(candidate)) {
+  return TODO_AGENT_ID_PATTERN.test(candidate) ? candidate : null;
+}
+
+export function normalizeTodoAgent(value: unknown, label: string): string {
+  const candidate = tryNormalizeTodoAgent(value);
+  if (candidate === null) {
     throw new AuthorityStoreProtocolError(`${label} must be a public-safe agent id`);
   }
   return candidate;

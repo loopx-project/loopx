@@ -4,8 +4,8 @@ import { AuthorityStoreProtocolError } from "../coordination/authority_store_cod
 import {
   hasPythonNonWhitespaceText,
   normalizeRegisteredTodoAgents,
-  normalizeTodoAgent,
   stripPythonWhitespace,
+  tryNormalizeTodoAgent,
 } from "../coordination/todo_agents.ts";
 import {
   requireBoolean,
@@ -63,12 +63,7 @@ function optionalString(value: unknown, label: string): string | null {
 }
 
 function normalizeAgentId(value: unknown): string | null {
-  try {
-    return normalizeTodoAgent(value, "agent_id");
-  } catch (error) {
-    if (error instanceof AuthorityStoreProtocolError) return null;
-    throw error;
-  }
+  return tryNormalizeTodoAgent(value);
 }
 
 function requireRegisteredAgents(value: unknown): string[] {

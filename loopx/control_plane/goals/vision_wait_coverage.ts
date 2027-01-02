@@ -1,6 +1,7 @@
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { optionalNonEmptyString, requireInteger, requireJsonObject, requireStringArray } from "../runtime_decode.ts";
+import { stripPythonWhitespace, tryNormalizeTodoAgent } from "../coordination/todo_agents.ts";
+import { requireInteger, requireJsonObject, requireStringArray } from "../runtime_decode.ts";
 import { projectTodoResumePlanning } from "../todos/resume_planning.ts";
 import { automaticResumeFields, normalizedTodoId, selectPendingResume } from "../todos/automatic_resume.ts";
 import { ACCEPTANCE_HOLD_TRIGGERS, GOAL_OUTCOME_UNCOVERED_TRIGGER, visionGapMatchesAgent } from "../work_items/replan_semantics.ts";
@@ -77,24 +78,19 @@ function cachedWaitProof(summary: JsonObject, agentId: string | null, causalIds:
   return null;
 }
 
-function normalizedAgentId(candidate: unknown): string | null {
-  if (typeof candidate !== "string") return null;
-  const id = candidate.trim().toLowerCase().replaceAll(" ", "-");
-  return /^[a-z][a-z0-9_.:@-]{0,79}$/.test(id) ? id : null;
-}
-
 function currentAgentBlockers(rows: unknown, agentId: string | null): JsonObject[] {
-  if (!Array.isArray(rows) || !agentId) return [];
+  const normalizedCurrent = tryNormalizeTodoAgent(agentId);
+  if (!Array.isArray(rows) || !normalizedCurrent) return [];
   return rows.filter((rawRow): rawRow is JsonObject => {
     if (typeof rawRow !== "object" || rawRow === null || Array.isArray(rawRow)) return false;
     const blocker = rawRow as JsonObject;
     const excludedRows = Array.isArray(blocker.excluded_agents) ? blocker.excluded_agents
       : typeof blocker.excluded_agents === "string" ? blocker.excluded_agents.split(",") : [];
-    const claim = normalizedAgentId(blocker.claimed_by);
+    const claim = tryNormalizeTodoAgent(blocker.claimed_by);
     return ["blocker", "advancement_task"].includes(String(blocker.task_class)) &&
       blocker.status === "blocked" && blocker.resume_ready !== true &&
-      (blocker.claimed_by == null || blocker.claimed_by === "" || claim === agentId) &&
-      !excludedRows.some(id => normalizedAgentId(id) === agentId);
+      (blocker.claimed_by == null || blocker.claimed_by === "" || claim === normalizedCurrent) &&
+      !excludedRows.some(id => tryNormalizeTodoAgent(id) === normalizedCurrent);
   });
 }
 
@@ -157,9 +153,18 @@ function waitStatePayload(input: {causalIds: string[]; gapCount: number; selecte
   return Object.fromEntries(Object.entries(payload).filter(([, field]) => field !== null));
 }
 
+function optionalRequestAgentId(value: unknown, label: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") {
+    throw new EffectRuntimeRequestError(`${label} must be a string or null`);
+  }
+  const trimmed = stripPythonWhitespace(value);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function projectVisionWaitFromFacts(input: {request: JsonObject; gaps: JsonObject[]; causalIds: string[]}): JsonObject | null {
   const {request, gaps, causalIds} = input;
-  const agentId = optionalNonEmptyString(request.agent_id, "agent_id");
+  const agentId = optionalRequestAgentId(request.agent_id, "agent_id");
   if (!gaps.every(gap => visionGapMatchesAgent(gap, agentId))) return null;
   const summary = request.agent_todo_summary === null ? {} : requireJsonObject(request.agent_todo_summary, "agent_todo_summary");
   // A blocked task holds that task. Only an explicit as-needed vision can
