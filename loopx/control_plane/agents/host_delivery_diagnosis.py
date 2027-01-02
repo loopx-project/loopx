@@ -467,9 +467,7 @@ def collect_registry_host_delivery_diagnosis(
 
     from ...codex_app_thread_activity import (
         CODEX_APP_BINDING_SURFACE,
-        codex_delivery_evidence,
-        codex_delivery_expectations,
-        codex_thread_observers,
+        CodexDeliveryObservation,
     )
     from ...hosts.agy.thread_activity import (
         antigravity_delivery_evidence,
@@ -481,12 +479,8 @@ def collect_registry_host_delivery_diagnosis(
     # Only an installed app automation or LaunchAgent watchdog carries a cadence.
     # Interactive CLI/TUI/IDE threads without a scheduled watchdog keep their own
     # loop, so reporting them here would permanently read "unverified".
-    codex_observers = codex_thread_observers()
-    observers: dict[str, HostThreadObserver] = (
-        {CODEX_APP_BINDING_SURFACE: codex_observers[CODEX_APP_BINDING_SURFACE]}
-        if CODEX_APP_BINDING_SURFACE in codex_observers
-        else {}
-    )
+    codex = CodexDeliveryObservation()
+    observers: dict[str, HostThreadObserver] = {CODEX_APP_BINDING_SURFACE: codex.observe}
     agy_watchdogs = installed_antigravity_watchdogs()
     measured_goals: list[Mapping[str, Any]] = list(goals)
     if agy_watchdogs:
@@ -538,12 +532,12 @@ def collect_registry_host_delivery_diagnosis(
         measured_goals,
         observers=observers,
         expectations=lambda scopes: {
-            **antigravity_delivery_expectations(scopes),
-            **codex_delivery_expectations(scopes),
+            **antigravity_delivery_expectations(scopes, watchdogs=agy_watchdogs),
+            **codex.expectations(scopes),
         },
         evidence=lambda scopes: {
-            **antigravity_delivery_evidence(scopes),
-            **codex_delivery_evidence(scopes),
+            **antigravity_delivery_evidence(scopes, watchdogs=agy_watchdogs),
+            **codex.evidence(scopes),
         },
         max_lanes=max_lanes,
     )

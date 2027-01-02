@@ -9,6 +9,7 @@ on the next ``loopx doctor`` instead of days later.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1197,6 +1198,110 @@ def test_doctor_keeps_a_quiet_workspace_healthy(
     check = next(item for item in payload["checks"] if item["id"] == HOST_DELIVERY_CHECK_ID)
     assert check["ok"] is True
     assert payload["ok"] is True
+
+
+@pytest.mark.parametrize("placement", ["owner", "sibling", "shadowed", "archived"])
+def test_doctor_requires_the_observed_thread_in_the_automation_home(
+    isolated_doctor: tuple[Path, Path], placement: str,
+) -> None:
+    first, runtime = isolated_doctor
+    owner = _CodexHome(first.with_name(".codex-owner"))
+    sibling = _CodexHome(first)
+    owner.automation(
+        "nightly", goal_id="release-work", agent_id="operations", target_thread_id="thread-lane"
+    )
+    tick = _ts(datetime.now(timezone.utc) - timedelta(minutes=2))
+    records = [
+        _task_started(tick),
+        _user_message(tick, _automation_prompt("release-work", "operations")),
+        _event(tick, "task_complete"),
+    ]
+    if placement != "sibling":
+        owner.thread("thread-lane", records)
+    if placement != "owner":
+        # A copied thread can carry the same scheduled prompt in an earlier home.
+        sibling.thread("thread-lane", records)
+    if placement == "archived":
+        with sqlite3.connect(sibling.db) as connection:
+            connection.execute("UPDATE threads SET archived = 1")
+        scope = HostDeliveryScope(
+            goal_id="release-work", agent_id="operations", host_surface="codex-app",
+            thread_id="thread-lane",
+        )
+        assert not codex_activity.codex_delivery_evidence([scope]).get(scope)
+    _write_registry(runtime, _goal())
+
+    diagnosis = doctor.collect_doctor()["host_prompt_delivery"]
+
+    [lane] = diagnosis["lanes"]
+    if placement == "archived":
+        assert lane["thread_state"] == "archived"
+    else:
+        assert lane["last_observed_at"] == tick
+    if placement == "owner":
+        assert diagnosis["status"] == "fresh"
+    else:
+        assert diagnosis["status"] == "unverified"
+        assert lane.get("delivery_evidence_at") is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "manifest", "index", "rotation",
+        pytest.param("rewrite", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX ctime")),
+    ],
+)
+def test_doctor_does_not_combine_two_heartbeat_observations(
+    isolated_doctor: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    root, runtime = isolated_doctor
+    home = _CodexHome(root)
+    _write_registry(runtime, _goal())
+    home.automation(
+        "nightly", goal_id="release-work", agent_id="operations", target_thread_id="thread-lane"
+    )
+    manifest = root / "automations" / "nightly" / "automation.toml"
+    prompt = _automation_prompt("release-work", "operations")
+    tick = _ts(datetime.now(timezone.utc) - timedelta(minutes=2))
+    delivered = prompt + " updated" if change == "manifest" else prompt.replace("Advance", "Observe")
+    rollout = home.thread(
+        "thread-lane",
+        [_task_started(tick), _user_message(tick, delivered), _event(tick, "task_complete")],
+    )
+    original = manifest.read_text(encoding="utf-8")
+    replacement = rollout.with_suffix(".new")
+    replacement.write_bytes(rollout.read_bytes().replace(delivered.encode(), prompt.encode()))
+    read_text = Path.read_text
+    reads = 0
+
+    def switch_after_read(path: Path, *args, **kwargs) -> str:
+        nonlocal reads
+        text = read_text(path, *args, **kwargs)
+        if path == manifest:
+            reads += 1
+            if reads == 1:
+                if change == "manifest":
+                    path.write_text(original.replace(prompt, delivered), encoding="utf-8")
+                elif change == "index":
+                    with sqlite3.connect(home.db) as connection:
+                        connection.execute("UPDATE threads SET rollout_path = ?", (str(replacement),))
+                elif change == "rewrite":
+                    before = rollout.stat()
+                    rollout.write_bytes(replacement.read_bytes())
+                    os.utime(rollout, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    replacement.replace(rollout)
+        return text
+
+    monkeypatch.setattr(Path, "read_text", switch_after_read)
+    first = doctor.collect_doctor()["host_prompt_delivery"]
+    assert first["status"] == "unverified"
+    assert first["lanes"][0]["last_observed_at"] == tick
+    assert "delivery_evidence_at" not in first["lanes"][0]
+    assert reads == 1
+    assert doctor.collect_doctor()["host_prompt_delivery"]["status"] == "fresh"
+    assert reads == 2
 
 
 def test_a_lane_bound_to_a_non_app_surface_is_not_reported_as_unverified(

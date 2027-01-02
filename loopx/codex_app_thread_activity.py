@@ -18,13 +18,13 @@ import tomllib
 from threading import Lock
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .hosts.codex_capabilities import (
     CODEX_APP_HOST_CAPABILITIES as CODEX_APP_HOST_CAPABILITIES,
 )
 from .hosts.codex_rollout_cursor import Reader, RolloutCursor
-from .hosts.codex_rollout_file import open_rollout
+from .control_plane.runtime.file_paths import open_binary_read_sharing_delete as open_rollout
 from .control_plane.agents.host_thread_activity import (
     HostDeliveryExpectation,
     HostDeliveryScope,
@@ -311,8 +311,22 @@ def _confirm_windows_rollout(
         )
 
 
+class _ObservedRollout(NamedTuple):
+    path: Path
+    stat: os.stat_result
+
+    def matches(self, current: os.stat_result) -> bool:
+        # A same-size rewrite may preserve mtime. Compare change time too,
+        # using the final descriptor metadata after any Windows confirmation.
+        return (
+            _rollout_stamp(current) == _rollout_stamp(self.stat)
+            and current.st_ctime_ns == self.stat.st_ctime_ns
+        )
+
+
 def _rollout_activity(
     rollout_path: Any, home: Path, *, thread_id: str, cache_root: Path | None = None,
+    observed: dict[tuple[Path, str], _ObservedRollout] | None = None,
 ) -> HostThreadActivity:
     if not isinstance(rollout_path, str) or not rollout_path:
         return HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
@@ -356,18 +370,20 @@ def _rollout_activity(
                 if end.st_size == stat.st_size and end.st_ctime_ns != stat.st_ctime_ns:
                     # Don't persist the first cursor across ambiguous metadata.
                     _rollout_cache.pop(binding, None)
-                    if (
+                    if not (
                         os.name == "nt" and stat.st_dev and stat.st_ino
                         and _rollout_stamp(stat) == _rollout_stamp(end)
                         and _confirm_windows_rollout(path, cursor, end, result, reader)
                     ):
-                        return result
-                    return HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
-                cursor.save(cache_root)
+                        return HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED)
+                else:
+                    cursor.save(cache_root)
                 # An append may contain a newer end/cancel. Do not publish an old
                 # open marker across that unread interval; the next read catches up.
                 if end.st_size != stat.st_size:
                     return HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER)
+                if observed is not None and result.state is not HostThreadState.UNKNOWN:
+                    observed[home, thread_id] = _ObservedRollout(path, end)
                 return result
             finally:
                 cursor.lock.release()
@@ -381,6 +397,7 @@ def observe_codex_threads(
     *,
     homes: list[Path] | None = None,
     cache_root: Path | None = None,
+    _observed: dict[tuple[Path, str], _ObservedRollout] | None = None,
 ) -> dict[str, HostThreadActivity]:
     remaining = sorted(set(thread_ids))
     if not remaining:
@@ -409,7 +426,10 @@ def observe_codex_threads(
             elif archived:
                 result[thread_id] = HostThreadActivity(state=HostThreadState.ARCHIVED)
             else:
-                result[thread_id] = _rollout_activity(rollout_path, home, thread_id=thread_id, cache_root=cache_root)
+                result[thread_id] = _rollout_activity(
+                    rollout_path, home, thread_id=thread_id, cache_root=cache_root,
+                    observed=_observed,
+                )
         remaining = [thread_id for thread_id in remaining if thread_id not in rows]
     for thread_id in remaining:
         result[thread_id] = HostThreadActivity.unknown(fallback)
@@ -475,20 +495,16 @@ def _automation_rrule_interval_minutes(rrule: Any) -> int | None:
     return interval if interval > 0 else None
 
 
-def _installed_automation_intervals(
-    homes: list[Path] | None = None,
-) -> dict[tuple[str, str, str], int]:
-    values: dict[tuple[str, str, str], int] = {}
-    for key, entry in _installed_automations(homes).items():
-        interval = entry.get("interval_minutes")
-        if isinstance(interval, int):
-            values[key] = interval
-    return values
+class _InstalledHeartbeat(NamedTuple):
+    home: Path
+    interval_minutes: int
+    automation_id: str
+    prompt_sha256: str
 
 
 def _installed_automations(
     homes: list[Path] | None = None,
-) -> dict[tuple[str, str, str], dict[str, object]]:
+) -> dict[tuple[str, str, str], _InstalledHeartbeat]:
     """Map each installed heartbeat automation to the lane it serves.
 
     A lane is identified the way the canonical resolver identifies it
@@ -505,7 +521,7 @@ def _installed_automations(
         prompt_digest,
     )
 
-    intervals: dict[tuple[str, str, str], dict[str, object]] = {}
+    installations: dict[tuple[str, str, str], _InstalledHeartbeat] = {}
     ambiguous: set[tuple[str, str, str]] = set()
     identities: set[tuple[int, int]] = set()
     for home in codex_homes() if homes is None else homes:
@@ -546,25 +562,19 @@ def _installed_automations(
             # the installed prompt is the only text a scheduled delivery must
             # reproduce byte-for-byte, and a digest never leaves this process.
             key = (goal_id, agent_id, target_thread_id)
-            if key in intervals:
+            if key in installations:
                 # Two automations claim one lane: neither is that lane's cadence.
-                del intervals[key]
+                del installations[key]
                 ambiguous.add(key)
                 continue
             if key not in ambiguous:
-                intervals[key] = {
-                    "interval_minutes": interval,
-                    # The id names which automation's envelope may claim this
-                    # lane; a sibling automation's tick is not this one's. The
-                    # installer falls back to the directory name the same way.
-                    "automation_id": str(item.get("id") or path.parent.name).strip(),
-                    # A scheduled tick wraps the installed prompt in the host's
-                    # heartbeat envelope, so the envelope is stripped before the
-                    # digest is taken and compared against each message the same
-                    # way.
-                    "prompt_sha256": prompt_digest(prompt.strip()),
-                }
-    return intervals
+                installations[key] = _InstalledHeartbeat(
+                    home=home,
+                    interval_minutes=interval,
+                    automation_id=str(item.get("id") or path.parent.name).strip(),
+                    prompt_sha256=prompt_digest(prompt.strip()),
+                )
+    return installations
 
 
 # The backward scan mirrors the activity observer's budget: a heartbeat turn can
@@ -603,14 +613,14 @@ def _message_text(payload: Mapping[str, Any]) -> str | None:
     content = payload.get("content")
     if not isinstance(content, list):
         return None
-    parts = [
-        item.get("text")
-        for item in content
-        if isinstance(item, Mapping) and item.get("type") == "input_text"
-    ]
-    if not parts or not all(isinstance(part, str) for part in parts):
-        return None
-    return "".join(parts)
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, Mapping) and item.get("type") == "input_text":
+            part = item.get("text")
+            if not isinstance(part, str):
+                return None
+            parts.append(part)
+    return "".join(parts) if parts else None
 
 
 def _heartbeat_automation_id(text: str) -> tuple[bool, str]:
@@ -698,7 +708,7 @@ def _heartbeat_turn(payload: Mapping[str, Any]) -> bool:
 
 
 def _rollout_prompt_evidence(
-    path: Path, digest: str, automation_id: str = ""
+    rollout: _ObservedRollout, digest: str, automation_id: str
 ) -> str | None:
     """Return when this thread's newest turn received the installed prompt.
 
@@ -712,12 +722,27 @@ def _rollout_prompt_evidence(
     healthy.
     """
 
+    path = rollout.path
     try:
+        if Path(os.path.realpath(path)) != path:
+            return None
         with open_rollout(path) as handle:
-            size = os.fstat(handle.fileno()).st_size
+            # Reuse only the exact file version observed for activity. A new
+            # turn, rewrite or rotation belongs to the next diagnosis.
+            if not rollout.matches(os.fstat(handle.fileno())):
+                return None
+            size = rollout.stat.st_size
             truncated = size > _EVIDENCE_TAIL_BYTES
             handle.seek(max(0, size - _EVIDENCE_TAIL_BYTES))
-            tail = handle.read()
+            length = min(size, _EVIDENCE_TAIL_BYTES)
+            tail = handle.read(length)
+            if (
+                len(tail) != length
+                or not rollout.matches(os.fstat(handle.fileno()))
+                or not rollout.matches(path.stat())
+                or Path(os.path.realpath(path)) != path
+            ):
+                return None
     except OSError:
         return None
     lines = tail.split(b"\n")
@@ -774,45 +799,85 @@ def _prompt_digest_of(text: str) -> str:
     return prompt_digest(text)
 
 
-def _thread_rollouts(
-    thread_ids: Iterable[str], homes: list[Path] | None, *, timeout: float = 5.0,
-) -> dict[str, Path]:
-    """Map each thread this local store records to its rollout file."""
-
-    remaining = sorted(set(thread_ids))
-    paths: dict[str, Path] = {}
-    for home in codex_homes() if homes is None else homes:
-        if not remaining:
-            break
-        try:
-            db = _state_db(home)
-            if db is None:
-                continue
-            rows = _thread_rows(db, remaining, timeout=timeout)
-        except _UnrecognizedStore:
-            continue
-        except (OSError, sqlite3.Error):
-            continue
-        root = Path(os.path.realpath(home))
-        for thread_id, (rollout_path, archived) in rows.items():
-            if archived not in (0, False) or not isinstance(rollout_path, str):
-                continue
-            if not rollout_path:
-                continue
-            path = Path(os.path.realpath(rollout_path))
-            # The same boundary the activity observer keeps: a store row is not
-            # a license to read a file outside the home that records it.
-            if not path.is_relative_to(root):
-                continue
-            paths[thread_id] = path
-            remaining = [item for item in remaining if item != thread_id]
-    return paths
-
-
 def indexed_active_codex_rollout(home: Path, thread_id: str) -> Path | None:
     """Read one active native thread's rollout in the selected host store."""
-    path = _thread_rollouts([thread_id], [home], timeout=0.1).get(thread_id)
-    return path if path is not None and path.is_relative_to(home / "sessions") else None
+    try:
+        db = _state_db(home)
+        row = _thread_rows(db, [thread_id], timeout=0.1).get(thread_id) if db else None
+    except (_UnrecognizedStore, OSError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    raw, archived = row
+    if archived != 0 or not isinstance(raw, str) or not raw:
+        return None
+    path = Path(os.path.realpath(raw))
+    if not path.is_relative_to(os.path.realpath(home)):
+        return None
+    return path if path.is_relative_to(home / "sessions") else None
+
+
+def _placements(
+    scopes: Iterable[HostDeliveryScope],
+    installations: Mapping[tuple[str, str, str], _InstalledHeartbeat],
+) -> dict[HostDeliveryScope, _InstalledHeartbeat]:
+    placed: dict[HostDeliveryScope, _InstalledHeartbeat] = {}
+    for scope in scopes:
+        if scope.host_surface != CODEX_APP_BINDING_SURFACE or not scope.thread_id:
+            continue
+        entry = installations.get((scope.goal_id, scope.agent_id, scope.thread_id))
+        if entry is not None:
+            placed[scope] = entry
+    return placed
+
+
+def _expectations(
+    placed: Mapping[HostDeliveryScope, _InstalledHeartbeat],
+) -> dict[HostDeliveryScope, HostDeliveryExpectation]:
+    return {
+        scope: HostDeliveryExpectation(
+            expected_interval_minutes=entry.interval_minutes,
+            source="codex_app_automation_rrule",
+        )
+        for scope, entry in placed.items()
+    }
+
+
+class CodexDeliveryObservation:
+    """Keep the local sources for one Doctor run out of the public projection."""
+
+    def __init__(self) -> None:
+        self._rollouts: dict[tuple[Path, str], _ObservedRollout] = {}
+        self._installations: dict[tuple[str, str, str], _InstalledHeartbeat] = {}
+
+    def observe(self, thread_ids: Iterable[str]) -> dict[str, HostThreadActivity]:
+        homes = codex_homes()
+        self._rollouts.clear()
+        activity = observe_codex_threads(thread_ids, homes=homes, _observed=self._rollouts)
+        self._installations = _installed_automations(homes)
+        return activity
+
+    def expectations(
+        self, scopes: Iterable[HostDeliveryScope],
+    ) -> dict[HostDeliveryScope, HostDeliveryExpectation]:
+        return _expectations(_placements(scopes, self._installations))
+
+    def evidence(self, scopes: Iterable[HostDeliveryScope]) -> dict[HostDeliveryScope, str | None]:
+        return _delivery_evidence(_placements(scopes, self._installations), self._rollouts)
+
+
+def _delivery_evidence(
+    placed: Mapping[HostDeliveryScope, _InstalledHeartbeat],
+    rollouts: Mapping[tuple[Path, str], _ObservedRollout],
+) -> dict[HostDeliveryScope, str | None]:
+    evidence: dict[HostDeliveryScope, str | None] = {}
+    for scope, entry in placed.items():
+        rollout = rollouts.get((entry.home, scope.thread_id or ""))
+        if rollout is not None:
+            evidence[scope] = _rollout_prompt_evidence(
+                rollout, entry.prompt_sha256, entry.automation_id,
+            )
+    return evidence
 
 
 def codex_delivery_evidence(
@@ -820,48 +885,18 @@ def codex_delivery_evidence(
     *,
     homes: list[Path] | None = None,
 ) -> dict[HostDeliveryScope, str | None]:
-    """Resolve when each lane last received its installed heartbeat prompt.
-
-    Only an installed ``heartbeat`` automation names a prompt a scheduled tick
-    must reproduce, and only the thread it targets can hold that delivery. A
-    lane without one is omitted, so its window stays unverified rather than
-    being measured against another lane's prompt. This reads the thread's own
-    rollout read-only and never starts a turn or writes the host store.
-    """
-
-    wanted = [
-        scope
-        for scope in scopes
-        if scope.host_surface == CODEX_APP_BINDING_SURFACE and scope.thread_id
-    ]
+    """Read standalone evidence for installed App lanes using the activity observer."""
+    wanted = [s for s in scopes if s.host_surface == CODEX_APP_BINDING_SURFACE and s.thread_id]
     if not wanted:
         return {}
-    automations = _installed_automations(homes)
-    placements: dict[HostDeliveryScope, Mapping[str, object]] = {}
-    for scope in wanted:
-        entry = automations.get((scope.goal_id, scope.agent_id, scope.thread_id or ""))
-        if entry is not None:
-            placements[scope] = entry
-    if not placements:
-        return {}
-    rollouts = _thread_rollouts(
-        (scope.thread_id or "" for scope in placements), homes
+    profiles = codex_homes() if homes is None else homes
+    placed = _placements(wanted, _installed_automations(profiles))
+    rollouts: dict[tuple[Path, str], _ObservedRollout] = {}
+    observe_codex_threads(
+        (scope.thread_id for scope in placed if scope.thread_id),
+        homes=profiles, _observed=rollouts,
     )
-    cache: dict[tuple[Path, str, str], str | None] = {}
-    evidence: dict[HostDeliveryScope, str | None] = {}
-    for scope, entry in placements.items():
-        path = rollouts.get(scope.thread_id or "")
-        if path is None:
-            continue
-        digest = str(entry.get("prompt_sha256") or "")
-        if not digest:
-            continue
-        automation_id = str(entry.get("automation_id") or "")
-        key = (path, digest, automation_id)
-        if key not in cache:
-            cache[key] = _rollout_prompt_evidence(path, digest, automation_id)
-        evidence[scope] = cache[key]
-    return evidence
+    return _delivery_evidence(placed, rollouts)
 
 
 def codex_delivery_expectations(
@@ -869,31 +904,8 @@ def codex_delivery_expectations(
     *,
     homes: list[Path] | None = None,
 ) -> dict[HostDeliveryScope, HostDeliveryExpectation]:
-    """Resolve each bound app lane's cadence from its installed automation.
-
-    A lane is placed by its canonical binding, so an automation installed for
-    another thread of the same Goal is not read as this lane's. A lane the
-    installed automations cannot place is omitted, so its window is reported as
-    ``unknown`` rather than measured against a guessed cadence.
-    """
-
-    wanted = list(scopes)
-    if not any(scope.host_surface == CODEX_APP_BINDING_SURFACE for scope in wanted):
+    """Read cadence alone for the status projection without opening rollouts."""
+    wanted = [s for s in scopes if s.host_surface == CODEX_APP_BINDING_SURFACE and s.thread_id]
+    if not wanted:
         return {}
-    intervals = _installed_automation_intervals(homes)
-    expectations: dict[HostDeliveryScope, HostDeliveryExpectation] = {}
-    for scope in wanted:
-        if scope.host_surface != CODEX_APP_BINDING_SURFACE:
-            continue
-        if not scope.thread_id:
-            # Without the binding, this lane cannot be told apart from another
-            # lane of the same Goal and agent.
-            continue
-        interval = intervals.get((scope.goal_id, scope.agent_id, scope.thread_id))
-        if interval is None:
-            continue
-        expectations[scope] = HostDeliveryExpectation(
-            expected_interval_minutes=interval,
-            source="codex_app_automation_rrule",
-        )
-    return expectations
+    return _expectations(_placements(wanted, _installed_automations(homes)))
