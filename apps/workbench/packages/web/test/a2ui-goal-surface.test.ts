@@ -2961,3 +2961,154 @@ test('Slice 5: missing acceptance_tree after POST surfaces unconfirmed error wit
     globalThis.fetch = realFetch;
   }
 });
+
+test('Slice 5: transitioning Goal to stopped while preflight readAcceptance is in flight aborts resolveTreeOwnerGate without sending POST', async testCtx => {
+  testCtx.after(unmountAll);
+  const pendingTree = {
+    schemaVersion: 'loopx_goal_acceptance_tree_v0',
+    revision: 3,
+    objective: 'Keep P95 under 180ms',
+    firstScreenMode: 'compact_gates' as const,
+    activeTier: 'owner_gated' as const,
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'awaiting_owner_gate',
+    gates: [
+      { id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated' as const, verdict: 'failed' as const, thresholdLabel: '<= 180ms', counterexampleRef: null, sealedHoldout: true, externalPackId: null, addedBy: 'owner' as const },
+    ],
+    metrics: [],
+    pendingOwnerGate: {
+      gateId: 'gate-p95',
+      requestedBy: 'codex',
+      requestedAt: '2026-12-22T08:00:00Z',
+      reason: 'Agent asks to relax P95 threshold.',
+      violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+    },
+    turnGuidance: null,
+  };
+  const activeGoal: LoopxGoal = {
+    goalId: 'g-stop-inflight', title: 'Keep P95 under 180ms', status: 'pending_approval', activationState: 'active',
+    objective: 'Keep P95 under 180ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const api = new Api('');
+  testCtx.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g-stop-inflight', title: 'Keep P95 under 180ms', status: 'pending_approval', waitingOn: 'owner' }));
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-stop-inflight', 'explore', valid()),
+    source: 'synthesized',
+    dataModel: { goal: { id: 'g-stop-inflight', title: 'Keep P95 under 180ms', status: 'pending_approval' }, acceptanceTree: pendingTree, evidence: [] },
+  }));
+
+  const preflightBody = {
+    ok: true,
+    goal_id: 'g-stop-inflight',
+    provider_revision: 'rev-3',
+    goal_acceptance_contract: {
+      lifecycle_state: 'active',
+      outcomes: [],
+      checks: null,
+      acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0',
+        revision: 3,
+        objective: 'Keep P95 under 180ms',
+        first_screen_mode: 'compact_gates',
+        active_tier: 'owner_gated',
+        paired_abba_active: false,
+        out_of_tree_seal_active: false,
+        l4_branching_active: false,
+        milestone_status: 'awaiting_owner_gate',
+        gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
+        metrics: [],
+        pending_owner_gate: {
+          gate_id: 'gate-p95',
+          requested_by_agent_id: 'codex',
+          requested_at: '2026-12-22T08:00:00Z',
+          reason: 'Agent asks to relax P95 threshold.',
+          violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+        },
+        turn_guidance: null,
+      },
+    },
+  };
+
+  let releasePreflight!: () => void;
+  let holdPreflight = true;
+  const calls: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    calls.push(method);
+    if (method === 'GET') {
+      if (holdPreflight) {
+        await new Promise<void>(resolve => { releasePreflight = resolve; });
+      }
+      return new Response(JSON.stringify(preflightBody), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      ...preflightBody,
+      provider_revision: 'rev-4',
+      goal_acceptance_contract: {
+        ...preflightBody.goal_acceptance_contract,
+        acceptance_tree: { ...preflightBody.goal_acceptance_contract.acceptance_tree, revision: 4, pending_owner_gate: null },
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const renderer = await render(React.createElement(GoalSurfaceRenderer, {
+      api,
+      hostId: 'local',
+      token: 'tok-owner',
+      goalId: 'g-stop-inflight',
+      reader: { goal: activeGoal, tree: pendingTree, writable: true, onOpen() {} },
+      onClassic() {},
+    }));
+    await settle();
+
+    // Start rejecting while Goal is active, then transition Goal to stopped before preflight GET resolves.
+    let clickPromise!: Promise<void>;
+    await act(async () => {
+      clickPromise = renderer.root.findByProps({ 'data-testid': 'gs-decision-reject' }).props.onClick();
+    });
+    assert.deepEqual(calls, ['GET'], 'preflight GET is in flight');
+
+    await act(async () => {
+      renderer.update(React.createElement(GoalSurfaceRenderer, {
+        api,
+        hostId: 'local',
+        token: 'tok-owner',
+        goalId: 'g-stop-inflight',
+        reader: { goal: { ...activeGoal, activationState: 'stopped', status: 'stopped' }, tree: pendingTree, writable: true, onOpen() {} },
+        onClassic() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-reject' }).length, 0, 'stopped Goal hides owner-gate actions');
+
+    releasePreflight();
+    await act(async () => { await clickPromise; });
+    await settle();
+    assert.equal(calls.filter(m => m === 'POST').length, 0, 'stopped transition during preflight must abort before POST');
+
+    // Control: once Goal returns to active, a fresh click completes preflight and sends 1 POST.
+    holdPreflight = false;
+    await act(async () => {
+      renderer.update(React.createElement(GoalSurfaceRenderer, {
+        api,
+        hostId: 'local',
+        token: 'tok-owner',
+        goalId: 'g-stop-inflight',
+        reader: { goal: activeGoal, tree: pendingTree, writable: true, onOpen() {} },
+        onClassic() {},
+      }));
+    });
+    await settle();
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-testid': 'gs-decision-reject' }).props.onClick();
+    });
+    await settle();
+    assert.equal(calls.filter(m => m === 'POST').length, 1, 'active Goal control sends exactly one POST');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

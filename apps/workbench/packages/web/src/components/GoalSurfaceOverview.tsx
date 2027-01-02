@@ -363,12 +363,23 @@ export function GoalSurfaceOverview({
     onGateResolvedChange?.(next);
   };
   const gateFlight = useRef(false);
+  const gateAttemptSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const submittedGateIdRef = useRef<string | null>(null);
   const scope = `${getLoopxHostId() ?? ''}\0${token ?? ''}\0${goal.goalId}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      gateAttemptSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    gateAttemptSeqRef.current += 1;
     gateFlight.current = false;
     submittedGateIdRef.current = null;
     setGateBusy(false);
@@ -402,9 +413,21 @@ export function GoalSurfaceOverview({
   const title = goalDisplayTitle(goal.title || data.goal.title, goal.objective);
   const status = detail?.status ?? goal.status;
   const finished = ['done', 'completed', 'archived'].includes(status) || goal.activationState === 'archived';
+  const stopped = goal.activationState === 'stopped' || status === 'stopped';
   const gate = turns?.readFailed ? undefined : turns?.turns.find(turn => turn.gate && turn.status === 'needs_user')?.gate;
   const decision = tree?.pendingOwnerGate ?? null;
-  const canResolveGate = Boolean(reader.writable && token && goal.activationState === 'active' && !finished);
+  const canResolveGate = Boolean(reader.writable && token && goal.activationState === 'active' && !finished && !stopped);
+  const canResolveGateRef = useRef(canResolveGate);
+  canResolveGateRef.current = canResolveGate;
+  useEffect(() => {
+    if (!canResolveGate) {
+      gateAttemptSeqRef.current += 1;
+      if (gateFlight.current) {
+        gateFlight.current = false;
+        setGateBusy(false);
+      }
+    }
+  }, [canResolveGate]);
   const tasks = data.executionTasks;
   const activity = executionSummary(tasks, true);
   const acceptanceGates = tree?.gates.length ? {
@@ -416,7 +439,6 @@ export function GoalSurfaceOverview({
   const active = !!(activity || data.latestProgress || checks);
   const attention = decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
-  const stopped = goal.activationState === 'stopped' || status === 'stopped';
   const since = useSinceLooked(detail, goal.goalId, !finished && !stopped);
   const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
   const surfaceState = resolveSurfaceOverviewState({ detail, detailFailed, surfaceStale, status, data, tree, active });
@@ -449,13 +471,14 @@ export function GoalSurfaceOverview({
     const targetGoalId = goal.goalId;
     const targetScope = scopeRef.current;
     const expectedGateId = decision.gateId;
+    const attemptSeq = ++gateAttemptSeqRef.current;
     gateFlight.current = true;
     submittedGateIdRef.current = null;
     setGateBusy(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
-      if (scopeRef.current !== targetScope) return;
+      if (!mountedRef.current || scopeRef.current !== targetScope || !canResolveGateRef.current || gateAttemptSeqRef.current !== attemptSeq) return;
       const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
       if (liveGateId !== expectedGateId) {
         if (readback.contract?.acceptanceTree) {
