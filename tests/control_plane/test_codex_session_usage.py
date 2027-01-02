@@ -751,6 +751,46 @@ def test_refresh_state_replaying_same_snapshot_does_not_double_count(
     assert not (runs_dir / "usage_snapshot.json").exists()
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_replay_preserves_a_gap_in_cumulative_cache_usage(tmp_path: Path, provider: str) -> None:
+    registry, project, runtime = _goal_fixture(tmp_path, provider=provider)
+    rollout = _fixture_rollout(tmp_path)
+
+    def refresh():
+        return _refresh_session_usage(registry, runtime, project, rollout)
+
+    assert refresh()["usage"]["cache_tokens"] == 200
+    next_event = json.loads(_rollout_event(
+        "2026-08-26T01:06:00Z", input_tokens=1500, cached_input_tokens=200, output_tokens=320,
+    ))
+    counters = next_event["payload"]["info"]["total_token_usage"]
+    del counters["cached_input_tokens"]
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(next_event) + "\n")
+    assert "cache_tokens" not in refresh()["usage"]
+
+    replay = refresh()["usage"]
+    assert replay["input_tokens"] == replay["output_tokens"] == 0
+    assert "cache_tokens" not in replay
+
+    # Even the previous total is new evidence under this already booked ID.
+    index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    before = index.read_bytes()
+    counters["cached_input_tokens"] = 200
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(next_event) + "\n")
+    with pytest.raises(UsageRowError, match="cache_tokens"):
+        refresh()
+    assert index.read_bytes() == before
+
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(_rollout_event(
+            "2026-08-26T01:07:00Z", input_tokens=1600, cached_input_tokens=250, output_tokens=360,
+        ) + "\n")
+    assert refresh()["usage"]["cache_tokens"] == 50
+    assert _summary_totals(runtime)["cache_tokens_24h"] == 250
+
+
 def test_refresh_state_replays_snapshot_after_model_context_change(
     tmp_path: Path,
 ) -> None:
