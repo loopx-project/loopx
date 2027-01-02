@@ -293,6 +293,23 @@ test('history HTTP APIs validate scope/cursors and SSE catches up lightly then s
     assert.equal(live[2].data.output, 'LIVE_OUTPUT');
     assert.deepEqual([...gap, ...live].map(event => event.seq),
       [1, 2, 3, 4, 5, 6].map(offset => reset.seq + offset));
+    // A page that asks for patches is sent a growing output once; this connection still gets all of it.
+    f.store.history.since = since;
+    const patched = await fetch(base + '/api/threads/thread/stream?view=history&output=patch&after=0', {
+      headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    });
+    const outputs = ['first line\n', 'first line\nsecond line\n'];
+    for (const output of outputs) (manager as any).emitThreadEvent('thread', 'live', 'tool.update', { id: 'grows', output });
+    for (const output of outputs) assert.equal((await nextEvent()).data.output, output);
+    const patchedReader = patched.body!.getReader();
+    let sent = '';
+    while (!sent.includes('second line')) {
+      const { value, done } = await patchedReader.read();
+      assert.ok(!done);
+      sent += decoder.decode(value, { stream: true });
+    }
+    assert.equal(sent.split('first line').length, 2);
+    assert.match(sent, /"outputPatch":\{"head":11,"middle":"","tail":11,"end":"second line\\n"\}/);
   } finally {
     controller.abort();
     server.closeAllConnections();

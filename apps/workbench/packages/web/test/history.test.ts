@@ -60,6 +60,38 @@ test('history cache is cleared when a historyChanged event streams in', async ()
   assert.equal(calls, 2);
 });
 
+test('output sent as patches reaches the page whole, and a new connection starts over', async () => {
+  const id = 'thread-output-patch';
+  const update = (seq: number, data: Record<string, unknown>, type = 'tool.update'): StoredEvent =>
+    ({ threadId: id, seq, turnId: 'turn', type, ts: '', data: { id: 'call', ...data } });
+  const sent = [
+    [update(2, { output: 'one\n' }), update(3, { status: 'in_progress', outputPatch: { head: 4, middle: '', tail: 4, end: 'two\n' } }),
+      update(4, { outputPatch: { head: 1, middle: '[cut]', tail: 6, end: 'three\n' } })],
+    // After a reconnect the daemon has sent nothing yet, so it starts with a whole output.
+    [update(5, { output: 'one\ntwo\nthree\nfour\n' }), update(6, { status: 'completed', outputPatch: { head: 19, middle: '', tail: 19, end: 'done\n' } }, 'tool.end')],
+  ];
+  const paths: string[] = [];
+  const api = {
+    demo: false,
+    historyPage: async (): Promise<HistoryPage> => ({ events: [pageEvent(id, 1)], snapshotSeq: 1, nextCursor: null, hasOlder: false }),
+    stream: async (path: string, push: (ev: StoredEvent) => void) => { paths.push(path); sent[paths.length - 1]?.forEach(push); },
+  } as unknown as Api;
+  const ctrl = new AbortController();
+  const got: StoredEvent[] = [];
+  await watchHistory(api, id, ctrl.signal, { page: () => {}, error: () => {}, events: batch => {
+    got.push(...batch);
+    if (got.length === 5) ctrl.abort();
+  } });
+  assert.deepEqual(got.map(ev => ev.data), [
+    { id: 'call', output: 'one\n' },
+    { id: 'call', status: 'in_progress', output: 'one\ntwo\n' },
+    { id: 'call', output: 'o[cut]o\nthree\n' },
+    { id: 'call', output: 'one\ntwo\nthree\nfour\n' },
+    { id: 'call', status: 'completed', output: 'one\ntwo\nthree\nfour\ndone\n' },
+  ]);
+  assert.ok(paths[0].includes('output=patch'));
+});
+
 test('projected completed histories have the same visible answers, boundaries, status and file counts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-view-'));
   const store = new Store(dir);

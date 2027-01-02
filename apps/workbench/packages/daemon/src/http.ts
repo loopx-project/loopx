@@ -11,6 +11,7 @@ import type { ApprovalDecision } from './adapters/types.js';
 import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
 import type { HistoryEvent } from './history.js';
+import { outputPatches } from './output-patch.js';
 import type { LocalSessions } from './local-sessions.js';
 import type { StewardLedgerService } from './steward-ledger.js';
 import type { MachineUsageMeter } from './machine-usage.js';
@@ -2371,12 +2372,15 @@ export function createHttpServer(deps: HttpDeps): Server {
         manager.getThread(threadId); // 404 before opening the stream
         if (['summary', 'history'].includes(url.searchParams.get('view') ?? '')) {
           const history = manager.history(threadId);
+          // A page that can put an output back together asks for it; any other gets complete events.
+          const patched = url.searchParams.get('output') === 'patch' ? outputPatches() : (ev: HistoryEvent) => ev;
+          const send = (ev: HistoryEvent) => writeEvent(res, patched(history.summaryEvent(ev)));
           let buffer: HistoryEvent[] | null = [];
           // Catch up with summaries, then deliver complete live events without waiting for clicks.
           const off = manager.subscribe(ev => {
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
-            else writeEvent(res, history.summaryEvent(ev));
+            else send(ev);
           });
           res.once('close', off);
           try {
@@ -2384,7 +2388,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             if (res.destroyed) return off();
             openSse(res);
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
-            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
+            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) send(ev);
             buffer = null;
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
