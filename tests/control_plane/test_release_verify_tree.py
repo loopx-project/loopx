@@ -213,8 +213,24 @@ if fault == "move":
     data.write_bytes(b"first")
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
 
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    tool = tools / ("uv.exe" if os.name == "nt" else "uv")
+    tool.write_bytes(b"original")
+    tool.chmod(0o755)
+    absolute = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tools), *absolute]))
+
     def checkpoint(index: int) -> Path:
         return output / f"verify-tree-{packs[index]}.checkpoint.json"
+
+    # Each pack runs in a different temporary directory. A relative
+    # lookup there cannot be certified by inspecting the caller's directory.
+    with monkeypatch.context() as relative:
+        relative.setenv("PATH", "../tools" + os.pathsep + os.environ["PATH"])
+        run(pin, True)
+        run(pin, True)
+        assert not any(checkpoint(i).exists() for i in range(len(packs)))
 
     # Interrupt the second pack after it emitted an otherwise valid report.
     failure = tmp_path / ("fail-" + packs[1])
@@ -242,6 +258,13 @@ if fault == "move":
     before = data.stat()
     data.write_bytes(b"other")
     os.utime(data, ns=(before.st_atime_ns, before.st_mtime_ns))
+    run(pin, True, resume=True)
+    # A replacement launcher can hide a temporary tool used by a worker.
+    replacement = tools / "restored"
+    replacement.write_bytes(tool.read_bytes())
+    replacement.chmod(0o755)
+    os.utime(replacement, ns=(tool.stat().st_atime_ns, tool.stat().st_mtime_ns))
+    replacement.replace(tool)
     run(pin, True, resume=True)
     # Copying a prior result under a new input key does not bind the two.
     mixed = json.loads(previous)

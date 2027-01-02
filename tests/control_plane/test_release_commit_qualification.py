@@ -684,6 +684,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     selection_fp = runner.shard_selection_fingerprint(
         shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
         python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
+        tools=runner.verify_tree.release_tool_paths(os.environ["PATH"]),
     )
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
@@ -1323,6 +1324,12 @@ from pathlib import Path
 def test_tool():
     tools = (Path(folder) / 'release-test-tool' for folder in os.get_exec_path())
     assert next(tool for tool in tools if tool.is_file()).read_text() == 'ok'
+    folder = Path(__file__).parents[2] / 'good'
+    if (folder / 'temporary').exists():
+        tool = folder / ('uv.exe' if os.name == 'nt' else 'uv')
+        (folder / 'temporary').replace(tool)
+        assert tool.read_bytes() == b'first'
+        (folder / 'restored').replace(tool)
 """,
     })
     good, bad = tmp_path / "good", tmp_path / "bad"
@@ -1346,6 +1353,18 @@ def test_tool():
     tool.write_bytes(b"other")
     assert run(out, good, bad) == 0
     assert not json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"][0]["resumed"]
+    # The same tool bytes can return before the coordinator checks the wave.
+    # Preserve the original modification time, too.
+    for name, value in (("temporary", b"first"), ("restored", b"other")):
+        replacement = good / name
+        replacement.write_bytes(value)
+        replacement.chmod(0o755)
+        os.utime(replacement, ns=(tool.stat().st_atime_ns, tool.stat().st_mtime_ns))
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(out, good, bad, "--no-resume")
+    assert tool.read_bytes() == b"other" and not (out / "receipt-pytest.json").exists()
+    assert run(out, good, bad) == 0
+    assert not json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"][0]["resumed"]
     retry = shutil.copytree(out, tmp_path / "retry")
     # A different executable in the same directory leaves PATH unchanged.
     with pytest.raises(FileNotFoundError):
@@ -1353,6 +1372,130 @@ def test_tool():
     assert not (retry / "receipt-pytest.json").exists()
     assert run(out, bad, good) == 1
     assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+
+
+def test_release_retry_looks_up_relative_tools_from_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_tool.py": """import shutil
+from pathlib import Path
+
+def test_tool():
+    with Path("../visits").open("ab") as visits:
+        visits.write(Path(shutil.which("uv")).read_bytes())
+""",
+    })
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for owner in (tmp_path, caller):
+        (owner / "tools").mkdir()
+        tool = owner / "tools" / name
+        tool.write_bytes(b"a")
+        tool.chmod(0o755)
+    (caller / "nested").mkdir()
+    monkeypatch.chdir(caller / "nested")
+    monkeypatch.setenv("PATH", "../tools" + os.pathsep + os.environ["PATH"])
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(tmp_path / "out"),
+        "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    assert main(args) == 0
+    (tmp_path / "tools" / name).write_bytes(b"b")
+    assert main(args) == 0
+    assert (tmp_path / "visits").read_bytes() == b"ab"
+    (caller / "tools" / name).write_bytes(b"c")
+    assert main(args) == 0
+    assert (tmp_path / "visits").read_bytes() == b"ab"
+
+
+def test_release_retry_excludes_shard_that_saw_a_new_tool(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_lookup.py": """from pathlib import Path
+import os, shutil
+
+def test_lookup():
+    root = Path(__file__).parents[2]
+    if (root / "pending").exists():
+        (root / "pending").replace(root / "early" / ("uv.exe" if os.name == "nt" else "uv"))
+    (root / "observed").write_bytes(Path(shutil.which("uv")).read_bytes())
+""",
+    })
+    early, late, out = tmp_path / "early", tmp_path / "late", tmp_path / "out"
+    early.mkdir()
+    late.mkdir()
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for tool, value in ((late / name, b"normal"), (tmp_path / "pending", b"temporary")):
+        tool.write_bytes(value)
+        tool.chmod(0o755)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--extra-bin-dir", str(early), "--extra-bin-dir", str(late),
+        "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        main(args)
+    assert (tmp_path / "observed").read_bytes() == b"temporary"
+    assert not (out / "receipt-pytest.json").exists()
+    (early / name).unlink()
+    assert main(args) == 0
+    assert (tmp_path / "observed").read_bytes() == b"normal"
+    (early / "unrelated").touch()
+    (tmp_path / "observed").unlink()
+    assert main(args) == 0
+    assert not (tmp_path / "observed").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX launcher links")
+def test_release_retry_tracks_intermediate_tool_links(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_link.py": """from pathlib import Path
+import shutil
+
+def test_link():
+    root = Path(__file__).parents[2]
+    launcher = root / "bin/uv"
+    assert Path(shutil.which("uv")) == launcher
+    if (root / "next").exists():
+        (root / "next").replace(root / "current")
+        assert launcher.read_bytes() == b"temporary"
+        (root / "previous").replace(root / "current")
+    else:
+        assert launcher.read_bytes() == b"stable"
+""",
+    })
+    for name in ("stable", "temporary"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "uv").write_bytes(name.encode())
+        (folder / "uv").chmod(0o755)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "uv").symlink_to("../current/uv")
+    (tmp_path / "current").symlink_to("stable")
+    (tmp_path / "next").symlink_to("temporary")
+    (tmp_path / "previous").symlink_to("stable")
+    out = tmp_path / "out"
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--extra-bin-dir", str(tools),
+        "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+    ]
+    # The launcher and the original executable are untouched throughout.
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        main(args)
+    assert not (out / "receipt-pytest.json").exists()
+    for resumed in (False, True):
+        (tools / f"unrelated-{resumed}").touch()
+        assert main(args) == 0
+        shard, = json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"]
+        assert shard["resumed"] is resumed
 
 
 def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:

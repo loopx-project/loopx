@@ -43,6 +43,7 @@ from loopx.control_plane.testing.release_metadata import (  # noqa: E402
     release_payload_digest as _canonical_sha256,
 )
 from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
+from scripts import qualify_release_verify_tree as verify_tree  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
@@ -474,19 +475,18 @@ def shard_selection_fingerprint(
     *,
     python_bin: Path,
     tool_path: str,
+    tools: tuple[str, ...],
     shards: int,
     split_algorithm: str | None,
     seed: bytes | None,
     extra_pytest_args: Sequence[str],
 ) -> str:
     """Bind resume to the worker command, search path and frozen partition inputs."""
-    from scripts.qualify_release_verify_tree import release_toolchain
-
     return _canonical_sha256(
         {
             # Keep the launch path: different virtualenvs can symlink the same interpreter.
             "python": str(python_bin),
-            "toolchain": release_toolchain(tool_path, [
+            "toolchain": verify_tree.release_toolchain(tools, [
                 Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
             ]),
             "path": tool_path,
@@ -925,6 +925,7 @@ def _run_shard(
     output_dir: Path,
     python_bin: Path,
     tool_path: str,
+    tools: tuple[str, ...],
     source: Mapping[str, Any],
     selection_fingerprint: str,
     split_algorithm: str | None,
@@ -960,6 +961,13 @@ def _run_shard(
     # A failed or interrupted rerun must never adopt the previous attempt's files.
     summary_path.unlink(missing_ok=True)
     xml_path.unlink(missing_ok=True)
+
+    # A retry can reuse a shard even if the coordinator never reached its
+    # final fingerprint check. Check PATH precedence on both sides of the run.
+    def check_tools() -> None:
+        if verify_tree.release_tool_paths(tool_path, cwd=repo_root) != tools:
+            raise RuntimeError(f"release tools changed during qualification of shard {group}")
+
     with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
@@ -995,6 +1003,7 @@ def _run_shard(
             )
         start = time.perf_counter()
         try:
+            check_tools()
             with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
                     _command_with_default_sigint(cmd),
@@ -1002,6 +1011,7 @@ def _run_shard(
                 )
             wall_seconds = time.perf_counter() - start
             completed_at_unix = time.time()
+            check_tools()
             current_source = collect_release_source_identity(repo_root)
             if current_source != dict(source):
                 raise RuntimeError(f"candidate source mutated during shard {group}")
@@ -1246,8 +1256,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
     if args.verify_tree_repo:
-        from scripts.qualify_release_verify_tree import run_release_verify_tree
-
         try:
             diagnostics = args.verify_tree_diagnostics_dir
             if diagnostics is not None:
@@ -1263,7 +1271,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                         raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
                 except (OSError, RuntimeError):
                     raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
-            summary, retained = run_release_verify_tree(
+            summary, retained = verify_tree.run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
                 output_dir=output_dir, resume=args.resume, previous=previous,
@@ -1301,10 +1309,13 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
 
-    def fingerprint(groups: int) -> str:
+    tools = verify_tree.release_tool_paths(tool_path, cwd=repo_root)
+
+    def fingerprint(groups: int, paths: tuple[str, ...]) -> str:
         return shard_selection_fingerprint(
             python_bin=python_bin,
             tool_path=tool_path,
+            tools=paths,
             shards=groups,
             split_algorithm=split_algorithm,
             seed=seed,
@@ -1335,11 +1346,11 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             ):
                 continue
             if previous not in layouts:
-                layouts[previous] = fingerprint(previous)
+                layouts[previous] = fingerprint(previous, tools)
             if row.get("selection_fingerprint") == layouts[previous]:
                 shards, workers = previous, min(previous, workers)
                 break
-    selection_fp = layouts.get(shards) or fingerprint(shards)
+    selection_fp = layouts.get(shards) or fingerprint(shards, tools)
     ancestors = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
@@ -1355,6 +1366,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 output_dir=output_dir,
                 python_bin=python_bin,
                 tool_path=tool_path,
+                tools=tools,
                 source=source,
                 selection_fingerprint=selection_fp,
                 split_algorithm=split_algorithm,
@@ -1377,7 +1389,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     if final_source != source:
         raise RuntimeError("candidate source changed during qualification")
 
-    if fingerprint(shards) != selection_fp:
+    if fingerprint(shards, verify_tree.release_tool_paths(tool_path, cwd=repo_root)) != selection_fp:
         raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,19 +40,61 @@ def _pack_environment(home: Path) -> dict[str, str]:
     return env
 
 
-def _file_digest(path: Path) -> str:
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _launcher_entries(path: Path) -> list[tuple[int, int, int, int]]:
+    # Resolving the final target loses intermediate links such as
+    # bin/tool -> ../current/bin/tool where only "current" is replaced.
+    entries = []
+    pending = list(reversed(path.parts))
+    current = Path()
+    while pending:
+        current /= pending.pop()
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if len(entries) >= 64:
+                raise OSError("too many links in release executable path")
+            entries.append(_file_identity(info))
+            pending.extend(reversed(current.readlink().parts))
+            current = current.parent
+        elif not pending:
+            entries.append(_file_identity(info))
+    return entries
+
+
+def _file_digest(path: Path, *, executable: bool = False) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if not executable:
+            return digest
+        return release_payload_digest((
+            digest, _launcher_entries(path), _file_identity(os.fstat(stream.fileno())),
+        ))
 
 
-def release_toolchain(tool_path: str, files: list[Path]) -> str:
+def release_tool_paths(tool_path: str, *, cwd: Path | None = None) -> tuple[str, ...]:
+    # Keep the child environment unchanged. Empty PATH entries also mean
+    # the child's working directory. Preserve symlinks and subsequent "..".
+    entries = tool_path.split(os.pathsep)
+    if cwd is not None:
+        tool_path = os.pathsep.join(os.path.join(cwd, entry) for entry in entries)
+    else:
+        # A pack runs in a fresh temporary home. Only absolute entries
+        # can be checked across invocations from the coordinator.
+        tool_path = os.pathsep.join(entry for entry in entries if os.path.isabs(entry))
+    paths = (shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))
+    return (sys.executable, *(path for path in paths if path))
+
+
+def release_toolchain(tools: tuple[str, ...], files: list[Path]) -> str:
     """Fingerprint the actual interpreter, installed distributions and external release tools."""
-    tools = [sys.executable, *(shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))]
-    inputs = [Path(t) for t in tools if t] + files
     return release_payload_digest({
         "python": sys.version, "platform": sys.platform,
         "packages": sorted((d.name, d.version) for d in metadata.distributions()),
-        "files": [(str(f), _file_digest(f)) for f in inputs],
+        "tools": [(t, _file_digest(Path(t), executable=True)) for t in tools],
+        "files": [(str(f), _file_digest(f)) for f in files],
     })
 
 
@@ -69,7 +112,7 @@ def _inputs(core: Path, packs: Path, source: dict[str, Any], pin: str) -> str | 
         files.extend(sorted(f for f in Path(cache).iterdir() if f.is_file()))
     return release_payload_digest({
         "source": source, "pin": pin, "core": str(core), "packs": str(packs), "env": env,
-        "toolchain": release_toolchain(os.environ.get("PATH", os.defpath), files),
+        "toolchain": release_toolchain(release_tool_paths(os.environ.get("PATH", os.defpath)), files),
     })
 
 
@@ -162,7 +205,10 @@ def run_release_verify_tree(
             diagnostics.mkdir(mode=0o700)
         except OSError:
             raise ValueError("VerifyTree diagnostics require a new private directory") from None
-    context = _inputs(core, packs, source, pinned) if resume else None
+    inputs = _inputs(core, packs, source, pinned) if resume else None
+    # Relative lookups can differ for every pack. Keep checking the other
+    # inputs during execution, but never reuse or publish a checkpoint.
+    context = inputs if all(os.path.isabs(entry) for entry in os.get_exec_path()) else None
     pack_ids = required_release_verify_tree_packs()
     if context and isinstance(previous, dict) and previous.get("source") != source:
         # The same reducer verifies ancestry, schema, original commit and all
@@ -198,16 +244,17 @@ def run_release_verify_tree(
             print(f"Resuming verified offline pack {pack_id}", file=sys.stderr, flush=True)
         if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
             raise ValueError("VerifyTree source changed during release qualification")
-        if context and _inputs(core, packs, source, pinned) != context:
+        if inputs and _inputs(core, packs, source, pinned) != inputs:
             raise ValueError("VerifyTree inputs changed during release qualification")
-        if context and fresh:
+        if inputs and fresh:
             digest = release_payload_digest({"pinned_tree_sha": pinned, "packs": [report]})
             if not reusable_verify_tree_pack(
                 report, pack=pack_id, commit=source["git_commit"], pin=pinned, digest=digest,
             ):
                 raise ValueError("incomplete VerifyTree pack evidence")
-            entry = {"inputs": context, "digest": digest, "report": report}
-            entry["binding"] = release_payload_digest(entry)
-            write_bytes_atomic(checkpoint, json.dumps(entry).encode(), mode=0o600)
+            if context:
+                entry = {"inputs": context, "digest": digest, "report": report}
+                entry["binding"] = release_payload_digest(entry)
+                write_bytes_atomic(checkpoint, json.dumps(entry).encode(), mode=0o600)
         results.append(report)
     return {"pinned_tree_sha": pinned, "packs": results}, None
