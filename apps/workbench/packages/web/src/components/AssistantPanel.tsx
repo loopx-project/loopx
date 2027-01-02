@@ -463,7 +463,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       onSend={async (text, images, _mentions, videos = [], _onCreated, _references, _identity, mode) => {
         await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file), mode);
       }}
-      onStop={() => threadId && void api.cancel(threadId).catch(report)} onError={setError}
+      onStop={() => { if (threadId) void api.cancel(threadId).catch(report); }} onError={setError}
       header={null} left={composerLeft} right={composerRight} commands={[]} actions={[]} hiddenCommands={[]} onAction={() => undefined}
       queued={thread?.queued ?? []}
       onRemoveQueued={id => threadId && void api.removeQueued(threadId, id).then(refresh).catch(report)}
