@@ -31,7 +31,8 @@ Covers these Turn Driver & Executor invariants:
   Fresh delegations reach the same member without replaying held work.
 
 - VT-TURN-DRIVER-09: Two six-work-Turn Quota intervals span the old eight-Turn
-  boundary. The second read-only Replan waits without a duplicate debit.
+  boundary. Each writeback and debit matches one committed Turn. The second
+  read-only Replan stops without a writeback or debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -2277,6 +2278,52 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
+def _assert_interval_settlements(rows, journals, goal, worker, todo):
+    # Join both sides of settlement. Checking only from the charge side
+    # misses a stray writeback from the final, unspent review.
+    charges = [row for row in rows if row["classification"] == "quota_slot_spent"]
+    work = [row for row in rows if row["classification"] != "quota_slot_spent"]
+    assert len(work) == len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
+    assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6
+
+    assert len(journals) == 14
+    committed = {j["plan"]["transaction"]["turn_instance_id"]: j for j in journals if j["status"] == "committed"}
+    assert len(committed) == len({row["settlement_identity"]["effect_id"] for row in charges}) == 13
+    for write, charge in zip(work, charges, strict=True):
+        identity = charge["settlement_identity"]
+        assert write["settlement_identity"] == identity
+        assert write["turn_instance_id"] == charge["turn_instance_id"] == identity["turn_instance_id"]
+        assert write.get("todo_id") == charge.get("todo_id") == identity.get("todo_id")
+        for record in (write, charge, identity):
+            assert (record["goal_id"], record["agent_id"]) == (goal, worker)
+        assert charge["effect_ref"] == identity["effect_id"] + "#quota_spend"
+        assert charge["quota_spend_commit"]["effect_id"] == charge["effect_ref"]
+        journal = committed[identity["turn_instance_id"]]
+        receipt = journal["receipt"]
+        assert receipt["settlement_effect_id"] == identity["effect_id"]
+        lineage = receipt["lineage"]
+        assert (lineage["goal_id"], lineage["agent_id"]) == (goal, worker)
+        assert lineage["todo_id"] == (identity.get("todo_id") or "")
+        assert journal["result_kind"] == ("validated_progress" if charge.get("todo_id") else "replan_required")
+        assert journal["quota_spend"]["slots"] == 1
+        if not charge.get("todo_id"):
+            assert lineage["replan_obligation_id"] == identity["replan_obligation_id"]
+
+    # A scheduled HTTP view alone cannot prove that the second review stopped.
+    waits = [j for j in journals if j["status"] == "stopped"]
+    assert len(waits) == 1
+    wait = waits[0]
+    assert wait["result_kind"] == "wait"
+    assert wait["plan"]["transaction"]["turn_instance_id"] not in committed
+    assert not {"durable_writeback", "quota_spend"}.intersection(wait["completed_phases"])
+    assert not any((wait.get(phase) or {}).get("appended") for phase in ("writeback", "quota_spend"))
+    lineage = wait["receipt"]["lineage"]
+    assert (lineage["goal_id"], lineage["agent_id"], lineage["todo_id"]) == (goal, worker, "")
+    first_review = charges[6]["settlement_identity"]["replan_obligation_id"]
+    second_review = lineage["replan_obligation_id"]
+    assert first_review and second_review and second_review != first_review
+
+
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path: Path, provider: str) -> None:
@@ -2316,7 +2363,12 @@ def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path:
                 break
             time.sleep(0.25)
         else:
-            pytest.fail(f"second Quota interval did not finish before the wake check (observed {count}/14 calls)")
+            continuity = trace.with_suffix(".continuity")
+            read_count = len(continuity.read_text().splitlines()) if continuity.exists() else 0
+            debits = len(_spend_run_rows(runtime, goal))
+            pytest.fail(
+                f"second Quota interval timed out ({count}/14 calls, {read_count}/14 inbox reads, {debits}/13 debits)"
+            )
         # Observe the wait without sitting through the next polling interval.
         assert request(route, settings)["continue_goal"]
         deadline = min(deadline, time.monotonic() + 25)
@@ -2337,14 +2389,6 @@ def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path:
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
         assert reads == ["full", "warm", "full"] + ["warm"] * 10 + ["full"], reads
-        charges = _spend_run_rows(runtime, goal)
-        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
-        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6
-        work = [row["settlement_identity"] for row in _read_run_index(runtime, goal)
-                if row.get("classification") != "quota_slot_spent" and row.get("settlement_identity")]
-        for row in charges:
-            identity = row["settlement_identity"]
-            assert row["turn_instance_id"] == identity["turn_instance_id"]
-            assert row["effect_ref"] == identity["effect_id"] + "#quota_spend"
-            assert work.count(identity) == 1
+        journals = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
+        _assert_interval_settlements(_read_run_index(runtime, goal), journals, goal, worker, todo)
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
