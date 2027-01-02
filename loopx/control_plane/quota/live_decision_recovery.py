@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -34,43 +34,11 @@ from .live_decision_replan import (
 from .settlement import QuotaSettlementReadback
 
 
-def _codex_app_bound_thread_ids(
-    registered_goal: Mapping[str, object] | None,
-    *,
-    agent_id: str | None,
-) -> tuple[str, ...]:
-    coordination = (
-        registered_goal.get("coordination")
-        if isinstance(registered_goal, Mapping)
-        else None
-    )
-    raw_bindings = (
-        coordination.get("thread_agent_bindings")
-        if isinstance(coordination, Mapping)
-        else None
-    )
-    if not isinstance(raw_bindings, list):
-        return ()
-    target_agent = str(agent_id or "").strip()
-    threads: list[str] = []
-    for entry in raw_bindings:
-        if not isinstance(entry, Mapping):
-            continue
-        if str(entry.get("host_surface") or "").strip() != "codex-app":
-            continue
-        entry_agent = str(entry.get("agent_id") or "").strip()
-        if target_agent and entry_agent and entry_agent != target_agent:
-            continue
-        thread_id = str(entry.get("thread_id") or "").strip()
-        if thread_id and thread_id not in threads:
-            threads.append(thread_id)
-    return tuple(threads)
-
-
 def observe_codex_app_host_turn_interrupt(
     *,
     codex_app_host: bool,
-    registered_goal: Mapping[str, object] | None,
+    goals: Iterable[Mapping[str, object]],
+    goal_id: str,
     agent_id: str | None,
     observer: HostTurnInterruptObserver | None = None,
 ) -> dict[str, object] | None:
@@ -78,12 +46,30 @@ def observe_codex_app_host_turn_interrupt(
 
     if not codex_app_host:
         return None
+    from ...thread_agent_binding import list_attached_session_bindings, normalize_todo_claimed_by
+
     if observer is None:
         from ...codex_app_thread_activity import observe_codex_app_heartbeat_interrupt
 
         observer = observe_codex_app_heartbeat_interrupt
-    bound_threads = _codex_app_bound_thread_ids(registered_goal, agent_id=agent_id)
-    observation = observer(bound_thread_ids=bound_threads)
+
+    target = normalize_todo_claimed_by(agent_id)
+    bound: set[str] = set()
+    peers: set[str] = set()
+    foreign: set[str] = set()
+    for binding in list_attached_session_bindings(goals):
+        if binding["host_surface"] != "codex-app":
+            continue
+        thread = binding["session_id"]
+        if binding["goal_id"] != goal_id:
+            foreign.add(thread)
+        elif target and binding["agent_id"] != target:
+            peers.add(thread)
+        else:
+            bound.add(thread)
+    # Different Goals can bind the same thread. A conflicting agent in this
+    # Goal still excludes it, even if the requested agent also appears.
+    observation = observer(bound_thread_ids=bound, excluded_thread_ids=peers | (foreign - bound))
     if isinstance(observation, Mapping) and observation.get("status") == "interrupted":
         return dict(observation)
     return None
@@ -101,6 +87,7 @@ def resolve_live_decision_preflight(
         Mapping[str, object] | SchedulerExecutionContextResolution | None
     ),
     host_observation_resolver: HostObservationResolver | None,
+    host_turn_interrupt_observer: HostTurnInterruptObserver | None,
     bounded_research_frontier_projector: BoundedResearchFrontierProjector | None,
 ) -> tuple[
     SchedulerExecutionContextResolution,
@@ -110,13 +97,13 @@ def resolve_live_decision_preflight(
     str,
     dict[str, object],
     Mapping[str, object] | None,
+    dict[str, object] | None,
 ]:
     """Resolve host context, observed schedule state, frontier, and remote config."""
 
     resolved_context = resolve_scheduler_execution_context(scheduler_execution_context)
     from ..coordination.remote_authority_gateway import remote_authority_config
 
-    registered_goal = load_goal_from_registry(registry_path, goal_id)
     host_ctx = resolved_context.context
     app_automation_applicable = (
         resolved_context.ok
@@ -128,6 +115,17 @@ def resolve_live_decision_preflight(
         and host_ctx is not None
         and host_ctx.host_surface.value == "codex_app"
     )
+    goals: list[dict[str, object]] = []
+    if codex_app_host:
+        from ...registry import find_registry_goal, registry_goals
+        from ..hook_runtime.request_scope import load_scoped_registry
+        from ..projects.registry_codec import load_registry
+
+        registry = load_scoped_registry(registry_path, loader=load_registry)
+        registered_goal = find_registry_goal(registry, goal_id)
+        goals = registry_goals(registry)
+    else:
+        registered_goal = load_goal_from_registry(registry_path, goal_id)
     observed_rrule, observed_automation_id = resolve_host_rrule_and_automation(
         codex_app_host=codex_app_host,
         codex_app_current_rrule=codex_app_current_rrule,
@@ -152,6 +150,10 @@ def resolve_live_decision_preflight(
                 "bounded_research_frontier": dict(frontier),
             }
     remote_config = remote_authority_config(registered_goal)
+    host_interrupt = observe_codex_app_host_turn_interrupt(
+        codex_app_host=codex_app_host, goals=goals, goal_id=goal_id,
+        agent_id=agent_id, observer=host_turn_interrupt_observer,
+    )
     return (
         resolved_context,
         registered_goal,
@@ -160,6 +162,7 @@ def resolve_live_decision_preflight(
         observed_automation_id,
         decision_status_payload,
         remote_config,
+        host_interrupt,
     )
 
 

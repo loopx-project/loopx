@@ -41,7 +41,6 @@ from .live_decision_contracts import (
 )
 from .live_decision_recovery import (
     apply_live_decision_post_hooks_recovery,
-    observe_codex_app_host_turn_interrupt,
     resolve_live_decision_preflight,
     run_remote_authority_wait_preflight,
 )
@@ -343,18 +342,15 @@ def build_live_quota_should_run_decision(
 
     (
         resolved_context, registered_goal, codex_app_host, observed_rrule,
-        observed_automation_id, decision_status_payload, remote_config,
+        observed_automation_id, decision_status_payload, remote_config, host_interrupt,
     ) = resolve_live_decision_preflight(
         status_payload, goal_id=goal_id, agent_id=agent_id,
         codex_app_current_rrule=codex_app_current_rrule,
         registry_path=registry_path, runtime_root=runtime_root,
         scheduler_execution_context=scheduler_execution_context,
         host_observation_resolver=host_observation_resolver,
+        host_turn_interrupt_observer=host_turn_interrupt_observer,
         bounded_research_frontier_projector=bounded_research_frontier_projector,
-    )
-    host_interrupt = observe_codex_app_host_turn_interrupt(
-        codex_app_host=codex_app_host, registered_goal=registered_goal,
-        agent_id=agent_id, observer=host_turn_interrupt_observer,
     )
     if remote_config is not None:
         remote_payload = _build_remote_authority_wait_decision(

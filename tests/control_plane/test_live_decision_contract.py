@@ -231,10 +231,6 @@ def test_remote_authority_path_honors_monkeypatched_seams(
         "remote_authority_config",
         lambda goal: {"enabled": True, "base_url": "https://example.invalid"},
     )
-    monkeypatch.setattr(
-        "loopx.quota._build_quota_plan_for_goal",
-        lambda status_payload, goal_id: ({"ok": True, "items": []}, True),
-    )
 
     payload = live_decision.build_live_quota_should_run_decision(
         {"attention_queue": {"items": []}},

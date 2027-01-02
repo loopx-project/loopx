@@ -229,6 +229,73 @@ def test_codex_app_stop_pauses_next_scheduled_wake_and_preserves_unsettled_recov
     assert debt["admissions_without_progress"] == 0, debt
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("owner_goal, owner_agent, shared", [
+    (GOAL_ID, "peer", False),
+    ("other-goal", AGENT_ID, False),
+    ("other-goal", AGENT_ID, True),
+])
+def test_stop_respects_thread_ownership_across_goals_and_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    owner_goal: str, owner_agent: str, shared: bool,
+) -> None:
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
+
+    _, runtime, registry = _write_fixture(tmp_path, provider=provider)
+    thread = "peer-thread"
+    raw = json.loads(registry.read_text())
+    if owner_goal == GOAL_ID:
+        raw["goals"][0]["coordination"]["registered_agents"].append(owner_agent)
+    else:
+        raw["goals"].append({**raw["goals"][0], "id": owner_goal, "state_file": "other.md"})
+    registry.write_text(json.dumps(raw))
+    owners = [(owner_goal, owner_agent)]
+    if shared:
+        owners.insert(0, (GOAL_ID, AGENT_ID))
+    for goal, agent in owners:
+        assert bind_thread_agent_in_registry(
+            registry_path=registry, goal_id=goal, host_surface="codex-app",
+            thread_id=thread, agent_id=agent, execute=True,
+        )["written"]
+    home = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id")
+    monkeypatch.setenv("CODEX_THREAD_ID", thread)
+    _write_codex_rollout(home, thread_id=thread, records=[
+        _start("prior", "composer", timestamp=_T0),
+        _event("turn_aborted", timestamp=_T1, turn_id="prior", reason="interrupted"),
+        _start("wake", "automation_heartbeat_scheduled"),
+    ])
+
+    def assert_paused(agent: str, wake: str) -> None:
+        rc, paused = _run_cli(registry, runtime, *guard, agent, "--turn-instance-id", wake)
+        assert rc == 0 and paused["should_run"] is False and paused["pause_cause"] == "host_turn_interrupted"
+        assert "unsettled_host_turn_recovery" not in paused
+        assert _spend_run_count(runtime) == 0
+
+    if shared:
+        assert_paused(AGENT_ID, "idle-wake")
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "original-thread")
+    rc, first = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "original", "--todo-id", TODO_ID)
+    assert rc == 0 and first["should_run"], first
+    effect = first["heartbeat_receipt"]["settlement_identity"]["effect_id"]
+
+    monkeypatch.setenv("CODEX_THREAD_ID", thread)
+    if shared:
+        assert_paused(AGENT_ID, "owed-wake")
+        return
+    if owner_goal == GOAL_ID:
+        assert_paused(owner_agent, "peer-wake")
+    for status in ("committed", "replayed"):
+        rc, result = _run_cli(registry, runtime, *guard, AGENT_ID, "--turn-instance-id", "retry")
+        assert rc == 0 and "host_turn_interrupt" not in result
+        assert result["heartbeat_receipt"]["status"] == status
+        assert result["unsettled_host_turn_recovery"]["settlement_effect_id"] == effect
+        assert result["normal_delivery_allowed"] is False
+    assert _spend_run_count(runtime) == 0
+
+
 def test_reenabled_automation_after_completed_stop_pause_wake_resumes_without_looping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
