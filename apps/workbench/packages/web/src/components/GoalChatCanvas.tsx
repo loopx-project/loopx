@@ -1,5 +1,5 @@
-import { useId, useState } from 'react';
-import type { AgentInfo, Api, MemberDefault, ModelOption, Thread } from '../api';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { AgentInfo, Api, MemberDefault, ModelOption, Thread, WorkdirsConfig } from '../api';
 import { useGoalCapabilities, type GoalDirectoryError } from '../loopx/use-status';
 import { t } from '../i18n';
 import { useGoalJoin, type JoinGoalResult } from '../loopx/join';
@@ -18,7 +18,7 @@ import { SendCancelled } from '../drafts';
 import { usePageDraft } from './PageNavigation';
 import { AgentMark } from './icons';
 import { LoopCycleIcon } from './LoopCycleIcon';
-import { GoalPermissionPicker } from './LoopxGoal';
+import { GoalPermissionPicker, type GoalWorkspaceAccessOption } from './LoopxGoal';
 import { MemberModel, offeredAgents, imagesBlocked } from './Pickers';
 
 export function GoalChatCanvas({
@@ -32,19 +32,23 @@ export function GoalChatCanvas({
   onNeedModels,
   directoryError,
   ownerView = false,
+  readOnlySession = false,
+  onWorkdirAdded,
   onCreated,
   onClose,
 }: {
-  api: Pick<Api, 'thread'> & Partial<Pick<Api, 'host' | 'uploadVideo' | 'startTurn'>>;
+  api: Pick<Api, 'thread'> & Partial<Pick<Api, 'host' | 'uploadVideo' | 'startTurn' | 'addWorkdir' | 'demo'>>;
   modelsByAgent?: Record<string, ModelOption[]>;
   onNeedModels?: (agent: string, refresh?: boolean) => void;
   token?: string;
   goal: Pick<LoopxGoal, 'goalId' | 'title' | 'registeredAgents'>;
   directoryError?: GoalDirectoryError;
   ownerView?: boolean;
+  readOnlySession?: boolean;
   recent: Thread | null;
   agents: AgentInfo[];
   capabilities: GoalAgentCapability[];
+  onWorkdirAdded?: (config: WorkdirsConfig) => void;
   onCreated: (thread: Thread, joined: JoinGoalResult) => void;
   onClose: () => void;
 }) {
@@ -73,6 +77,34 @@ export function GoalChatCanvas({
   const { busy, receipt, open } = useGoalJoin(api, token, goalId, !!directoryError);
   const release = usePageDraft(false, busy);
   const [error, setError] = useState('');
+  const [allowingWorkspace, setAllowingWorkspace] = useState(false);
+  const [authorizeError, setAuthorizeError] = useState('');
+  const [authorizedWorkspace, setAuthorizedWorkspace] = useState<string>();
+  const allowingWorkspaceRef = useRef(false);
+  const mountedRef = useRef(true);
+  const allowGenRef = useRef(0);
+  const scope = useMemo(() => ({ api, token, goalId }), [api, token, goalId]);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      allowGenRef.current += 1;
+      allowingWorkspaceRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    allowGenRef.current += 1;
+    allowingWorkspaceRef.current = false;
+    setAllowingWorkspace(false);
+    setAuthorizeError('');
+    setAuthorizedWorkspace(undefined);
+    return () => {
+      allowGenRef.current += 1;
+      allowingWorkspaceRef.current = false;
+    };
+  }, [scope]);
   const [submitted, setSubmitted] = useState<{ label: string; capability?: GoalAgentCapability; managed?: boolean }>();
   const options = useGoalCapabilities(token, api.host ?? null, goalId);
   const localCapability = options.agents.find(cap => cap.agent === agent?.id && cap.available);
@@ -82,16 +114,45 @@ export function GoalChatCanvas({
     ? defaultGoalPermission(capability)
     : capability?.permissions.find(p => p.isDefault)?.id);
   const allowed = capability?.permissions.some(p => p.id === requested && p.available);
-  const workspace = receipt ? receipt.workspace : options.workspace ?? (recent?.loopx?.workspace || recent?.cwd);
+  const blockedWorkspace = !receipt && options.failed ? options.workspaceNotAllowed : undefined;
+  const canAuthorizeWorkspace = Boolean(blockedWorkspace && api.addWorkdir && !api.demo && !readOnlySession);
+  const workspace = receipt
+    ? receipt.workspace
+    : options.workspace ?? blockedWorkspace ?? authorizedWorkspace ?? (recent?.loopx?.workspace || recent?.cwd);
   const workspaceName = workspace ? workspace.split(/[\\/]/).filter(Boolean).at(-1) || workspace : '';
   const permission = receipt?.permission;
-  const canSubmit = !busy && !directoryError && (!!receipt || (!!agent && !options.failed && !options.pending
+  const canSubmit = !busy && !allowingWorkspace && !blockedWorkspace && !directoryError && (!!receipt || (!!agent && !options.failed && !options.pending
     && (!options.workspace || allowed)));
   const action = receipt
     ? busy ? 'loopx.newChat.opening' : 'loopx.newChat.retryOpen'
     : busy ? 'loopx.newChat.creating' : 'loopx.newChat.submit';
   const models = modelsByAgent?.[choice ?? ''] ?? [];
   const key = (api.host ? 'host:' + api.host + ':' : '') + 'new:goal:' + goalId;
+  const allowBlockedWorkspace = async (dir: string) => {
+    if (!api.addWorkdir || api.demo || readOnlySession || allowingWorkspaceRef.current) return;
+    const opScope = scopeRef.current;
+    const opGen = ++allowGenRef.current;
+    const isCurrent = () => mountedRef.current && allowGenRef.current === opGen && scopeRef.current === opScope;
+    allowingWorkspaceRef.current = true;
+    setAllowingWorkspace(true);
+    setAuthorizeError('');
+    try {
+      const next = await api.addWorkdir(dir);
+      if (!isCurrent()) return;
+      setAuthorizedWorkspace(dir);
+      onWorkdirAdded?.(next);
+      options.retry();
+    } catch (cause) {
+      if (isCurrent()) {
+        setAuthorizeError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      if (isCurrent()) {
+        allowingWorkspaceRef.current = false;
+        setAllowingWorkspace(false);
+      }
+    }
+  };
   const submit: React.ComponentProps<typeof Composer>['onSend'] = async (text, images, _mentions, videos = []) => {
     const media = images.length > 0 || videos.length > 0;
     if (!canSubmit) throw new SendCancelled();
@@ -155,7 +216,19 @@ export function GoalChatCanvas({
       throw cause;
     }
   };
-  const controls = !receipt && agent && !directoryError && !!capability && !!requested && (managedMode || Boolean(options.workspace));
+  const controls = !receipt && agent && !directoryError && !!capability && !!requested && !options.pending && (managedMode || Boolean(options.workspace));
+  const workspaceAccess: GoalWorkspaceAccessOption | undefined = !receipt && !directoryError
+    && (blockedWorkspace || (authorizedWorkspace && workspace === authorizedWorkspace))
+    ? {
+        path: blockedWorkspace ?? authorizedWorkspace!,
+        allowed: !blockedWorkspace,
+        busy: allowingWorkspace,
+        canAuthorize: canAuthorizeWorkspace,
+        error: authorizeError || undefined,
+        onAuthorize: () => (blockedWorkspace ? allowBlockedWorkspace(blockedWorkspace) : undefined),
+      }
+    : undefined;
+  const showPermissionPicker = Boolean(controls || workspaceAccess);
   const close = () => { if (!busy) onClose(); };
   const permissionLabel = (permission === 'read_only' || permission === 'workspace_auto' || permission === 'full_access')
     ? permissionCopy(permission, submitted?.capability).label
@@ -205,7 +278,7 @@ export function GoalChatCanvas({
       )}
       {!receipt && agent && !directoryError && <>
         {options.pending && <span className="bound-goal-status" role="status">{t('common.loading')}</span>}
-        {options.failed && <p className="goal-failure" role="alert">{t('loopx.goal.stateUnavailable')}{' '}
+        {options.failed && !blockedWorkspace && <p className="goal-failure" role="alert">{t('loopx.goal.stateUnavailable')}{' '}
           <button type="button" className="ghost" onClick={options.retry}>{t('common.retry')}</button>
         </p>}
         {options.workspace && !allowed && <p role="alert">{t(requested === 'read_only'
@@ -217,15 +290,16 @@ export function GoalChatCanvas({
       {error && <p className="goal-failure" role="alert">{error}</p>}
     </div>
     <Composer draftKey={key} running={false} allowEmptySend directAttach autoFocus
-      placeholder={t(managedMode ? 'loopx.newChat.managedPlaceholder' : 'loopx.newChat.promptPlaceholder')} sendLabel={() => t(action)}
+      placeholder={blockedWorkspace ? t('loopx.goal.workspaceUnauthorizedPlaceholder') : t(managedMode ? 'loopx.newChat.managedPlaceholder' : 'loopx.newChat.promptPlaceholder')} sendLabel={() => t(action)}
       disabled={busy} inputLocked={!!receipt} sendDisabled={!canSubmit} onEscape={close}
       onSend={submit} onStop={() => {}} onError={setError}
       header={null} note={null} restore={null}
-      left={controls && <GoalPermissionPicker
+      left={showPermissionPicker && <GoalPermissionPicker
         capability={capability}
-        value={requested}
+        value={requested ?? 'read_only'}
         onChange={setAccess}
         disabled={busy}
+        workspaceAccess={workspaceAccess}
         autoContinue={managedMode ? {
           checked: continueGoal,
           available: true,
