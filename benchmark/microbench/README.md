@@ -18,6 +18,29 @@ This suite measures whether control-plane efficiency optimizations preserve stri
 - **M5 Vision reentry (`--suite m5` / `--suite all`)** runs the same File-backed CLI sequence twice. A missing Vision requires a checkpoint. The scripted actor reads evidence, writes Vision and settles. Replay skips, three unchanged wakes stay quiet, then only the new Todo owner changes. Peer work must leave the agent asleep. Owned work must select the exact Todo without a hint, verify the fixture and settle one more time. This checks routing and durable effects. It cannot establish model judgment, crash recovery or backend parity.
 - **Excludes (Long-Horizon Container Benchmarks):** Multi-hour FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
 
+## Reuse a handover in a decision study
+
+A [SessionBench decision checkpoint](https://github.com/loopx-project/LoopX-SessionBench/blob/280c44ed0069c52bac655baeebd46030618ca4dc/docs/rfcs/one-decision-three-measurements.md)
+can supply two pre-cutoff histories that differ by one observation. The source
+owns the intervention and independent grader. Keep the correspondence between
+ordered fixture tools and source events outside the solver. Record any filtering
+or added labels. A synthetic handover does not preserve native session topology.
+
+For handover-only batches, call
+`run_workbench_retrieval_batch(tasks, read_handover_hits=True)`.
+For each primary search hit, `read_tool_indices` gives its zero-based position
+in that task's `prior_tools` only after a complete bound read matches the
+original output. A null entry supplies no evidence. Never fill it from the
+fixture. The harness reuses the first read. `hit_read_chars` counts each
+hit's slice text in UTF-16 units, including incomplete reads. Keep this
+diagnostic separate from the default Tier-0 budget and score.
+
+An external study can pass the observed outputs to each solver, retain the
+actual input digest and cost, then apply the source grader to that same
+submission. Compare actions, citations and verified changes separately. If
+the changed fact never reaches the solver, identical inputs measure repeatability
+only. Keep solver runs, private histories and scoring keys outside this checkout.
+
 ## Reading the results
 
 Check behavior first. A missed obligation or unexpected wake invalidates an efficiency claim.

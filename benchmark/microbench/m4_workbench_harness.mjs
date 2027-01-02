@@ -138,6 +138,7 @@ try {
     ensureThread(workerTid, `Worker ${t.task_id}`);
 
     let cutoffSeq = 0;
+    const toolByTurn = payload.readHandoverHits ? new Map() : null;
     const firstTurnId = `turn_${t.task_id}_0`;
     if (isWorkerDispatch) {
       seedDispatch(t.request_id, t.task_id, t.prior_ask, workerTid, t.goal_id, mainTid, firstTurnId);
@@ -148,6 +149,7 @@ try {
       for (const [idx, tool] of t.prior_tools.entries()) {
         const turnId = `turn_${t.task_id}_${idx}`;
         store.appendEvent(workerTid, turnId, 'turn.started', { text: idx === 0 ? t.prior_ask : `step ${idx}`, userOrigin: 'person' });
+        toolByTurn?.set(turnId, idx);
         appendTool(workerTid, turnId, tool);
         if (idx === t.prior_tools.length - 1) store.appendEvent(workerTid, turnId, 'message.delta', { text: t.prior_answer });
         cutoffSeq = store.appendEvent(workerTid, turnId, 'turn.done', { stopReason: 'end_turn' }).seq;
@@ -212,7 +214,11 @@ try {
     const sliceChars = (sl.context.slice?.entries ?? []).reduce((s, e) => s + (e.text ?? '').length, 0);
     const clampedChars = (slClamped.context.slice?.entries ?? []).reduce((s, e) => s + (e.text ?? '').length, 0);
     const timelineText = tlItems.map((i) => i.compact_summary ?? '').join('\n');
-    const combinedVisible = JSON.stringify([tl, srch, srchExit0, srchExit1, sl, slClamped, retries]);
+    // A search hit is not proof of a complete read. Return positions only,
+    // never the raw slices or a reconstruction of redacted tool output.
+    const reads = payload.readHandoverHits ? hits.map(({ event_ref }, i) => i === 0 ? sl :
+      call({ operation: 'read_slice', ...pinArgs, eventRef: event_ref, maxChars: 1400, offset: 0, execute: true })) : [];
+    const combinedVisible = JSON.stringify([tl, srch, srchExit0, srchExit1, sl, slClamped, retries, ...reads]);
     const searchAndTimelineVisible = [timelineText, ...hitSnippets].join('\n');
 
     taskResults.push({
@@ -222,6 +228,19 @@ try {
       has_verified_binding: isWorkerDispatch ? Boolean(binding.binding_ref && workBinding.session_generation) : Boolean(binding.session_ref),
       timeline_count: tlItems.length,
       hit_count: hits.length,
+      ...(payload.readHandoverHits ? {
+        hit_read_chars: reads.map(r => (r.context.slice?.entries ?? []).reduce((n, e) => n + e.text.length, 0)),
+        read_tool_indices: reads.map(({ receipt, context }, i) => {
+          const s = context.slice;
+          if (!loc.receipt.ok || !srch.receipt.ok || !receipt.ok || !s || s.truncated || !binding.session_ref || s.session_ref !== binding.session_ref ||
+              s.event_ref !== hits[i].event_ref || s.event_ref !== s.turn_id + ':turn') return null;
+          const index = toolByTurn.get(s.turn_id);
+          const tool = t.prior_tools[index];
+          if (!tool?.output || tool.is_tier3_dump) return null;
+          const entries = s.entries.filter(e => e.event_kind === 'tool_call' || e.event_kind === 'tool_error');
+          return entries.length === 1 && entries[0].text.split('\n').slice(1).join('\n') === tool.output ? index : null;
+        }),
+      } : {}),
       max_hit_chars: hitSnippets.reduce((m, s) => Math.max(m, s.length), 0),
       search_total_chars: hitSnippets.reduce((s, x) => s + x.length, 0),
       slice_chars: Math.max(sliceChars, clampedChars),

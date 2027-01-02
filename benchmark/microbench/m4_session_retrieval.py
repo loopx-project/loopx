@@ -439,8 +439,12 @@ def find_node24_binary() -> str:
     raise RuntimeError("Workbench retrieval requires Node with --experimental-transform-types; set LOOPX_NODE_BIN to a compatible Node 24 binary")
 
 
-def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str, Any]:
-    """Execute tasks and boundary checks against the real TypeScript Workbench retrieval engine."""
+def run_workbench_retrieval_batch(
+    tasks: Sequence[M4DecisionPoint], *, read_handover_hits: bool = False,
+) -> dict[str, Any]:
+    """Run Workbench retrieval. Optional handover reads expose positions and costs only."""
+    if read_handover_hits and any(t.scope_kind != "handover" for t in tasks):
+        raise ValueError("Only handover fixtures have one tool per turn")
     integrity = audit_m4_solver_view_integrity(tasks)
     if not integrity["passed"]:
         raise ValueError("M4 solver view failed integrity checks")
@@ -463,7 +467,11 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
     ]
     proc = subprocess.run(
         [node_bin, "--experimental-transform-types", "--no-warnings", str(harness_path)],
-        input=json.dumps({"daemonSrc": str(WORKBENCH_DAEMON_SRC), "tasks": serializable_tasks}),
+        input=json.dumps({
+            "daemonSrc": str(WORKBENCH_DAEMON_SRC),
+            "tasks": serializable_tasks,
+            "readHandoverHits": read_handover_hits,
+        }),
         check=False,
         capture_output=True,
         text=True,
@@ -480,6 +488,17 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
         raise ValueError("M4 missing or duplicate observation")
     for row in rows:
         task = expected[row["task_id"]]
+        if read_handover_hits:
+            sizes = row.get("hit_read_chars")
+            if not isinstance(sizes, list) or len(sizes) != row["hit_count"] or any(
+                type(n) is not int or not 0 <= n <= 1400 for n in sizes
+            ):
+                raise ValueError("Invalid M4 read costs")
+            indices = row.get("read_tool_indices")
+            if not isinstance(indices, list) or len(indices) != row["hit_count"] or any(
+                i is not None and (type(i) is not int or not 0 <= i < len(task.prior_tools)) for i in indices
+            ):
+                raise ValueError("Invalid M4 read observations")
         snippets = row.pop("snippets")
         if task.evidence_span is not None:
             # Both variants must retrieve something; query hits alone cannot pass.
