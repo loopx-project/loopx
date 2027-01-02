@@ -7,6 +7,8 @@ import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from .change_quality_regular_file_io import read_regular_text
+
 
 CHANGE_QUALITY_VALIDATION_PLAN_SCHEMA_VERSION = "change_quality_validation_plan_v0"
 
@@ -194,12 +196,12 @@ def _cargo_candidates(path: str, payload: dict[str, Any]) -> list[dict[str, Any]
 
 def _read_manifest(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
-        content = path.read_text(encoding="utf-8")
+        content = read_regular_text(path, reject_hardlinks=False)
         if path.name == "package.json":
             parsed = json.loads(content)
         else:
             parsed = tomllib.loads(content)
-    except (OSError, UnicodeError, json.JSONDecodeError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError):
         return None, "manifest_unreadable"
     if not isinstance(parsed, dict):
         return None, "manifest_root_not_object"

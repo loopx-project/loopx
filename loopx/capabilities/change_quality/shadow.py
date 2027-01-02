@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ...feedback import validate_public_safe_text
+from .change_quality_regular_file_io import read_regular_json
 from .result import (
     REVIEW_LENSES,
     SIMPLIFY_GUARDRAIL_LENS_IDS,
@@ -99,7 +100,7 @@ def _digest(value: Any) -> str:
 
 
 def load_change_quality_shadow_matrix(path: Path) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = read_regular_json(path, reject_hardlinks=False)
     if not isinstance(raw, Mapping):
         raise ValueError("shadow matrix root must be an object")
     if raw.get("schema_version") != CHANGE_QUALITY_SHADOW_MATRIX_SCHEMA_VERSION:
