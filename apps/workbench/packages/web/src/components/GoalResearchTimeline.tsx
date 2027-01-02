@@ -53,14 +53,16 @@ function formatElapsedOffset(offsetMs: number): string {
   return parts.join(' ') || t('loopx.research.timeline.offsetZero');
 }
 
-function formatSpanDuration(startMs: number, endMs: number): string {
+/** Rounded before picking the unit, so a carry never leaves "60s", "60m" or "48.0h". */
+export function formatSpanDuration(startMs: number, endMs: number): string {
   const diff = Math.max(0, endMs - startMs);
-  const hours = diff / 3_600_000;
-  if (hours >= 48) return `${(hours / 24).toFixed(1)}d`;
-  if (hours >= 1) return `${hours.toFixed(1)}h`;
-  const mins = diff / 60_000;
-  if (mins >= 1) return `${Math.round(mins)}m`;
-  return `${Math.round(diff / 1_000)}s`;
+  const secs = Math.round(diff / 1_000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.round(diff / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.round(diff / 360_000) / 10;
+  if (hours < 48) return `${hours.toFixed(1)}h`;
+  return `${(Math.round(diff / 8_640_000) / 10).toFixed(1)}d`;
 }
 
 function localizeFindingStatus(status: string): string {
