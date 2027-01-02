@@ -114,3 +114,30 @@ example : writebacks 0 [⟨false, false, false, 0, 1⟩, ⟨false, false, false,
     ⟨true, true, true, 1, 1⟩] = false := by decide
 
 end RolloutSync
+
+namespace NativeChildDelivery
+
+-- For one staged result, exact includes the Goal instance, Agent, Turn,
+-- operation, host observation, outcome and terminal event id.
+structure Report where
+  exactMatch : Bool
+  terminated : Bool
+
+def deliverable (rows : List Report) : Bool :=
+  rows.any fun row => row.exactMatch && row.terminated
+
+theorem committedWitness (rows : List Report) :
+    deliverable rows = true ↔ ∃ row ∈ rows, row.exactMatch = true ∧ row.terminated = true := by
+  simp [deliverable]
+
+-- The next writer may discard an unfinished suffix. Doing so must preserve
+-- both a prior delivery grant and a prior refusal.
+theorem discardTail (prefixRows : List Report) (matchesResult : Bool) :
+    deliverable (prefixRows ++ [⟨matchesResult, false⟩]) = deliverable prefixRows := by
+  simp [deliverable]
+
+-- A committed unrelated row and an exact unfinished row cannot be combined.
+example : deliverable [⟨false, true⟩, ⟨true, false⟩] = false := by decide
+example : deliverable [⟨true, true⟩, ⟨false, false⟩] = true := by decide
+
+end NativeChildDelivery

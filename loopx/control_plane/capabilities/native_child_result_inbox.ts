@@ -12,7 +12,7 @@ import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {atomicWriteJson, atomicWriteText, withFileMutationLock} from "../effect_runtime_io.ts";
-import {readGoalRolloutEventSnapshot} from "../rollout_receipt_log.ts";
+import {committedGoalRolloutEvents, readGoalRolloutEventSnapshot} from "../rollout_receipt_log.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 
 export const NATIVE_CHILD_RESULT_ENTRY_SCHEMA = "native_child_result_entry_v0";
@@ -144,7 +144,7 @@ async function readContent(path: string): Promise<string> {
 async function committedResults(source: ReturnType<typeof scope>): Promise<Set<string>> {
   const snapshot = await readGoalRolloutEventSnapshot(source.runtime, source.goalId);
   const commits = new Set<string>();
-  for (const event of snapshot?.events ?? []) {
+  for (const event of committedGoalRolloutEvents(snapshot)) {
     const details = jsonObject(event.details);
     if (event.event_kind === "native_child_result" && event.goal_id === source.goalId
         && event.agent_id === source.agentId && canonical(event.goal_ref ?? null) === canonical(source.goalRef)

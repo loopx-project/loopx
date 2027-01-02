@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {appendFile, mkdir, readFile, rm, writeFile} from "node:fs/promises";
+import {appendFile, mkdir, readdir, readFile, rm, writeFile} from "node:fs/promises";
 import {mkdtempSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {dirname, join} from "node:path";
@@ -30,12 +31,15 @@ function fixture(t: test.TestContext) {
   const log = goalRolloutEventLogPath(runtime_root, base.goal_id);
   const terminalId = (input: JsonObject) => createHash("sha256")
     .update(JSON.stringify([input.turn_instance_id, input.operation_id, input.outcome])).digest("hex").slice(0, 16);
+  const report = (input: JsonObject, eventId = terminalId(input)) => ({
+    schema_version: ROLLOUT_EVENT_SCHEMA_VERSION,
+    ...base, event_id: eventId, event_kind: "native_child_result",
+    run_id: input.turn_instance_id, case_id: input.operation_id, status: input.outcome,
+    details: {outcome: input.outcome, observation_source: "host_observed"},
+  });
   const commit = async (input: JsonObject, eventId = terminalId(input)) => {
     await mkdir(dirname(log), {recursive: true});
-    await appendFile(log, JSON.stringify({schema_version: ROLLOUT_EVENT_SCHEMA_VERSION,
-      ...base, event_id: eventId, event_kind: "native_child_result",
-      run_id: input.turn_instance_id, case_id: input.operation_id, status: input.outcome,
-      details: {outcome: input.outcome, observation_source: "host_observed"}}) + "\n");
+    await appendFile(log, JSON.stringify(report(input, eventId)) + "\n");
   };
   const stage = (input: JsonObject) => call("ingest", {...input, terminal_event_id: terminalId(input)});
   const ingest = async (input: JsonObject) => {
@@ -43,7 +47,7 @@ function fixture(t: test.TestContext) {
     await commit(input);
     return row;
   };
-  return {runtime_root, call, inbox, stage, commit, ingest};
+  return {runtime_root, call, inbox, stage, commit, ingest, log, report};
 }
 
 test("a completed host result survives replay and enters the next Turn unread", async t => {
@@ -153,6 +157,66 @@ test("only the exact committed host receipt makes staged content deliverable", a
   const [result] = (await f.call("list")).items as JsonObject[];
   assert.equal(result.result_id, staged.result_id);
   assert.equal(result.text, input.text);
+});
+
+test("native child delivery waits for the exact report's committing newline", async t => {
+  const f = fixture(t), input = {turn_instance_id: "turn-1", operation_id: "target",
+    outcome: "completed", text: "Staged result", observed_at: at};
+  const other = {...input, operation_id: "prior", text: "Prior result"};
+  const prior = await f.ingest(other);
+  const staged = await f.stage(input);
+  const prefix = JSON.stringify(f.report(other)) + "\n";
+  const tail = JSON.stringify(f.report(input));
+  await appendFile(f.log, tail);
+
+  const root = join(f.runtime_root, ".local", "native-child-result-inbox");
+  const [scope] = await readdir(root);
+  const path = join(root, scope, `${staged.result_id}.json`);
+  const checks: string[] = [];
+  const observations = [];
+  for (const terminated of [false, true]) {
+    // Pause and resume the same append, changing only the final byte.
+    if (terminated) await appendFile(f.log, "\n");
+    const turn = (await f.inbox("turn_start")).result as JsonObject;
+    const page = turn.native_child_results as JsonObject, items = page.items as JsonObject[];
+    assert.ok(items.some(row => row.result_id === prior.result_id && row.text === other.text));
+    const target = items.find(row => row.result_id === staged.result_id);
+    if (target) assert.equal(target.text, input.text);
+    const visible = target !== undefined;
+    const marked = await f.call("mark_delivered", {result_ids: [staged.result_id], observed_at: at})
+      .then(reply => {
+        assert.equal(reply.delivered_count, 1);
+        return true;
+      }, error => {
+        assert.match(error.message, /requires a committed host report/);
+        return false;
+      });
+    const stored = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(stored.result_id, staged.result_id);
+    assert.equal(stored.turn_instance_id, input.turn_instance_id);
+    assert.equal(stored.operation_id, input.operation_id);
+    assert.equal(stored.terminal_event_id, f.report(input).event_id);
+    const raw = await readFile(f.log, "utf8");
+    assert.equal(raw, prefix + tail + (terminated ? "\n" : ""));
+    const rows = `[⟨false, true⟩, ⟨true, ${raw.endsWith("\n")}⟩]`;
+    for (const observed of [visible, marked, stored.delivery !== null]) {
+      checks.push(`example : deliverable ${rows} = ${observed} := by decide`);
+    }
+    observations.push({visible, marked, delivery: stored.delivery, unavailable: page.unavailable_count});
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/RolloutDurability.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: [model, "open NativeChildDelivery", ...checks].join("\n"),
+      stdio: ["pipe", "inherit", "inherit"], timeout: 60000,
+    });
+  }
+  assert.deepEqual(observations, [
+    {visible: false, marked: false, delivery: null, unavailable: 1},
+    {visible: true, marked: true, delivery: {
+      first_delivered_at: at, last_delivered_at: at, delivery_count: 1,
+    }, unavailable: 0},
+  ]);
 });
 
 test("manager Inbox can continue across a bounded page of acknowledged results", async t => {
