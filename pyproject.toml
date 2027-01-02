@@ -100,6 +100,9 @@ test = [
   "pytest-split>=0.11,<0.12",
   "ruff>=0.12,<0.16",
   "mypy>=1.18,<2",
+  # Keep stubs parseable by the Python 3.11 mypy target on newer hosts.
+  # rpds-py 2026.12.2 uses Python 3.12 type parameter syntax.
+  "rpds-py<=2026.9.1; python_version >= '3.12'",
 ]
 
 [project.scripts]
