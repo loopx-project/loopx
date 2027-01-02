@@ -224,6 +224,15 @@ def test_normal_writer_cannot_reintroduce_retired_pause_metadata(tmp_path, field
     assert path.read_bytes() == before
 
 
+def _assert_upgrade_rejected(source, shared, error):
+    before = {path: path.read_bytes() for path in (source, shared)}
+    for execute in (False, True):
+        with pytest.raises(RuntimeError, match=error):
+            upgrade_goal_activation_registries([shared, source], execute=execute)
+        assert {path: path.read_bytes() for path in before} == before
+        assert not (source.parent / "backups").exists()
+
+
 @pytest.mark.parametrize("identity", [
     {"goal_instance_id": None}, {"goal_instance_id": ""}, {"goal_instance_id": 1},
     {"lifetime": None}, {"lifetime": True}, {"lifetime": -1}, {"lifetime": 2**53},
@@ -233,12 +242,7 @@ def test_upgrade_rejects_invalid_provenance_before_propagating_pause(tmp_path, i
     source.write_text(json.dumps({"goals": [{"id": "same", "status": "active"}]}))
     shared.write_text(json.dumps({"goals": [{"id": "same", "status": "paused",
                                              "source_registry": str(source), **identity}]}))
-    before = {path: path.read_bytes() for path in (source, shared)}
-    for execute in (False, True):
-        with pytest.raises(RuntimeError, match="invalid Goal (instance|lifetime)"):
-            upgrade_goal_activation_registries([shared, source], execute=execute)
-        assert {path: path.read_bytes() for path in before} == before
-        assert not (tmp_path / "backups").exists()
+    _assert_upgrade_rejected(source, shared, "invalid Goal (instance|lifetime)")
 
 
 @pytest.mark.parametrize("source_lifetime", [0, 1])
@@ -270,7 +274,40 @@ def test_partial_lifetime_cannot_discard_a_pause(tmp_path, stamped):
         if path == (source if stamped == "source" else shared):
             goal["lifetime"] = 0
         path.write_text(json.dumps({"goals": [goal]}))
-    before = {path: path.read_bytes() for path in (source, shared)}
-    with pytest.raises(RuntimeError, match="incomplete Goal lifetime"):
-        upgrade_goal_activation_registries([source, shared], execute=True)
-    assert {path: path.read_bytes() for path in before} == before
+    _assert_upgrade_rejected(source, shared, "incomplete Goal lifetime")
+
+
+@pytest.mark.parametrize("case", ["source", "shared", "duplicate"])
+def test_upgrade_rejects_ambiguous_source_before_backup(tmp_path, case):
+    source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
+    goal = {"id": "same", "status": "active", "goal_instance_id": "original", "lifetime": 0}
+    projection = {**goal, "source_registry": str(source), "status": "paused"}
+    goals = [goal]
+    if case == "duplicate":
+        goals.append({**goal, "goal_instance_id": "other"})
+        error = "ambiguous source Goal"
+    else:
+        (goal if case == "source" else projection).pop("goal_instance_id")
+        error = "incomplete Goal instance"
+    source.write_text(json.dumps({"goals": goals}))
+    shared.write_text(json.dumps({"goals": [projection]}))
+    _assert_upgrade_rejected(source, shared, error)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_upgrade_unstamped_source_with_stamped_projection(tmp_path, legacy):
+    source, shared = tmp_path / "registry.json", tmp_path / "registry.global.json"
+    goal = {"id": "same", "status": "active", "activation_state": "active"}
+    projection = {"id": "same", "source_registry": str(source), "status": "paused" if legacy else "active",
+                  "provenance": {"goal_instance_id": "ginst_" + "a" * 32, "lifetime": 0},
+                  "activation": {"schema_version": "loopx_goal_activation_v1", "state": "stopped"}}
+    source.write_text(json.dumps({"goals": [goal]}))
+    shared.write_text(json.dumps({"goals": [projection]}))
+    if legacy:
+        _assert_upgrade_rejected(source, shared, "incomplete Goal instance")
+        return
+    before = shared.read_bytes()
+    upgrade_goal_activation_registries([shared, source], execute=True)
+    upgraded = load_registry(source)["goals"][0]
+    assert "activation_state" not in upgraded and upgraded["activation"]["state"] == "active"
+    assert shared.read_bytes() == before
