@@ -961,6 +961,8 @@ def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Pat
         with pytest.raises(RuntimeError, match="@botiverse/oar"):
             main([*args, *options])
         assert not list(out.glob("pytest-shard-*"))
+        # Only a new preflight supersedes the earlier diagnostic.
+        assert (out / "preflight-summary.json").exists() == ("--preflight-since" not in options)
         installed.write_text('{"version":"1.2.2"}')
     installed.write_text('{"version":"1.2.3"}')
     assert main(args) == 0
@@ -968,6 +970,9 @@ def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Pat
     with pytest.raises(RuntimeError, match="@botiverse/oar"):
         main(args)
     assert not (out / "receipt-pytest.json").exists()
+    assert not (out / "pytest-shards-process-summary.json").exists()
+    assert not (out / "pytest-summary.json").exists()
+    assert (out / "pytest-shard-1-process-summary.json").is_file()
 
 
 def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
@@ -990,12 +995,21 @@ def test_release_repairs_run_changed_tests_until_freeze_then_resume_exact_work(
         assert not list(out.glob("pytest-shard-*"))
         assert not list(out.glob("receipt-*"))
 
+    assert (out / "preflight.log").is_file() and (out / "preflight.xml").is_file()
     # Even a green empty selection cannot qualify the candidate.
     assert main([*args, "--preflight-since", "HEAD"]) == 0
+    assert not (out / "preflight.log").exists()
+    assert not (out / "preflight.xml").exists()
     assert not list(out.glob("receipt-*"))
     assert main([*args, "--preflight-since", "HEAD", "--finalize"]) == 0
     assert json.loads((out / "receipt-pytest.json").read_bytes())["summary"]["passed_count"] == 3
     shards = out / "pytest-shards-process-summary.json"
+    aggregates = [out / "receipt-pytest.json", shards, out / "pytest-summary.json"]
+    previous = [path.read_bytes() for path in aggregates]
+    assert main([*args, "--preflight-since", "HEAD", "--only-preflight"]) == 0
+    assert [path.read_bytes() for path in aggregates] == previous
+    assert main([*args, "--preflight-since", "HEAD"]) == 0
+    assert not any(path.exists() for path in aggregates)
     for options, reused in (([], True), (["--no-resume"], False)):
         assert main([*args, *options]) == 0
         assert json.loads(shards.read_bytes())["shards"][0]["resumed"] is reused
@@ -1099,6 +1113,23 @@ def test_release_cannot_drop_a_collected_failure_before_splitting(
         assert "partition" in capsys.readouterr().err
         receipt = json.loads((out / "receipt-pytest.json").read_text())
         assert receipt["status"] == "failed" and receipt["summary"]["passed_count"] == 1
+
+
+def test_preflight_rechecks_candidate_before_publishing_success(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_ok(): pass\n"})
+    (repo / "tests/test_sample.py").write_text(
+        "from pathlib import Path\n"
+        "def test_ok(): Path('dirty.txt').touch()\n", encoding="utf-8"
+    )
+    _git(repo, "commit", "-am", "change")
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="clean candidate"):
+        main(["--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^"])
+    assert (out / "preflight.xml").is_file()
+    assert not (out / "preflight-summary.json").exists()
+    assert not (out / "receipt-pytest.json").exists()
 
 
 @pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
