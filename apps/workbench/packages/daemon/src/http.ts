@@ -54,6 +54,8 @@ import type { ProductLoopsService } from './product-loops.js';
 import type { SurfaceListener } from './a2ui-goal-surface.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
+import { SESSION_SOURCE_CLASSES, WORKER_SESSION_PROVIDER_ID } from './worker-session-retrieval.js';
+import { evaluateRsiSevenDayReflect, parseRsiUnitScopeId, runManualScopedRsiMiner } from './rsi-friction-miner.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
@@ -663,6 +665,82 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
     // when LoopX Core is stopped. Unknown actions fail closed here and never become Core writes.
+    if (path === '/api/loopx/rsi-mine' || path === '/api/loopx/rsi-reflect') {
+      if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+      if (!trusted && !authCtx.isPermanentToken) throw new HttpError(403, 'Owner access required');
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid request body');
+      if (path === '/api/loopx/rsi-reflect') {
+        const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+        const validBase = (w: unknown): boolean => {
+          const r = w as Record<string, unknown>;
+          return Boolean(w && typeof w === 'object' && !Array.isArray(w) && typeof r.window_id === 'string' &&
+            isNonNegInt(r.human_turns) && isNonNegInt(r.compensatory_turns) && r.compensatory_turns <= r.human_turns &&
+            (r.window_days === undefined || (isNonNegInt(r.window_days) && r.window_days > 0)));
+        };
+        const validSample = (w: unknown): boolean => {
+          const r = w as Record<string, unknown>;
+          return validBase(w) &&
+            ['adopted_count', 'dismissed_count', 'deferred_count', 'open_count', 'subtractive_adopted_count', 'seven_day_recurrence_count'].every(k => isNonNegInt(r[k])) &&
+            (r.subtractive_adopted_count as number) <= (r.adopted_count as number);
+        };
+        if (
+          typeof body.goal_id !== 'string' || !body.goal_id.trim() ||
+          !validBase(body.baseline) || !validSample(body.current) ||
+          (body.prior_week !== undefined && body.prior_week !== null && !validSample(body.prior_week))
+        ) {
+          throw new HttpError(400, 'goal_id and valid integer baseline/current window counts are required');
+        }
+        return sendJson(res, 200, evaluateRsiSevenDayReflect({
+          goal_id: body.goal_id.trim(),
+          baseline: body.baseline,
+          current: body.current,
+          ...(body.prior_week ? { prior_week: body.prior_week } : {}),
+        }));
+      }
+      if (!deps.stewardLedger) throw new HttpError(503, 'steward session retrieval unavailable');
+      if (body.budget !== undefined && (typeof body.budget !== 'object' || body.budget === null || Array.isArray(body.budget))) {
+        throw new HttpError(400, 'budget must be a JSON object of positive integers');
+      }
+      if (body.work_unit_kind !== undefined && body.work_unit_kind !== 'todo' && body.work_unit_kind !== 'request') {
+        throw new HttpError(400, 'work_unit_kind must be todo or request');
+      }
+      if (body.allowlisted_providers !== undefined && (!Array.isArray(body.allowlisted_providers) || body.allowlisted_providers.length === 0 ||
+          body.allowlisted_providers.some((p: unknown) => typeof p !== 'string' || !p.trim()))) {
+        throw new HttpError(400, 'allowlisted_providers must be a non-empty array of strings');
+      }
+      if (body.allowlisted_source_classes !== undefined && (!Array.isArray(body.allowlisted_source_classes) || body.allowlisted_source_classes.length === 0 ||
+          body.allowlisted_source_classes.some((s: unknown) => typeof s !== 'string' || !(SESSION_SOURCE_CLASSES as readonly string[]).includes(s)))) {
+        throw new HttpError(400, 'allowlisted_source_classes must be a non-empty array of session source classes');
+      }
+      let unitScopeId = '';
+      let parentThreadId: string | undefined;
+      if (body.unit_scope_id !== undefined) {
+        const rawScope = typeof body.unit_scope_id === 'string' ? body.unit_scope_id.trim() : '';
+        const parsedScope = parseRsiUnitScopeId(rawScope);
+        if (!parsedScope) throw new HttpError(400, 'unit_scope_id must be goal:<goalId> or goal:<goalId>:<threadId>');
+        unitScopeId = rawScope;
+        parentThreadId = parsedScope.threadId;
+      }
+      const hubOptIn = manager.rsiFrictionMinerEnabled();
+      const result = runManualScopedRsiMiner({
+        optIn: hubOptIn && body.opt_in === true,
+        binding: {
+          caller_agent_id: typeof body.caller_agent_id === 'string' ? body.caller_agent_id : 'steward-supervisor',
+          goal_id: typeof body.goal_id === 'string' ? body.goal_id : '',
+          unit_scope_id: unitScopeId,
+          work_unit_id: typeof body.work_unit_id === 'string' ? body.work_unit_id : '',
+          work_unit_kind: body.work_unit_kind ?? 'todo',
+          allowlisted_providers: body.allowlisted_providers ? body.allowlisted_providers.map((p: string) => p.trim()) : [WORKER_SESSION_PROVIDER_ID],
+          ...(body.allowlisted_source_classes ? { allowlisted_source_classes: body.allowlisted_source_classes } : {}),
+        },
+        observedWindow: typeof body.observed_window === 'string' ? body.observed_window : 'manual_7d_window',
+        retrieve: (params) => deps.stewardLedger!.retrieveSession({ role: 'supervisor' }, parentThreadId ? { ...params, parentThreadId } : params),
+        ...(body.budget && typeof body.budget === 'object' ? { budget: body.budget } : {}),
+      });
+      return sendJson(res, result.ok ? 200 : result.status === 'budget_exceeded' ? 429 : 403, result);
+    }
+
     if (await stitchLoopRouter(req, res, url, method)) return;
 
     // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
