@@ -93,10 +93,22 @@ def test_real_capture_cli_returns_the_same_wire_through_the_helper(tmp_path, mon
     direct = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
         "--runtime-root", str(runtime), "--format", "json", *arguments],
         cwd=tmp_path, capture_output=True, text=True, check=False)
+    # A different installation can return valid JSON for the wrong CLI.
+    shadow = tmp_path / "loopx"
+    shadow.mkdir()
+    (shadow / "__init__.py").touch()
+    (shadow / "cli.py").write_text("""print('{"wrong_source": true}')""", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
     status, observed = canary_harness.run_json_cli_result(*arguments,
         registry_path=registry, runtime_root=runtime, cwd=tmp_path)
     assert status == direct.returncode == (0 if valid_digest else 1)
     assert observed == json.loads(direct.stdout)
+    if valid_digest:
+        monkeypatch.delenv("PYTHONSAFEPATH")
+        assert canary_harness.run_json_cli(*arguments, registry_path=registry, runtime_root=runtime,
+            cwd=tmp_path, include_returncode=False) == observed
+    assert os.environ["PYTHONPATH"] == str(tmp_path)
     assert capture.read_bytes() == raw
     assert not registry.exists() and not runtime.exists()
 
