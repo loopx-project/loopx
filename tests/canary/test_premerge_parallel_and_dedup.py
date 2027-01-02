@@ -740,6 +740,51 @@ def test_full_public_preserves_smoke_assertions_under_ambient_optimization(
     assert "AssertionError: missing receipt" in check["stderr_tail"]
 
 
+def test_single_worker_records_the_serial_reason_on_a_failed_timing_check(tmp_path: Path) -> None:
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    script = examples / "status-quota-perf-budget-smoke.py"
+    script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+    result = build_canary_smoke_suite_run(
+        suite="full-public", repo_root=tmp_path, parallel_jobs=4, fail_fast=True,
+    )
+    assert result["effective_parallel_jobs"] == result["serial_check_count"] == 1
+    check, = result["selected_checks"]
+    assert check["status"] == "failed"
+    assert check["serial_execution_required"] is True
+    assert "latency" in check["serial_execution_reason"]
+
+
+def test_parallel_check_cannot_change_to_a_timing_script_after_selection(tmp_path: Path) -> None:
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "other-smoke.py").write_text("", encoding="utf-8")
+    target = examples / "plain.py"
+    target.write_text("", encoding="utf-8")
+    timed = examples / "status-quota-perf-budget-smoke.py"
+    timed.write_text("from pathlib import Path\nPath('unexpected').touch()\n", encoding="utf-8")
+    alias = examples / "alias-smoke.py"
+    try:
+        alias.symlink_to(target.name)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    def retarget(event: dict[str, Any]) -> None:
+        if event["event"] == "check_started" and event["check_index"] == 1:
+            alias.unlink()
+            alias.symlink_to(timed.name)
+
+    result = build_canary_smoke_suite_run(
+        suite="full-public", repo_root=tmp_path, parallel_jobs=2,
+        scripts=[alias.name, "other-smoke.py"], progress_callback=retarget,
+    )
+    assert result["effective_parallel_jobs"] == 2
+    assert not (tmp_path / "unexpected").exists()
+    assert result["ok"] is False and result["failure_count"] == 1
+    changed, other = result["selected_checks"]
+    assert changed["ok"] is False and other["status"] == "passed"
+
+
 def test_full_public_isolates_timed_checks_and_keeps_receipts_in_inventory_order(tmp_path: Path) -> None:
     timed = {
         "benchmark-dual-model-microbench-smoke.py",
