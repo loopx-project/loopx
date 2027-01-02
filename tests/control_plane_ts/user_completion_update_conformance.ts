@@ -73,7 +73,7 @@ export function registerUserCompletionUpdateConformance(provider: string, factor
         completion: {...request.completion, validation_receipt: receipt}})).reason_code, "completion_validation_source_required");
       assert.equal((await executeCoordinationTodoUpdate(store, {...resume,
         completion: {...resume.completion, validation_receipt: {...receipt, passed: false, exit_code: 1}}})).reason_code, "validation_failed");
-      assert.equal((await executeCoordinationTodoUpdate(store, {...resume, now: new Date("2028-01-01T00:00:00Z")})).reason_code,
+      assert.equal((await executeCoordinationTodoUpdate(store, {...resume, now: new Date("2099-01-01T00:00:00Z")})).reason_code,
         "handoff_mode_requires_lease");
       assert.deepEqual(await loaded(store), before);
       // Another real provider instance changes an unrelated record while the host validates.

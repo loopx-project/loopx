@@ -71,7 +71,7 @@ export function registerClaimTransferConformance(provider: string, factory: Auth
         expected_version: 4, new_owner: "agent-a", new_idempotency_key: "lifecycle-return"});
       assert.equal(back.status, "applied");
       const final = await loaded(store);
-      const replay = await execute(contender, {...request, registered_agents: [], now: new Date("2030-01-01Z")});
+      const replay = await execute(contender, {...request, registered_agents: [], now: new Date("2099-01-01Z")});
       assert.equal(replay.status, "replayed");
       assert.equal(replay.changed, false);
       assert.equal(replay.claimed_by, "agent-b");
@@ -116,7 +116,7 @@ export function registerClaimTransferConformance(provider: string, factory: Auth
       [{idempotency_key: "wrong-key"}, "lease_cas_mismatch"],
       [{new_idempotency_key: "lifecycle-a"}, "idempotency_key_reuse"],
       [{new_owner: "unknown"}, "actor_not_registered"],
-      [{now: new Date("2028-01-01Z")}, "lease_not_active"],
+      [{now: new Date("2099-01-01Z")}, "lease_not_active"],
       [{operation: "renew"}, "invalid_canonical_lifecycle_request"],
     ] as const) {
       assert.equal((await execute(store, {...request, ...patch})).reason_code, code);

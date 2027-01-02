@@ -66,7 +66,7 @@ export function registerLeaseLifecycleConformance(provider: string, factory: Aut
         (seed.leases as JsonObject[]).filter(l => l.todo_id !== request.todo_id));
       for (const [command, result] of [[request, first], [renew, second], [release, third]] as const) {
         const replay = await execute(contender, {...command, required_handoff_mode: "hard_lease",
-          now: new Date("2030-01-01Z"), registered_agents: []});
+          now: new Date("2099-01-01Z"), registered_agents: []});
         assert.equal(replay.status, "replayed"); assert.equal(replay.changed, false);
         assert.deepEqual(replay.original_receipt, result.original_receipt);
         assert.deepEqual(replay.lease, result.lease);
@@ -85,7 +85,7 @@ export function registerLeaseLifecycleConformance(provider: string, factory: Aut
       [{...request, new_owner: "unknown"}, "owner_not_registered"],
       [{...request, new_idempotency_key: request.idempotency_key}, "idempotency_key_reuse"],
       [{...request, expected_version: 0}, "version_mismatch"],
-      [{...request, now: new Date("2028-01-01Z")}, "lease_not_active"],
+      [{...request, now: new Date("2099-01-01Z")}, "lease_not_active"],
     ] as const) {
       assert.equal((await execute(store, command)).reason_code, code);
       assert.deepEqual(await loaded(store), initial);
