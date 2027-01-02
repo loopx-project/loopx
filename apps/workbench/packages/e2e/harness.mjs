@@ -313,13 +313,14 @@ export async function openCollaboration(page) {
   await page.getByRole('menu', { name: '协作', exact: true }).waitFor();
 }
 
-/** Starts a new ordinary conversation via the sidebar's unified top-bar "新建" entry (direct or menu). */
+/** Starts a new ordinary conversation via the Chat tab's direct "新建对话" button. */
 export async function startNewThread(page) {
-  const btn = page.locator('.sidebar').getByRole('button', { name: '新建', exact: true });
-  await btn.click();
-  if ((await btn.getAttribute('aria-haspopup')) === 'menu') {
-    await page.getByRole('menuitem', { name: '新对话', exact: true }).click();
+  const sidebar = page.locator('.sidebar');
+  const chatTab = sidebar.getByTestId('sidebar-seg-chat');
+  if ((await chatTab.getAttribute('aria-pressed')) !== 'true') {
+    await chatTab.click();
   }
+  await sidebar.getByRole('button', { name: '新建对话', exact: true }).click();
 }
 
 /** Register a node and connect its real relay client to this test hub. */

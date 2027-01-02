@@ -399,10 +399,10 @@ async function snap(name, targetPage = page) {
   await targetPage.screenshot({ path: join(shotDir, `${name}.png`), fullPage: false });
 }
 
-async function pickFromNewMenu(targetPage, sidebar, label) {
-  await sidebar.getByRole('button', { name: '新建', exact: true }).click();
-  await targetPage.getByRole('menuitem', { name: label, exact: true }).waitFor({ timeout: 5_000 });
-  await targetPage.getByRole('menuitem', { name: label, exact: true }).click();
+async function pickTabNewButton(sidebar, kind, label) {
+  const tab = sidebar.getByTestId(kind === 'main' ? 'sidebar-seg-loop' : 'sidebar-seg-chat');
+  if ((await tab.getAttribute('aria-pressed')) !== 'true') await tab.click();
+  await sidebar.getByRole('button', { name: label, exact: true }).click();
 }
 
 
@@ -480,14 +480,8 @@ function observeRecoveryWrites(p, paths) {
 test('loop creation keeps the draft on a Core outage and never creates an ordinary conversation', async () => {
   await openUi(page, daemon);
   const sidebar = page.locator('.sidebar');
-  const newButton = sidebar.getByRole('button', {name: '新建', exact: true});
-  await newButton.click();
-  await page.getByRole('menuitem', {name: '新 loop', exact: true}).waitFor();
-  await page.keyboard.press('ArrowDown');
-  assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), '新对话');
-  await page.keyboard.press('Escape');
-  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '新建');
-  await pickFromNewMenu(page, sidebar, '新 loop');
+  assert.equal(await sidebar.getByTestId('sidebar-new-btn').count(), 0);
+  await pickTabNewButton(sidebar, 'main', '新建loop');
   fakeCore.state.simulateDown = true;
   try {
     await send(page, 'Core 离线防降级校验');
@@ -505,7 +499,7 @@ test('loop creation keeps the draft on a Core outage and never creates an ordina
   await page.locator('.topbar-title').filter({hasText: '支付风控校验'}).waitFor({timeout: 15_000});
   assert.equal(fakeCore.state.goals.size, 1);
   assert.equal(await page.locator('.goal-confirm, .main-dock-goal-tag').count(), 0);
-  await pickFromNewMenu(page, sidebar, '新对话');
+  await pickTabNewButton(sidebar, 'ordinary', '新建对话');
   await page.locator('.topbar-title').filter({hasText: '支付风控校验'}).waitFor({state: 'hidden'});
   await send(page, '普通会话兼容验证');
   await page.getByText('已收到：普通会话兼容验证').waitFor({timeout: 15_000});

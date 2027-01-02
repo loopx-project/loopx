@@ -43,8 +43,11 @@ test("every file, path and address a message names can be clicked, in an answer 
         const errors = []; page.on('pageerror', error => errors.push(error.message));
         await openUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
-        await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
-        await page.getByRole('menuitem', { name: '新对话', exact: true }).click();
+        const sidebar = page.locator('.sidebar');
+        if ((await sidebar.getByTestId('sidebar-seg-chat').getAttribute('aria-pressed')) !== 'true') {
+          await sidebar.getByTestId('sidebar-seg-chat').click();
+        }
+        await sidebar.getByRole('button', { name: '新建对话', exact: true }).click();
         const box = page.locator('.composer textarea');
         const bubble = () => page.locator('.row.user').last().locator('.bubble');
         const answer = () => page.locator('.row.assistant').last();

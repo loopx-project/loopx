@@ -97,7 +97,7 @@ test('the list has Chat, Loop and steward navigation, and search behind a button
   assert.equal(await list.getByTestId('sidebar-seg-steward').getAttribute('aria-pressed'), 'true');
   await list.getByTestId('sidebar-seg-chat').tap();
   await page.locator('.steward-page').waitFor({ state: 'detached' });
-  for (const name of ['新建', '搜索对话', '配置']) {
+  for (const name of ['新建对话', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   // What is not an everyday thing sits behind the settings button: the archive and signing out.

@@ -166,7 +166,7 @@ test('the settings button holds what is not an everyday thing, and signing out a
   for (const id of ['sidebar-seg-chat', 'sidebar-seg-loop', 'sidebar-seg-steward']) {
     assert.equal(await list.getByTestId(id).isVisible(), true, id);
   }
-  for (const name of ['新建', '搜索对话', '配置']) {
+  for (const name of ['新建loop', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   assert.equal(await list.getByRole('button', { name: '已归档', exact: true }).count(), 0);
