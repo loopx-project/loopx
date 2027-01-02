@@ -312,12 +312,17 @@ def _domain_profile_with_checks(
     *,
     include_deep_checks: bool,
     max_checks: int,
+    only_commands: set[str] | None,
 ) -> dict[str, object]:
     raw_checks = mapping_list(profile, "checks")
     checks = [
         dict(check)
         for check in raw_checks
-        if include_deep_checks or check.get("tier") != "deep"
+        if (include_deep_checks or check.get("tier") != "deep")
+        and (
+            only_commands is None
+            or (check.get("tier") == "default" and check.get("command") in only_commands)
+        )
     ]
     copied = dict(profile)
     copied["checks"] = checks[: max(1, max_checks)]
@@ -335,12 +340,15 @@ def flatten_catalog_canary_checks(
 
     checks: list[dict[str, object]] = []
     seen: set[str] = set()
+    # Preserve the existing prefix for callers with a global check limit.
+    domains = mapping_list(plan, "domain_profiles")
     sources = (
-        ("domain_profile", "domain_profiles", "checks", "title"),
-        ("catalog_family", "profiles", "candidate_checks", "family"),
+        ("domain_profile", [p for p in domains if not p.get("changed_script_only")], "checks", "title"),
+        ("catalog_family", mapping_list(plan, "profiles"), "candidate_checks", "family"),
+        ("domain_profile", [p for p in domains if p.get("changed_script_only")], "checks", "title"),
     )
-    for source_name, profiles_key, checks_key, title_key in sources:
-        for profile in mapping_list(plan, profiles_key):
+    for source_name, profiles, checks_key, title_key in sources:
+        for profile in profiles:
             for check in mapping_list(profile, checks_key):
                 command = str(check.get("command") or "")
                 if not command or command in seen:
@@ -408,6 +416,7 @@ def _select_domain_profiles(
     requested_domain_profiles: set[str],
     include_deep_checks: bool,
     max_profile_checks: int,
+    changed_smokes: set[str],
 ) -> list[dict[str, object]]:
     selected: list[dict[str, object]] = []
     for profile in profiles:
@@ -419,15 +428,20 @@ def _select_domain_profiles(
             continue
         if requested_catalog_profiles and not requested_domain_profiles:
             continue
-        if not requested_domain_profiles and selector_blob and not reasons:
-            continue
-        if not requested_domain_profiles and not selector_blob:
+        script_only = not requested_domain_profiles and not reasons
+        if script_only and not changed_smokes:
             continue
         profile_copy = _domain_profile_with_checks(
             profile,
-            include_deep_checks=include_deep_checks,
+            include_deep_checks=include_deep_checks and not script_only,
             max_checks=max_profile_checks,
+            only_commands=changed_smokes if script_only else None,
         )
+        if script_only:
+            if not profile_copy["checks"]:
+                continue
+            profile_copy["changed_script_only"] = True
+            reasons.append("changed file is a registered default smoke script")
         profile_copy["selection_reasons"] = reasons or [
             "selected because this profile was explicitly requested",
         ]
@@ -461,6 +475,13 @@ def build_catalog_canary_plan(
     requested_catalog_profiles = requested_profiles & catalog_profile_ids
     requested_domain_profiles = requested_profiles - requested_catalog_profiles
 
+    # Match only complete registered commands. Never execute a path supplied by a diff.
+    changed_smokes = {
+        f"python3 {path.removeprefix('./')}"
+        for path in changed_files
+        if re.fullmatch(r"(?:\./)?examples/\S+-smoke\.py", path)
+    }
+
     selected_profiles = _select_catalog_profiles(
         catalog_profiles,
         selector_blob=selector_blob,
@@ -476,6 +497,7 @@ def build_catalog_canary_plan(
         requested_domain_profiles=requested_domain_profiles,
         include_deep_checks=include_deep_checks,
         max_profile_checks=max_profile_checks,
+        changed_smokes=set() if requested_profiles or requested_families else changed_smokes,
     )
 
     payload: dict[str, object] = {
