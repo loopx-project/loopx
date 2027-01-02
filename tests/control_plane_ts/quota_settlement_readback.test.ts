@@ -3058,7 +3058,9 @@ test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after ap
     assert.equal(second.runsByTurn, first.runsByTurn);
     assert.equal(second.runsByEffectRef, first.runsByEffectRef);
     assert.equal(second.runPositions, first.runPositions);
-    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`)));
+    const cachedBucket = second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`);
+    assert.equal(cachedBucket?.length, 1);
+    assert.ok(Object.isFrozen(cachedBucket));
 
     await appendFile(
       runsPath,
@@ -3125,14 +3127,14 @@ test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn
     assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
 
     const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
-    assert.deepEqual(first.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), [mutableEvent]);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
 
     mutableEvent.run_id = "turn-settlement-mutated";
     const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
     assert.notEqual(second.eventsByTurn, first.eventsByTurn);
-    assert.equal(second.eventsByTurn.get(`${goalId}^@${agentId}^@${turnId}`), undefined);
+    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
     assert.deepEqual(
-      second.eventsByTurn.get(`${goalId}^@${agentId}^@turn-settlement-mutated`),
+      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
       [mutableEvent],
     );
 

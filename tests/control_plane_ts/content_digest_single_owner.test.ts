@@ -138,6 +138,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/collaboration/managed_attempt_ledger.ts",
   "control_plane/collaboration/managed_progress.ts",
   "control_plane/collaboration/managed_session_admission.ts",
+  "control_plane/collaboration/repository_delivery.ts",
   "control_plane/collaboration/request_control.ts",
   "control_plane/collaboration/result_publication.ts",
   "control_plane/collaboration/return_delivery.ts",

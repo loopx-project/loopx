@@ -47,6 +47,20 @@ test("cleanup is anchored to observed runtime exit and keeps the first failure",
   assert.match(source, /if \(!axis\.failure\) axis\.failure = "isolated_runtime_cleanup_failed"/);
 });
 
+test("lock probe registers exit tracking before awaiting the contended commit", async () => {
+  const source = await readFile(
+    fileURLToPath(new URL("../../examples/coordination/sqlite-capacity.ts", import.meta.url)), "utf8");
+  const lockStart = source.indexOf('phase = "lock_wait"');
+  const lockEnd = source.indexOf('phase = "cold_node"', lockStart);
+  assert.ok(lockStart > 0 && lockEnd > lockStart, "lock_wait phase must exist");
+  const lockSection = source.slice(lockStart, lockEnd);
+  const exitedIndex = lockSection.indexOf("const exited = new Promise");
+  const commitIndex = lockSection.indexOf("await commitProbe(");
+  assert.ok(exitedIndex > 0 && commitIndex > exitedIndex,
+    "exit listener must be registered before commitProbe so an already-exited probe cannot hang with exit code 13");
+  assert.doesNotMatch(lockSection, /await commitProbe[\s\S]*child\.once\("exit"/);
+});
+
 function axis(count: number, payloadBytes = 65536): CapacityAxis {
   const sample = (n: number) => ({n, p50_ms: 1, p95_ms: 2, p99_ms: 3});
   return {target_commits: count, completed_commits: count, projection_json_bytes: payloadBytes,
