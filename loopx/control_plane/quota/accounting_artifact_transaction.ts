@@ -20,6 +20,7 @@ import {
   requireNonEmptyString as requiredString,
   requireStringLiteral,
 } from "../runtime_decode.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export type QuotaAccountingArtifactKind = "spend" | "void";
 
@@ -947,6 +948,21 @@ export async function relocateTransactionReceipt<T extends RelocatableTransactio
   return located;
 }
 
+function generatedAtConflict(indexGeneratedAt: unknown, artifactGeneratedAt: unknown): boolean {
+  if (
+    typeof indexGeneratedAt !== "string" || indexGeneratedAt === "" ||
+    typeof artifactGeneratedAt !== "string" || artifactGeneratedAt === ""
+  ) {
+    return false;
+  }
+  if (indexGeneratedAt === artifactGeneratedAt) return false;
+  // parse_timestamp and void matching both ignore surrounding whitespace.
+  const indexInstant = parseTodoTimestampMicros(indexGeneratedAt.trim());
+  const artifactInstant = parseTodoTimestampMicros(artifactGeneratedAt.trim());
+  if (indexInstant === null || artifactInstant === null) return true;
+  return indexInstant !== artifactInstant;
+}
+
 async function readQuotaAccountingEventFromRun(
   kind: QuotaAccountingArtifactKind,
   runsDir: string,
@@ -1026,9 +1042,8 @@ async function readQuotaAccountingEventFromRun(
   );
   // A historical row without a commit reference can still have an explicit
   // Run timestamp. Preserve omitted historical fields, but reject conflicts.
-  const timestampMismatch = typeof run.generated_at === "string" && run.generated_at !== "" &&
-    typeof record.generated_at === "string" && record.generated_at !== "" &&
-    run.generated_at !== record.generated_at;
+  // Compare both spend and void timestamps at the ledger’s microsecond precision.
+  const timestampMismatch = generatedAtConflict(run.generated_at, record.generated_at);
   const event = jsonObject(record.quota_event);
   if (
     record.classification !== contract.classification ||

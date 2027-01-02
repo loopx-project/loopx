@@ -7,7 +7,7 @@ objects; transaction and admission authority stays with its typed owners.
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import json
 import math
@@ -465,6 +465,25 @@ def _commit_identity_conflict(index_row: dict[str, Any], artifact: dict[str, Any
     return not _json_values_equal(index_commit, artifact_commit)
 
 
+def _generated_at_conflict(index_generated_at: Any, artifact_generated_at: Any) -> bool:
+    """True when both sides state timestamps that cannot name the same instant."""
+
+    if not (
+        isinstance(index_generated_at, str)
+        and index_generated_at
+        and isinstance(artifact_generated_at, str)
+        and artifact_generated_at
+    ):
+        return False
+    if index_generated_at == artifact_generated_at:
+        return False
+    index_instant = parse_timestamp(index_generated_at)
+    artifact_instant = parse_timestamp(artifact_generated_at)
+    if index_instant is None or artifact_instant is None:
+        return True
+    return index_instant != artifact_instant
+
+
 def _artifact_identity_conflict(
     index_row: dict[str, Any],
     artifact: dict[str, Any],
@@ -487,13 +506,7 @@ def _artifact_identity_conflict(
         return True
     index_generated_at = index_row.get("generated_at")
     artifact_generated_at = artifact.get("generated_at")
-    if (
-        isinstance(index_generated_at, str)
-        and index_generated_at
-        and isinstance(artifact_generated_at, str)
-        and artifact_generated_at
-        and index_generated_at != artifact_generated_at
-    ):
+    if _generated_at_conflict(index_generated_at, artifact_generated_at):
         return True
     if _commit_identity_conflict(index_row, artifact):
         return True
@@ -503,16 +516,21 @@ def _artifact_identity_conflict(
     return isinstance(event, dict) and _explicit_identity_conflict(index_row, event)
 
 
+class _QuotaEventSource(NamedTuple):
+    event: dict[str, Any]
+    generated_at: str | None
+
+
 def _read_quota_event_artifact(
     raw_json_path: str,
     *,
     index_row: dict[str, Any] | None = None,
     goal_id: str = "",
     isolate_event: bool = True,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Read the quota event out of one durable artifact.
+) -> tuple[_QuotaEventSource | None, str | None]:
+    """Read the event and its original timestamp from one durable artifact.
 
-    Returns ``(event, unreadable_reason)``. A readable artifact without a
+    Returns ``(source, unreadable_reason)``. A readable artifact without a
     usable quota event is still an integrity problem: the index row claims a
     spend or void happened, so the missing event must be reported instead of
     being treated as "no spend".
@@ -574,8 +592,9 @@ def _read_quota_event_artifact(
     if not event:
         return None, QUOTA_EVENT_UNREADABLE_EVENT_MISSING
     if isolate_event and cache_key is not None:
-        return clone_json_value(event), None
-    return event, None
+        event = clone_json_value(event)
+    stamp = record.get("generated_at")
+    return _QuotaEventSource(event, stamp if isinstance(stamp, str) else None), None
 
 
 def _artifact_goal_id(run: dict[str, Any], goal_id: str | None) -> str:
@@ -590,30 +609,7 @@ def load_quota_event_from_run(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
 ) -> dict[str, Any] | None:
-    if str(run.get("classification") or "") not in {
-        QUOTA_SLOT_SPENT_CLASSIFICATION,
-        QUOTA_SLOT_VOIDED_CLASSIFICATION,
-    }:
-        return None
-    event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
-    if event:
-        return event
-
-    raw_json_path = str(run.get("json_path") or "")
-    if not raw_json_path:
-        return None
-    artifact_path = _quota_event_artifact_path(
-        raw_json_path,
-        runs_dir=runs_dir,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
-    if artifact_path is None:
-        return None
-    event, _reason = _read_quota_event_artifact(
-        artifact_path,
-        index_row=run,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
+    event, _reason = resolve_quota_event_from_run(run, runs_dir=runs_dir, goal_id=goal_id)
     return event
 
 
@@ -632,6 +628,20 @@ def resolve_quota_event_from_run(
     ``(None, None)`` means the row is not a quota event row at all.
     """
 
+    source, reason = _resolve_quota_event_source(
+        run, runs_dir=runs_dir, goal_id=goal_id, runs_real=runs_real, isolate_event=isolate_event,
+    )
+    return (source.event if source else None), reason
+
+
+def _resolve_quota_event_source(
+    run: dict[str, Any],
+    *,
+    runs_dir: Path | None,
+    goal_id: str | None,
+    runs_real: Any,
+    isolate_event: bool,
+) -> tuple[_QuotaEventSource | None, str | None]:
     classification = str(run.get("classification") or "")
     if classification not in {
         QUOTA_SLOT_SPENT_CLASSIFICATION,
@@ -640,7 +650,7 @@ def resolve_quota_event_from_run(
         return None, None
     event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
     if event:
-        return event, None
+        return _QuotaEventSource(event, None), None
     raw_json_path = str(run.get("json_path") or "")
     if not raw_json_path:
         return None, QUOTA_EVENT_UNREADABLE_MISSING_SOURCE
@@ -702,7 +712,7 @@ def quota_slot_observation(
     must report instead of silently dropping.
     """
 
-    event, reason = resolve_quota_event_from_run(
+    source, reason = _resolve_quota_event_source(
         run,
         runs_dir=runs_dir,
         goal_id=goal_id,
@@ -711,11 +721,14 @@ def quota_slot_observation(
     )
     if reason:
         return None, reason
-    if not event:
+    if source is None:
         return None, None
+    event = source.event
     event_type = str(event.get("event_type") or "")
     if event_type == QUOTA_SLOT_SPENT_CLASSIFICATION:
-        run_key = str(event.get("run_generated_at") or run.get("generated_at") or "")
+        # A rewritten index may now use another debit's original spelling.
+        # Never let that alias displace the verified artifact's own key.
+        run_key = str(event.get("run_generated_at") or source.generated_at or run.get("generated_at") or "")
         if not run_key:
             return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
         slots = _slot_count(event.get("slots"))
@@ -748,8 +761,169 @@ def quota_slot_observation(
     return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
 
 
+class _ArtifactKey(NamedTuple):
+    path: str
+    instant: datetime
+    kind: str
+    committed_spend: bool
+
+
+def quota_artifact_debit_key(
+    run: Mapping[str, Any],
+    *,
+    generated_at: datetime,
+    kind: str,
+    runs_dir: Path | None,
+    goal_id: str,
+    runs_real: Any = _RUNS_REAL_UNSET,
+) -> _ArtifactKey | None:
+    """Identify one external quota artifact at one instant.
+
+    Inline events without a json_path stay distinct even when they share a
+    timestamp. Legacy aliases share a debit, but each indexed transaction
+    claim must remain charged until the duplicate is reconciled.
+    """
+
+    raw_json_path = str(run.get("json_path") or "").strip()
+    if not raw_json_path:
+        return None
+    artifact_path = _quota_event_artifact_path(
+        raw_json_path,
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+        runs_real=runs_real,
+    )
+    if not artifact_path:
+        return None
+    committed = kind == "spent" and _COMMIT_METADATA_FIELDS[QUOTA_SLOT_SPENT_CLASSIFICATION] in run
+    return _ArtifactKey(artifact_path, generated_at, kind, committed)
+
+
+class QuotaSlotWindow:
+    """Collect one Goal's debits and resolve voids only after seeing the whole window."""
+
+    def __init__(self) -> None:
+        self._seen: dict[_ArtifactKey, int] = {}
+        self._aliases: dict[str, str | None] = {}
+        self._instants: dict[str, datetime | None] = {}
+        self._rows: list[tuple[str, str, int]] = []
+
+    def add(
+        self,
+        contribution: tuple[str, str, int],
+        generated_at: datetime,
+        debit_key: _ArtifactKey | None,
+    ) -> Literal["new", "duplicate", "conflict"]:
+        kind, run_key, slots = contribution
+        bucket = run_key
+        duplicate = False
+        if debit_key is not None:
+            if not debit_key.committed_spend:
+                duplicate = debit_key in self._seen
+                if self._seen.setdefault(debit_key, slots) != slots:
+                    return "conflict"
+            if kind == "spent":
+                bucket = debit_key.path
+                # A duplicate still contributes a possible spelling for a void.
+                if run_key != bucket and self._aliases.setdefault(run_key, bucket) != bucket:
+                    self._aliases[run_key] = None
+        if kind == "spent" and self._instants.setdefault(bucket, generated_at) != generated_at:
+            self._instants[bucket] = None
+        if duplicate:
+            return "duplicate"
+        self._rows.append((bucket, kind, slots))
+        return "new"
+
+    def spent_slots(self) -> int:
+        return sum(net_quota_slot_spend(
+            self._rows, aliases=self._aliases, instants=self._instants,
+        ).values())
+
+
+def collect_goal_quota_ledger_runs(
+    runs: Iterable[Mapping[str, Any]],
+    *,
+    goal_id: str,
+    goal_instance_id: str,
+    window_start: datetime,
+    runs_dir: Path | None,
+) -> tuple[int, int, int, int, set[str]]:
+    """Collect readable quota contributions, counting one artifact debit once."""
+
+    window = QuotaSlotWindow()
+    spend_event_count = void_event_count = unreadable_event_count = 0
+    unreadable_reasons: set[str] = set()
+    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
+
+    for run in runs:
+        if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
+            continue
+        raw_goal_ref = run.get("goal_ref")
+        run_goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
+        if goal_instance_id:
+            if (
+                run_goal_ref is None
+                or run_goal_ref.get("goal_id") != goal_id
+                or run_goal_ref.get("goal_instance_id") != goal_instance_id
+            ):
+                continue
+        elif run_goal_ref is not None:
+            continue
+        generated_at = parse_timestamp(run.get("generated_at"))
+        unreadable_event_count += note_unparseable_quota_stamp(
+            run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id
+        )
+        if generated_at is None or generated_at < window_start:
+            continue
+        contribution, unreadable_reason = quota_slot_observation(
+            run,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
+        if unreadable_reason is not None:
+            # The index row claims a spend or a void that cannot be read back.
+            # Counting it as no spend would silently hand the Goal fresh quota,
+            # so the event is reported as an integrity failure instead.
+            unreadable_event_count += 1
+            unreadable_reasons.add(unreadable_reason)
+            continue
+        if contribution is None:
+            continue
+        kind = contribution[0]
+        debit_key = quota_artifact_debit_key(
+            run,
+            generated_at=generated_at,
+            kind=kind,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
+        debit = window.add(contribution, generated_at, debit_key)
+        if debit == "conflict":
+            unreadable_event_count += 1
+            unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
+            continue
+        if debit == "duplicate":
+            continue
+        if kind == "spent":
+            spend_event_count += 1
+        else:
+            void_event_count += 1
+    return (
+        window.spent_slots(),
+        spend_event_count,
+        void_event_count,
+        unreadable_event_count,
+        unreadable_reasons,
+    )
+
+
 def net_quota_slot_spend(
     contributions: Iterable[tuple[Any, str, int]],
+    *,
+    aliases: Mapping[str, str | None] | None = None,
+    instants: Mapping[str, datetime | None] | None = None,
 ) -> dict[Any, int]:
     """Clamp each spend bucket against the voids that target it.
 
@@ -767,7 +941,9 @@ def net_quota_slot_spend(
             spend_records[bucket] = spend_records.get(bucket, 0) + 1
         else:
             voided[bucket] = voided.get(bucket, 0) + slots
-    resolved_voided = _voids_against_spend_instants(spent, voided, spend_records)
+    resolved_voided = _voids_against_spend_instants(
+        spent, voided, spend_records, aliases or {}, instants or {},
+    )
     return {
         bucket: max(0, slots - resolved_voided.get(bucket, 0))
         for bucket, slots in spent.items()
@@ -818,6 +994,8 @@ def _voids_against_spend_instants(
     spent: dict[Any, int],
     voided: dict[Any, int],
     spend_records: dict[Any, int],
+    aliases: Mapping[str, str | None],
+    instants: Mapping[str, datetime | None],
 ) -> dict[Any, int]:
     """Match a void to its spend even when the stored ISO spellings differ.
 
@@ -831,14 +1009,16 @@ def _voids_against_spend_instants(
     spends_by_instant: dict[datetime, list[Any]] = {}
     records_by_instant: dict[datetime, int] = {}
     for bucket in spent:
-        instant = _spend_instant(bucket)
+        # Resolve once across both inline timestamp keys and artifact paths.
+        # A second timestamp-only pass would miss competing artifact debits.
+        instant = instants.get(bucket) or _spend_instant(bucket)
         if instant is not None:
             spends_by_instant.setdefault(instant, []).append(bucket)
             records_by_instant[instant] = (
                 records_by_instant.get(instant, 0) + spend_records.get(bucket, 0)
             )
     for bucket, slots in voided.items():
-        key = bucket
+        key = bucket if bucket in spent else aliases.get(bucket) or bucket
         if key not in spent:
             instant = _spend_instant(bucket)
             matches = spends_by_instant.get(instant, []) if instant is not None else []
