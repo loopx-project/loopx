@@ -334,6 +334,255 @@ def test_finalize_preserves_managed_stop_answer_before_incomplete_fallback():
     assert "已调用执行器" in without_stop_answer["message"]
 
 
+def test_execution_prompt_rules_require_goal_language_human_prose_and_ascii_contract_tokens():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        HUMAN_READABLE_RESULT_LANGUAGE_RULE,
+        build_codex_material_result_instructions,
+        build_structured_result_schema_rules,
+    )
+
+    schema_rules = build_structured_result_schema_rules(allow_completion=True, has_execution_profile=True)
+    material_rules = " ".join(build_codex_material_result_instructions({"replan_admitted": True}))
+    for text in (schema_rules, material_rules):
+        assert HUMAN_READABLE_RESULT_LANGUAGE_RULE in text
+        assert "Goal objective's language" in text
+        assert "ASCII contract tokens" in text
+
+
+def test_managed_answer_formats_structured_localized_markdown_and_keeps_wait_unchanged():
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer
+
+    zh_progress = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "已完成底部胶囊融合并提交 PR #12650。",
+            "work_evidence": ["手机高度减少 48px", "定向单测 51/51 全绿", "已完成底部胶囊融合并提交 PR #12650。"],
+            "next_action": "等待审阅并合入 PR #12650。",
+        },
+        context_text="推进目标：持续优化 Loop Workbench 移动体验",
+    )
+    assert zh_progress.startswith("**已推进**\n\n已完成底部胶囊融合并提交 PR #12650。")
+    assert "**关键产出**\n- 手机高度减少 48px\n- 定向单测 51/51 全绿" in zh_progress
+    assert "**下一步**\n等待审阅并合入 PR #12650。" in zh_progress
+
+    zh_stop = _managed_answer(
+        {
+            "result_kind": "user_action_required",
+            "summary": "当前 9 个 PR 均已就绪等待合入。",
+            "next_action": "请确认是否合入 #12650 和 #12652。",
+        },
+        context_text="推进目标：优化移动体验",
+    )
+    assert "**需要你拍板**" in zh_stop
+    assert "**需要你处理**\n请确认是否合入 #12650 和 #12652。" in zh_stop
+
+    en_stop = _managed_answer(
+        {
+            "result_kind": "user_action_required",
+            "summary": "All PRs are ready for owner merge.",
+            "next_action": "Review and merge PR #12650.",
+        },
+        context_text="Advance goal: polish workbench mobile viewport",
+    )
+    assert "**Action needed**" in en_stop
+    assert "**Action required**\nReview and merge PR #12650." in en_stop
+
+    ja_replan = _managed_answer(
+        {
+            "result_kind": "replan_required",
+            "summary": "再計画を完了しました。",
+            "next_action": "次のタスクを確認してください。",
+        },
+        context_text="目標：モバイル画面を改善する",
+    )
+    assert "**再計画済み**" in ja_replan
+    assert "**次のステップ**" in ja_replan
+
+    assert _managed_answer({"result_kind": "wait", "summary": "Waiting on CI.", "next_action": "Retry later."}) == "Waiting on CI."
+    assert _managed_answer({"result_kind": "user_action_required", "summary": "", "next_action": ""}) == ""
+
+
+def test_request_language_hint_reads_real_authority_model_input_and_ignores_english_boilerplate():
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer, _request_language_hint
+
+    # Real v1 native_request has no top-level task_context; extract_turn_authority places it under _model_input.
+    v1_native_request = {"schema_version": "loopx_turn_host_request_v1", "turn_key": "sha256:abc", "work_contract": {}}
+    v1_authority = {
+        "_model_input": {
+            "task_context": {
+                "planning_horizon": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}},
+                "selected_todo": {"text": "补齐 i18n 日文 カタカナ 词条校验"},
+                "interaction_contract": {
+                    "agent_channel": {"primary_action": "Execute bounded delivery on the selected Todo and verify."}
+                },
+            }
+        }
+    }
+    hint = _request_language_hint(v1_native_request, authority=v1_authority)
+    assert hint == "持续打磨 Loop Workbench 移动端首屏体验"
+    # Even when model outputs pure English prose and Todo mentions Japanese kana, Chinese Goal objective wins.
+    rendered = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "Updated mobile header spacing.",
+            "work_evidence": ["Line 1\nLine 2 collapsed"],
+            "next_action": "Await review.",
+        },
+        context_text=hint,
+    )
+    assert rendered.startswith("**已推进**\n\nUpdated mobile header spacing.")
+    assert "**关键产出**\n- Line 1 Line 2 collapsed" in rendered
+    assert "**下一步**\nAwait review." in rendered
+
+    # Fallback to selected_todo when core_goal objective is absent, still ignoring English primary_action boilerplate.
+    todo_only_authority = {
+        "_model_input": {
+            "task_context": {
+                "selected_todo": {"text": "修复移动端卡片溢出"},
+                "interaction_contract": {"agent_channel": {"primary_action": "Continue bounded work segment."}},
+            }
+        }
+    }
+    assert _request_language_hint(v1_native_request, authority=todo_only_authority) == "修复移动端卡片溢出"
+
+    # Real v0 turn_envelope fallback without pre-extracted authority.
+    v0_request = {"turn_envelope": {"action": {"selected_todo": {"text": "目標の状態を確認する"}}}}
+    assert _request_language_hint(v0_request) == "目標の状態を確認する"
+
+    # Real POSIX thin-captured v1 Turn: projectThinCapturedModelContext offloads planning_horizon
+    # out of _model_input["task_context"], leaving planning_horizon on top-level authority / work_contract.
+    thin_offloaded_authority = {
+        "planning_horizon": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}},
+        "_model_input": {
+            "detail_ref": {"offloaded_pointers": ["/planning_horizon"]},
+            "task_context": {
+                "selected_todo": {"text": "补齐 i18n 日文 カタカナ 词条校验"},
+                "interaction_contract": {
+                    "agent_channel": {"primary_action": "Execute bounded delivery on the selected Todo and verify."}
+                },
+            },
+        },
+    }
+    thin_hint = _request_language_hint(v1_native_request, authority=thin_offloaded_authority)
+    assert thin_hint == "持续打磨 Loop Workbench 移动端首屏体验"
+    kana_rendered = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "已完成词条校验。",
+            "work_evidence": ["三语键数量一致"],
+            "next_action": "等待复审。",
+        },
+        context_text=thin_hint,
+    )
+    assert kana_rendered.startswith("**已推进**\n\n已完成词条校验。")
+    assert "**关键产出**" in kana_rendered
+    assert "**下一步**" in kana_rendered
+
+    # End-to-end real CLI `turn plan` -> build_loopx_turn_host_request -> complete_host_input -> extract_turn_authority.
+    from copy import deepcopy
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+    from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.turn_driver.host_candidate import complete_host_input, extract_turn_authority
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
+    from tests.control_plane.test_turn_host_decision_capture import _fixture_module
+
+    with TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        tmp_path.chmod(0o700)
+        fixture = _fixture_module()
+        project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+        state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+        zh_state = state.read_text(encoding="utf-8").replace(
+            "status: active\n",
+            'status: active\nobjective: "持续打磨 Loop Workbench 移动端首屏体验"\n',
+            1,
+        )
+        state.write_text(zh_state, encoding="utf-8")
+        summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+        initialize_canonical_authority(
+            runtime,
+            fixture.GOAL_ID,
+            build_todo_runtime_shadow_projection(
+                goal_id=fixture.GOAL_ID,
+                handoff_mode="soft_claim",
+                todos=summary["agent_todos"]["items"],
+            ),
+            state_path=state,
+            provider="sqlite",
+        )
+        code, plan = fixture._run_cli([
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
+            "--format", "json",
+            "turn", "plan",
+            "--goal-id", fixture.GOAL_ID,
+            "--agent-id", fixture.AGENT_ID,
+            "--turn-instance-id", "thin-offload-lang-check",
+            "--host", "generic-cli",
+            "--iteration-context", "fresh",
+            "--execution-mode", "isolated-headless",
+            "--include-transaction-detail",
+        ])
+        assert code == 0, plan
+        captured = prepare_turn_decision_capture(
+            deepcopy(plan),
+            journal_path=tmp_path / "turn" / "journal.json",
+            decision=plan["work_contract"],
+            existing_journal=False,
+        )
+        host_req = complete_host_input(build_loopx_turn_host_request(captured))
+        real_auth = extract_turn_authority(host_req)
+        assert "planning_horizon" not in real_auth.get("_model_input", {}).get("task_context", {})
+        assert "/planning_horizon" in real_auth.get("_model_input", {}).get("detail_ref", {}).get("offloaded_pointers", [])
+        real_hint = _request_language_hint(host_req, authority=real_auth)
+        assert "持续打磨 Loop Workbench 移动端首屏体验" in real_hint
+        assert _managed_answer(
+            {"result_kind": "validated_progress", "summary": "Finished validation.", "next_action": "Await merge."},
+            context_text=real_hint,
+        ).startswith("**已推进**\n\nFinished validation.")
+
+    # Legacy v0 authority (top-level core_goal without _model_input) and staged-replan offloaded replan_context.
+    v0_auth = {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}, "selected_todo": {"text": "Run check"}}
+    assert _request_language_hint({}, authority=v0_auth) == "持续打磨 Loop Workbench 移动端首屏体验"
+    replan_auth = {
+        "autonomous_replan_obligation": {
+            "replan_context": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}}
+        },
+        "_model_input": {"task_context": {"selected_todo": {"text": "Replan English Todo"}}},
+    }
+    assert _request_language_hint(v1_native_request, authority=replan_auth) == "持续打磨 Loop Workbench 移动端首屏体验"
+
+    # Quoted foreign tokens inside an English or Chinese Goal objective must not hijack display headings.
+    en_quoting_zh = 'Translate the user\'s button label “确认” and "取消" into English across the settings dialog'
+    en_quoting_ja = "Replace legacy 「進捗あり」 badge text in the English release checklist"
+    for en_hint in (en_quoting_zh, en_quoting_ja):
+        en_rendered = _managed_answer(
+            {"result_kind": "validated_progress", "summary": "Updated dialog copy.", "next_action": "Run smoke checks."},
+            context_text=en_hint,
+        )
+        assert en_rendered.startswith("**Progress**\n\nUpdated dialog copy."), en_rendered
+        assert "**Next step**\nRun smoke checks." in en_rendered
+
+    zh_quoting_ja = "把日文词条「進捗あり」和 `カタカナ` 校验收敛到统一多语言字典并补齐单测"
+    zh_rendered = _managed_answer(
+        {"result_kind": "validated_progress", "summary": "已完成字典收敛。", "next_action": "继续回归测试。"},
+        context_text=zh_quoting_ja,
+    )
+    assert zh_rendered.startswith("**已推进**\n\n已完成字典收敛。"), zh_rendered
+    assert "**下一步**\n继续回归测试。" in zh_rendered
+
+    ja_with_en = "Loop Workbench のモバイル画面で「Progress」表示の状態を確認する"
+    ja_rendered = _managed_answer(
+        {"result_kind": "validated_progress", "summary": "表示を確認しました。", "next_action": "レビュー待ち。"},
+        context_text=ja_with_en,
+    )
+    assert ja_rendered.startswith("**進捗あり**\n\n表示を確認しました。"), ja_rendered
+
+
 def test_original_progress_summary_is_a_bounded_typed_host_field():
     from loopx.capabilities.native_chat.managed_progress import _original_summary
 

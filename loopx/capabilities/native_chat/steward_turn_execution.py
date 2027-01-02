@@ -76,13 +76,215 @@ def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
 
 
-def _managed_answer(built: Mapping[str, object]) -> str:
+_MANAGED_RESULT_LABELS: dict[str, dict[str, str]] = {
+    "zh": {
+        "validated_progress": "已推进",
+        "validated_completion": "已完成",
+        "user_action_required": "需要你拍板",
+        "replan_required": "已完成重规划",
+        "repair_required": "需修复",
+        "iteration_failed": "本轮失败",
+        "evidence": "关键产出",
+        "next": "下一步",
+        "action": "需要你处理",
+    },
+    "en": {
+        "validated_progress": "Progress",
+        "validated_completion": "Completed",
+        "user_action_required": "Action needed",
+        "replan_required": "Replanned",
+        "repair_required": "Repair needed",
+        "iteration_failed": "Iteration failed",
+        "evidence": "Key updates",
+        "next": "Next step",
+        "action": "Action required",
+    },
+    "ja": {
+        "validated_progress": "進捗あり",
+        "validated_completion": "完了",
+        "user_action_required": "確認が必要",
+        "replan_required": "再計画済み",
+        "repair_required": "修復が必要",
+        "iteration_failed": "実行失敗",
+        "evidence": "主な成果",
+        "next": "次のステップ",
+        "action": "対応が必要",
+    },
+}
+
+
+_QUOTE_PAIRS: dict[str, str] = {
+    "`": "`",
+    '"': '"',
+    "\u201c": "\u201d",
+    "\u2018": "\u2019",
+    "\u300c": "\u300d",
+    "\u300e": "\u300f",
+}
+
+
+def _strip_quoted_spans(text: str) -> str:
+    """Remove inline quoted/code spans line-by-line so foreign quoted tokens do not hijack locale."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        buf: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            closer = _QUOTE_PAIRS.get(ch)
+            if closer is None and ch == "'" and (i == 0 or not line[i - 1].isascii() or not line[i - 1].isalpha()):
+                closer = "'"
+            if closer is not None:
+                end = line.find(closer, i + 1)
+                while closer == "'" and end != -1 and end + 1 < n and line[end + 1].isascii() and line[end + 1].isalpha():
+                    end = line.find(closer, end + 1)
+                if end != -1:
+                    buf.append(" ")
+                    i = end + 1
+                    continue
+            buf.append(ch)
+            i += 1
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
+def _has_script_char(text: str) -> bool:
+    return any(
+        (ch.isascii() and ch.isalpha()) or ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+        for ch in text
+    )
+
+
+def _count_ascii_words(text: str) -> int:
+    words = 0
+    run = 0
+    for ch in text:
+        if ch.isascii() and ch.isalpha():
+            run += 1
+        else:
+            if run >= 2:
+                words += 1
+            run = 0
+    if run >= 2:
+        words += 1
+    return words
+
+
+def _detect_display_locale(*texts: str) -> str:
+    combined = "\n".join(t for t in texts if t)
+    if not combined.strip():
+        return "zh"
+    unquoted = _strip_quoted_spans(combined)
+    active = unquoted if _has_script_char(unquoted) else combined
+    kana = sum(1 for ch in active if "\u3040" <= ch <= "\u30ff")
+    han = sum(1 for ch in active if "\u4e00" <= ch <= "\u9fff")
+    cjk = kana + han
+    if cjk == 0:
+        return "en"
+    latin_words = _count_ascii_words(active)
+    if latin_words >= 4 and latin_words > cjk * 2:
+        return "en"
+    if kana > 0 and (han == 0 or kana * 5 >= cjk):
+        return "ja"
+    return "zh"
+
+
+def _request_language_hint(
+    native_request: Mapping[str, object] | None,
+    *,
+    authority: Mapping[str, object] | None = None,
+) -> str:
+    auth: Mapping[str, object] = as_mapping(authority)
+    if not auth and isinstance(native_request, Mapping):
+        try:
+            from ...control_plane.turn_driver.host_candidate import extract_turn_authority
+
+            auth = as_mapping(extract_turn_authority(native_request))
+        except Exception:
+            auth = {}
+    model_input = as_mapping(auth.get("_model_input"))
+    req_map = as_mapping(native_request)
+    contexts = (
+        auth,
+        as_mapping(req_map.get("work_contract")),
+        as_mapping(model_input.get("task_context")),
+        as_mapping(auth.get("task_context")),
+        as_mapping(req_map.get("task_context")),
+        as_mapping(as_mapping(req_map.get("turn_envelope")).get("action")),
+    )
+    objectives: list[str] = []
+    for ctx in contexts:
+        if not ctx:
+            continue
+        replan_ctx = as_mapping(as_mapping(ctx.get("autonomous_replan_obligation")).get("replan_context"))
+        for goal_node in (
+            as_mapping(as_mapping(ctx.get("planning_horizon")).get("core_goal")),
+            as_mapping(ctx.get("core_goal")),
+            as_mapping(replan_ctx.get("core_goal")),
+        ):
+            obj_text = goal_node.get("objective")
+            if isinstance(obj_text, str) and obj_text.strip() and obj_text.strip() not in objectives:
+                objectives.append(obj_text.strip())
+    if objectives:
+        return "\n".join(objectives)
+    for ctx in contexts:
+        if not ctx:
+            continue
+        todo_text = as_mapping(ctx.get("selected_todo")).get("text") or ctx.get("selected_todo_text")
+        if isinstance(todo_text, str) and todo_text.strip():
+            return todo_text.strip()
+    return ""
+
+
+def _managed_answer(built: Mapping[str, object], *, context_text: str = "") -> str:
     from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 
-    summary = str(built.get("summary") or "")
-    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
-        return str(built.get("next_action") or "")
-    return summary
+    kind = str(built.get("result_kind") or "").strip()
+    summary = str(built.get("summary") or "").strip()
+    next_action = str(built.get("next_action") or "").strip()
+    if kind == "wait":
+        if ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+            return next_action
+        return summary
+
+    raw_evidence = built.get("work_evidence")
+    evidence: list[str] = []
+    if isinstance(raw_evidence, list):
+        for entry in raw_evidence:
+            if not isinstance(entry, str):
+                continue
+            item = " ".join(entry.split())
+            if item and item != summary and item not in evidence:
+                evidence.append(item)
+            if len(evidence) >= 3:
+                break
+
+    if not summary and not next_action and not evidence:
+        return ""
+
+    # Prefer the Goal's language when present; otherwise follow the reply prose itself.
+    locale = _detect_display_locale(context_text) if context_text.strip() else _detect_display_locale(summary, next_action, *evidence)
+    labels = _MANAGED_RESULT_LABELS.get(locale, _MANAGED_RESULT_LABELS["zh"])
+    status_label = labels.get(kind)
+
+    sections: list[str] = []
+    if status_label and summary:
+        sections.append(f"**{status_label}**\n\n{summary}")
+    elif summary:
+        sections.append(summary)
+    elif status_label:
+        sections.append(f"**{status_label}**")
+
+    if evidence:
+        bullets = "\n".join(f"- {item}" for item in evidence)
+        sections.append(f"**{labels['evidence']}**\n{bullets}")
+
+    if next_action and next_action != summary:
+        next_heading = labels["action"] if kind == "user_action_required" else labels["next"]
+        sections.append(f"**{next_heading}**\n{next_action}")
+
+    return "\n\n".join(sections)
 
 
 def _resolve_live_steered_wait_answer(
@@ -1016,7 +1218,10 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None)
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built)
+            managed_answer = _managed_answer(
+                built,
+                context_text=_request_language_hint(native_request, authority=authority),
+            )
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1041,9 +1246,6 @@ def execute_steward_turn(
             # An observation in the original Chat result, never a grant for a later task.
             read_only = managed_policy is not None and managed_policy.get("type") == "readOnly"
             stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
-            next_action = built.get("next_action")
-            if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
-                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             if kind == "wait" and not stopped_answer:
                 # Host completion may precede the receipt that qualifies the answer.
                 host.controller.steering_writes.wait(session_id, turn_id)
@@ -1154,12 +1356,12 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built)
+            managed_answer = _managed_answer(
+                built,
+                context_text=_request_language_hint(native_request, authority=authority),
+            )
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
-            next_action = built.get("next_action")
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
-            if raw_kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
-                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             stop_answers[(built["turn_key"], raw_kind)] = (stopped_answer, True)
         return built
 
