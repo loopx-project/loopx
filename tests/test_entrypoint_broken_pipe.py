@@ -348,18 +348,22 @@ def test_in_process_main_with_explicit_argv_never_redirects_os_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class BrokenStream(io.StringIO):
+        def fileno(self) -> int:
+            # StringIO normally raises before a mistaken redirect can reach dup2.
+            return 1
+
         def flush(self) -> None:
             raise BrokenPipeError(32, "Broken pipe")
 
     dup2_calls: list[tuple[int, int]] = []
     broken = BrokenStream()
-    monkeypatch.setattr(sys, "stdout", broken)
-    monkeypatch.setattr(os, "dup2", lambda src, dst: dup2_calls.append((src, dst)))
-
-    code = entrypoint.main(["--version"])
-    assert code == EXPECTED_SIGPIPE_EXIT
+    # Restore dup2 before pytest resumes output capture to report the call.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", broken)
+        patch.setattr(os, "dup2", lambda src, dst: dup2_calls.append((src, dst)))
+        assert entrypoint.main(["--version"]) == EXPECTED_SIGPIPE_EXIT
+        assert sys.stdout is broken
     assert dup2_calls == []
-    assert sys.stdout is broken
 
 
 def test_in_process_internal_broken_pipe_propagates_and_restores_stdout(
