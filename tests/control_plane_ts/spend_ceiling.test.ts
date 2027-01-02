@@ -1362,6 +1362,54 @@ function settledView(runId: string, tokens: number, total: number) {
   };
 }
 
+test("one measured run can settle only one reservation, even when callers race", () => withRoot(async root => {
+  await configureHardBound(root);
+  const scope = {runtime_root: root, goal_id: goal};
+  for (const request_id of ["a", "b"]) {
+    await manageSpendCeiling({...scope, operation: "admit", request_id,
+      launch_bound: {...bounded(40), readback_id: request_id},
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}}});
+  }
+  const settle = (request_id: string, run_id: string, total = 40) => manageSpendCeiling({
+    ...scope, operation: "settle", request_id, run_id, actual_amount: 40,
+    terminal_evidence: "host receipt", ...settledView(run_id, 40, total),
+  });
+  const attempts = await Promise.allSettled([settle("a", "run-1"), settle("b", "run-1")]);
+  assert.equal(attempts.filter(r => r.status === "fulfilled").length, 1);
+  const [winner, other] = attempts[0].status === "fulfilled" ? ["a", "b"] : ["b", "a"];
+  const path = spendCeilingStorePath(root, goal);
+  const saved = await readFile(path);
+  assert.equal((await settle(winner, "run-1")).replayed, true);
+  await assert.rejects(settle(other, "run-1"), /run_id.*another reservation/);
+  assert.deepEqual(await readFile(path), saved);
+
+  const next = await manageSpendCeiling({...scope, operation: "admit", request_id: "next",
+    launch_bound: bounded(30), ...settledView("run-1", 40, 40)});
+  const decision = next.decision as Record<string, unknown>;
+  assert.equal(decision.decision, "deny");
+  assert.equal(decision.headroom_before, 20);
+  assert.deepEqual((await settle(other, "run-2", 80)).outstanding_reserved, []);
+}));
+
+test("ambiguous historical settlements cannot both release against one late row", () => withRoot(async root => {
+  await configureHardBound(root);
+  const scope = {runtime_root: root, goal_id: goal};
+  const path = spendCeilingStorePath(root, goal);
+  const store = JSON.parse(await readFile(path, "utf8"));
+  store.reservations = ["a", "b"].map(request_id => ({
+    request_id, goal_id: goal, state: "settled", unit: "tokens", amount: 40,
+    actual: 40, run_id: "shared", usage_visible: false, created_at: "2026-01-01T00:00:00Z",
+  }));
+  for (const firstVisible of [false, true]) {
+    store.reservations[0].usage_visible = firstVisible;
+    await writeFile(path, JSON.stringify(store));
+    const preview = await manageSpendCeiling({...scope, operation: "preview",
+      launch_bound: bounded(30), ...settledView("shared", 40, 40)});
+    assert.equal((preview.decision as Record<string, unknown>).decision, "deny");
+    assert.equal((preview.outstanding_reserved as unknown[]).length, firstVisible ? 1 : 2);
+  }
+}));
+
 test("a measured launcher breach blocks the next hard-mode permit until requalified",
   () => withRoot(async root => {
     await configureHardBound(root);

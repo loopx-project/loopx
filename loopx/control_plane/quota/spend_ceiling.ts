@@ -383,15 +383,26 @@ function settlementCovered(r: Reservation, usage: VisibleRunUsage,
   });
 }
 
+function settledRunId(r: Reservation): string | null {
+  return r.state === "settled" || r.state === "breached" ? r.run_id : null;
+}
+
 /** Settlement is the measurement commit point; a settled reservation releases
  * its hold only once its run's usage is visible in the same observation that
  * grades the next launch. Until then it keeps occupying headroom. */
 function confirmSettlements(store: Store, usage: VisibleRunUsage,
   observations: SpendObservations, rules: Rule[]): void {
-  let released = false;
+  // Older stores can have multiple receipts for one run. Count even a
+  // previously confirmed owner so a late row cannot free a second hold.
+  const owners = new Map<string, Reservation | null>();
   for (const r of store.reservations) {
-    if (r.usage_visible || r.actual == null) continue;
-    if (r.state !== "settled" && r.state !== "breached") continue;
+    const id = settledRunId(r);
+    if (id === null || !Object.hasOwn(usage, id)) continue;
+    owners.set(id, owners.has(id) ? null : r);
+  }
+  let released = false;
+  for (const r of owners.values()) {
+    if (!r || r.usage_visible || r.actual == null) continue;
     if (settlementCovered(r, usage, observations, rules)) {
       r.usage_visible = true;
       released = true;
@@ -1173,6 +1184,11 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
           : reservation.state === "released";
         if (!matches) conflict("request_id conflicts with the recorded reservation outcome");
         return {...receipt(), replayed: true};
+      }
+      // A retry of the original request returned above. A different launch
+      // must supply its own run, even before that run reaches the index.
+      if (settlement && store.reservations.some(r => settledRunId(r) === settlement.runId)) {
+        conflict("run_id is already bound to another reservation");
       }
       reservation.terminal_evidence = evidence;
       if (!settlement) {
