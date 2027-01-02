@@ -8,15 +8,16 @@ from __future__ import annotations
 
 from ..goals.acceptance_readback import configured_checks
 
+import errno
 import hashlib
 import json
 import os
 import re
-import stat
 import tempfile
 from pathlib import Path
 from typing import Any
 from ..content_digest import BARE_SHA256_PATTERN
+from .todos_regular_file_io import read_regular_bytes
 
 MAX_RESULT_BYTES = 128_000
 _CONTENT_TYPES = {".json": "application/json", ".md": "text/markdown", ".txt": "text/plain"}
@@ -30,12 +31,15 @@ def _object_path(runtime_root: Path, goal_id: str, digest: str) -> Path:
 
 
 def _read_regular(path: Path) -> bytes:
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
-                            getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("completion result must be a regular file")
-        data = stream.read(MAX_RESULT_BYTES + 1)
-    if not data or len(data) > MAX_RESULT_BYTES:
+    try:
+        data = read_regular_bytes(path, max_bytes=MAX_RESULT_BYTES)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError("completion result must contain 1..128000 bytes") from None
+        if exc.errno == errno.EINVAL:
+            raise ValueError("completion result must be a regular file") from None
+        raise
+    if not data:
         raise ValueError("completion result must contain 1..128000 bytes")
     data.decode("utf-8")
     return data

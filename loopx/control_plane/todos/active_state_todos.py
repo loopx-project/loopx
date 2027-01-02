@@ -13,6 +13,7 @@ from ..runtime.public_safety import public_safe_compact_text
 
 from .succession_warning import public_todo_summary
 from .resume_condition import TodoResumeRolloutEvents
+from .todos_regular_file_io import read_regular_text
 from ...agent_registry import registered_agent_ids_for_goal
 from ...materials import extract_review_materials
 from ..work_items.recommendation_source_io import (
@@ -107,7 +108,7 @@ def active_state_todo_fields(
             include_summary=True, rollout_events=resume_rollout_events))
     state_path = resolve_goal_local_path(goal.get("state_file"), goal, fallback_base=Path.cwd())
     try:
-        state_text = state_path.read_text(encoding="utf-8") if state_path is not None else ""
+        state_text = read_regular_text(state_path) if state_path is not None else ""
     except OSError:
         state_text = ""
     except UnicodeError:

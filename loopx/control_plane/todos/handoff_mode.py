@@ -26,6 +26,7 @@ from typing import Any
 
 from ...paths import effective_runtime_root
 from ..goals.active_state_metadata import parse_state_frontmatter
+from .todos_regular_file_io import read_regular_text
 
 HANDOFF_MODE_SCHEMA_VERSION = "goal_handoff_mode_v0"
 HANDOFF_MODE_FRONTMATTER_KEY = "handoff_mode"
@@ -111,7 +112,7 @@ def show_goal_handoff_mode(
         state_file=state_file,
     )
     front_matter = parse_state_frontmatter(
-        resolved_state_file.read_text(encoding="utf-8")
+        read_regular_text(resolved_state_file)
     )
     raw = front_matter.get(HANDOFF_MODE_FRONTMATTER_KEY)
     return {
