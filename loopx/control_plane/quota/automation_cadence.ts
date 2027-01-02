@@ -18,7 +18,9 @@ type Rule = Scope & {min_interval_minutes: number; revision: number; owner_refer
  * read as `started` so an older or hand-edited store fails closed. */
 type StartState = "reserved" | "started";
 type Start = Scope & {started_at_ms: number; trigger_at_ms: number; request_id: string;
-  manual_reason: string | null; state: StartState};
+  manual_reason: string | null; state: StartState;
+  // The agent-wide interval row has a null scope even for a named automation.
+  source_automation_id?: string | null};
 type Store = {schema_version: typeof SCHEMA; goal_id: string; revision: number; rules: Rule[]; starts: Start[]};
 export type AutomationCadenceEligibility =
   | {state: "unconfigured"; reason: "unconfigured"; eligible_now: null; next_eligible_at_ms: null}
@@ -77,7 +79,9 @@ function decode(value: unknown, goal: string): Store {
     const started_at_ms = integer(r.started_at_ms, "started_at_ms");
     const trigger_at_ms = integer(r.trigger_at_ms, "trigger_at_ms");
     if (trigger_at_ms > started_at_ms) fail("cadence start trigger follows its start");
+    const source = r.source_automation_id;
     return {...s, started_at_ms, trigger_at_ms, request_id: text(r.request_id, "request_id"),
+      source_automation_id: source == null ? source : text(source, "source_automation_id"),
       manual_reason: r.manual_reason == null ? null : text(r.manual_reason, "manual_reason"),
       state: r.state === undefined ? "started"
         : requireStringLiteral(r.state, ["reserved", "started"] as const, "start state")};
@@ -193,6 +197,18 @@ function projection(store: Store, s: Scope, nowMs = Date.now()): JsonObject {
   };
 }
 
+/** A shared interval is not permission to resume a sibling's Turn. Older
+ * shared rows have no source. Only a matching scoped copy identifies a named
+ * automation there, and ambiguous copies cannot establish ownership. */
+function ownsStart(store: Store, start: Start, s: Scope): boolean {
+  if (start.automation_id !== null) return start.automation_id === s.automation_id;
+  if (start.source_automation_id !== undefined) return start.source_automation_id === s.automation_id;
+  const copies = store.starts.filter(row => row.agent_id === start.agent_id && row.automation_id !== null &&
+    row.request_id === start.request_id && row.started_at_ms === start.started_at_ms &&
+    row.trigger_at_ms === start.trigger_at_ms);
+  return copies.length <= 1 && (copies[0]?.automation_id ?? null) === s.automation_id;
+}
+
 /** Reserve a managed-host start under the same lock as policy changes.
  *
  * A reserved start whose host attempt never became durable may be resumed by the
@@ -224,11 +240,12 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     let remaining: JsonObject | undefined;
     const prior = store.starts.filter(start => start.agent_id === s.agent_id &&
       activeScopes.has(start.automation_id));
-    const held = prior.find(start => start.request_id === request);
-    if (prior.some(start => trigger < start.trigger_at_ms) || (held !== undefined && held.state === "started")) {
+    const held = prior.filter(start => start.request_id === request);
+    if (prior.some(start => trigger < start.trigger_at_ms) ||
+        held.some(start => start.state === "started" || !ownsStart(store, start, s))) {
       return {...current, admitted: false, reserved: false, reason: "duplicate_or_stale_trigger"};
     }
-    if (held !== undefined) {
+    if (held.length > 0) {
       // Same identity, no durable host attempt: keep the original interval anchor.
       // A sibling may have replaced the shared slot while the named
       // reservation survived. Only exempt slots still held by this request.
@@ -244,6 +261,7 @@ export async function admitAutomationStart(p: JsonObject): Promise<JsonObject> {
     for (const item of scopes) {
       store.starts = store.starts.filter(start => key(start) !== key(item));
       store.starts.push({...item, started_at_ms: now, trigger_at_ms: trigger, request_id: request,
+        source_automation_id: item.automation_id === null ? s.automation_id : undefined,
         manual_reason: manual, state: "reserved"});
     }
     await atomicWriteJson(path, store);
@@ -264,28 +282,22 @@ export async function confirmAutomationStart(p: JsonObject): Promise<JsonObject>
   if (!s.agent_id) fail("confirmation requires agent_id");
   const path = cadenceStorePath(requireNonEmptyString(p.runtime_root, "runtime_root"), goal);
   const request = text(p.request_id, "request_id");
-  const record = async (store: Store): Promise<JsonObject> => {
-    const matches = store.starts.filter(start => start.agent_id === s.agent_id && start.request_id === request);
-    if (matches.length === 0) {
-      return {schema_version: RESULT, ok: true, goal_id: goal, ...s, request_id: request, confirmed: false,
-        reason: "reservation_missing"};
-    }
-    const pending = matches.some(start => start.state === "reserved");
-    if (pending) {
-      store.starts = store.starts.map(start => start.agent_id === s.agent_id && start.request_id === request
-        ? {...start, state: "started"} : start);
-      await atomicWriteJson(path, store);
-    }
-    return {schema_version: RESULT, ok: true, goal_id: goal, ...s, request_id: request, confirmed: true,
-      reason: pending ? "start_confirmed" : "already_confirmed"};
-  };
+  const result = (confirmed: boolean, reason: string) => ({
+    schema_version: RESULT, ok: true, goal_id: goal, ...s, request_id: request, confirmed, reason,
+  });
+  const matchingStarts = (store: Store) => store.starts.filter(start =>
+    start.agent_id === s.agent_id && start.request_id === request && ownsStart(store, start, s));
   // An absent or empty reservation must not create a store or lock file.
-  const snapshot = await load(path, goal);
-  if (!snapshot.starts.some(start => start.agent_id === s.agent_id && start.request_id === request)) {
-    return {schema_version: RESULT, ok: true, goal_id: goal, ...s, request_id: request, confirmed: false,
-      reason: "reservation_missing"};
-  }
-  return withFileMutationLock(path, async () => record(await load(path, goal)));
+  if (!matchingStarts(await load(path, goal)).length) return result(false, "reservation_missing");
+  return withFileMutationLock(path, async () => {
+    const store = await load(path, goal);
+    const matches = matchingStarts(store);
+    if (!matches.length) return result(false, "reservation_missing");
+    if (matches.every(start => start.state === "started")) return result(true, "already_confirmed");
+    for (const start of matches) start.state = "started";
+    await atomicWriteJson(path, store);
+    return result(true, "start_confirmed");
+  });
 }
 /** Pure typed calculation shared by scheduler adapters; no policy mutation. */
 export function projectCadenceProgression(p: JsonObject): JsonObject {

@@ -72,6 +72,18 @@ pause, health, gate, recovery, repair or settlement states keep their existing
 decision. The scheduler emits no timer mutation, host action or notification
 for this wait.
 
+## Recover a managed Turn
+
+Retry a reserved Turn with the original Goal, Agent, automation ID and request
+identity. A shared interval still tracks the automation that reserved the start.
+Changing or dropping its ID cannot resume or confirm that reservation, even
+with a manual interval override. A valid retry keeps the original start time.
+
+Older shared records lack the source automation ID. A named automation can
+recover such a record only if a unique scoped copy matches its request and
+timestamps. A shared record with no such copy retains its unnamed scope.
+Finish pending starts before upgrading when possible.
+
 ## Disable or roll back
 
 Lowering or disabling a scope needs an explicit owner decision and the latest
