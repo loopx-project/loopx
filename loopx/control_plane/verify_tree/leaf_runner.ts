@@ -23,23 +23,26 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
-  constants as fsConstants,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import {
   PAIRED_ABBA_VARIANCE_THRESHOLD,
   type MetricRunnerStrategy,
 } from "../goals/acceptance_tree.ts";
+import {
+  createExclusiveRegularBytesSync,
+  createExclusiveRegularTextSync,
+  pathPresentSync,
+  readRegularFileWithStatSync,
+} from "./verify_tree_regular_file_io.ts";
+
+const MAX_SEALED_HOLDOUT_FILE_BYTES = 64 * 1024 * 1024;
 
 export const OUT_OF_TREE_SEAL_SCHEMA_VERSION = "loopx_out_of_tree_seal_v0" as const;
 
@@ -143,7 +146,7 @@ export function freezeOutOfTreeSealedHoldout(
       "Out-of-tree sealed holdout destination must reside strictly outside the solver writable workspace",
     );
   }
-  if (existsSync(sealedRoot)) {
+  if (pathPresentSync(sealedRoot)) {
     throw new Error(`Sealed holdout '${options.sealId}' already exists and is immutable`);
   }
 
@@ -159,10 +162,9 @@ export function freezeOutOfTreeSealedHoldout(
     const entries: SealedHoldoutFileEntry[] = [];
     for (const relPath of sortedRelPaths) {
       const srcFile = assertNoSymlinkChain(sourceRoot, relPath);
-      const srcStat = statSync(srcFile);
-      if (!srcStat.isFile()) {
-        throw new Error(`Holdout source '${relPath}' must be a regular file`);
-      }
+      const { bytes, stat: srcStat } = readRegularFileWithStatSync(srcFile, {
+        maxBytes: MAX_SEALED_HOLDOUT_FILE_BYTES,
+      });
 
       const dstFile = path.join(stagingRoot, ...relPath.split("/"));
       const dstDir = path.dirname(dstFile);
@@ -177,16 +179,22 @@ export function freezeOutOfTreeSealedHoldout(
         }
       }
 
-      // Clone with copy-on-write (`COPYFILE_FICLONE`, independent inode) without symlink traversal,
+      // Create an isolated read-only regular file exclusively without symlink traversal,
       // then strip all write bits (`0o555` if executable, `0o444` otherwise) so caller source
       // file permissions (`st_mode`) remain 100% untouched across both failure cleanup and success.
-      copyFileSync(srcFile, dstFile, fsConstants.COPYFILE_FICLONE);
+      const targetMode = (srcStat.mode & 0o111) !== 0 ? 0o555 : 0o444;
+      const dstStat = createExclusiveRegularBytesSync(dstFile, bytes, targetMode);
       stagedFiles.push(dstFile);
-      chmodSync(dstFile, (srcStat.mode & 0o111) !== 0 ? 0o555 : 0o444);
+      chmodSync(dstFile, targetMode);
 
-      const bytes = readFileSync(dstFile);
-      const dstStat = lstatSync(dstFile);
-      if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+      const postStat = lstatSync(dstFile);
+      if (
+        postStat.isSymbolicLink() ||
+        !postStat.isFile() ||
+        postStat.nlink !== 1 ||
+        postStat.dev !== dstStat.dev ||
+        postStat.ino !== dstStat.ino
+      ) {
         throw new Error(`Sealed holdout file '${relPath}' failed post-link verification`);
       }
       entries.push({
@@ -215,11 +223,11 @@ export function freezeOutOfTreeSealedHoldout(
       sealed_root: sealedRoot,
       files: entries,
     };
-    writeFileSync(stagingManifestPath, JSON.stringify(manifest, null, 2), { mode: 0o444 });
+    createExclusiveRegularTextSync(stagingManifestPath, JSON.stringify(manifest, null, 2), 0o444);
     stagedFiles.push(stagingManifestPath);
     chmodSync(stagingManifestPath, 0o444);
 
-    if (existsSync(sealedRoot)) {
+    if (pathPresentSync(sealedRoot)) {
       throw new Error(`Sealed holdout '${options.sealId}' already exists and is immutable`);
     }
     // Atomically publish completed staging directory to final `sealedRoot`.
@@ -235,7 +243,7 @@ export function freezeOutOfTreeSealedHoldout(
 
     return manifest;
   } catch (err) {
-    if (existsSync(stagingRoot)) {
+    if (pathPresentSync(stagingRoot)) {
       for (const d of [...stagingDirs].sort((a, b) => a.length - b.length)) {
         try {
           chmodSync(d, 0o755);
@@ -272,13 +280,34 @@ export function verifyOutOfTreeSealedHoldout(
   solverWritableRoot?: string,
 ): VerifyOutOfTreeHoldoutResult {
   const violations: string[] = [];
-  if (!existsSync(manifest.sealed_root)) {
+  let rootStat;
+  try {
+    rootStat = lstatSync(manifest.sealed_root);
+  } catch {
     return {
       ok: false,
       seal_digest: manifest.seal_digest,
       violations: ["Sealed holdout root directory is missing"],
     };
   }
+  if (rootStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      seal_digest: manifest.seal_digest,
+      violations: ["Sealed holdout root must not be a symbolic link"],
+    };
+  }
+  if (!rootStat.isDirectory()) {
+    return {
+      ok: false,
+      seal_digest: manifest.seal_digest,
+      violations: ["Sealed holdout root is not a directory"],
+    };
+  }
+  if ((rootStat.mode & 0o222) !== 0) {
+    violations.push("Sealed holdout root directory is writable (expected read-only 0o555)");
+  }
+
   const realSealedRoot = realpathSync(manifest.sealed_root);
   if (solverWritableRoot && existsSync(solverWritableRoot)) {
     const realSolverRoot = realpathSync(solverWritableRoot);
@@ -289,25 +318,16 @@ export function verifyOutOfTreeSealedHoldout(
     }
   }
 
-  const rootStat = lstatSync(manifest.sealed_root);
-  if (rootStat.isSymbolicLink()) {
-    violations.push("Sealed holdout root must not be a symbolic link");
-  } else if ((rootStat.mode & 0o222) !== 0) {
-    violations.push("Sealed holdout root directory is writable (expected read-only 0o555)");
-  }
-
   for (const entry of manifest.files) {
     try {
       const filePath = assertNoSymlinkChain(realSealedRoot, entry.relative_path);
-      const st = lstatSync(filePath);
-      if (!st.isFile()) {
-        violations.push(`Sealed entry '${entry.relative_path}' is not a regular file`);
-        continue;
-      }
+      const { bytes, stat: st } = readRegularFileWithStatSync(filePath, {
+        maxBytes: MAX_SEALED_HOLDOUT_FILE_BYTES,
+        requireSingleLink: true,
+      });
       if ((st.mode & 0o222) !== 0) {
         violations.push(`Sealed entry '${entry.relative_path}' is writable (expected 0o444)`);
       }
-      const bytes = readFileSync(filePath);
       const actualSha = sha256Hex(bytes);
       if (actualSha !== entry.sha256 || st.size !== entry.size_bytes) {
         violations.push(`Sealed entry '${entry.relative_path}' content digest drifted`);
