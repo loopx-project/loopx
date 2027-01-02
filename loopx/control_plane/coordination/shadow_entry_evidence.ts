@@ -11,7 +11,7 @@ import {authorityUnicodeCompare, canonicalAuthorityBytes, hasExactAuthorityKeys}
 import {readShadowBootstrapSourcePath, requireShadowCaptureBinding} from "./shadow_management.ts";
 import {OUTBOX_ENTRY_FILE_PATTERN, ShadowLineageError} from "./local_authority_shadow_identity.ts";
 import {legacyCoordinationTodoLockPath, taskLeaseLockPath} from "./legacy_writer_lock_paths.ts";
-import type {CommitEntryRequest, ShadowPartition} from "./local_authority_shadow.ts";
+import type {CommitEntryRequest, ShadowEntryResolution, ShadowPartition} from "./local_authority_shadow.ts";
 import {LOCAL_AUTHORITY_SHADOW_OUTBOX_ENTRY_SCHEMA, LOCAL_AUTHORITY_SHADOW_OUTBOX_COMMIT_SCHEMA} from "./coordination_state_contract.generated.ts";
 
 function requireLineage(condition: unknown, reason: string): asserts condition {
@@ -76,6 +76,41 @@ export async function verifyPendingEntryFiles(request: CommitEntryRequest): Prom
   }
 }
 
+export type MarkerlessResolutionPolicy = "derive_from_source" | "assert_recorded";
+export type MarkerlessRecordedResolution = Exclude<ShadowEntryResolution, "seed">;
+export type MarkerlessOutboxTail = "clean" | "later_or_foreign";
+export type MarkerlessSourceDigestRelation =
+  | "distinct_matches_next" | "distinct_matches_previous" | "ambiguous_equal_digests" | "matches_neither";
+export interface MarkerlessSourceEvidenceObservation {
+  policy: MarkerlessResolutionPolicy;
+  recorded: MarkerlessRecordedResolution;
+  outbox_tail: MarkerlessOutboxTail;
+  digest_relation: MarkerlessSourceDigestRelation;
+}
+export type MarkerlessSourceEvidenceVerdict = Exclude<MarkerlessRecordedResolution, "committed">;
+
+export function observeMarkerlessSourceDigest(
+  observedDigest: string | null, bytesDigest: string | null, previousBytesDigest: string | null,
+): MarkerlessSourceDigestRelation {
+  // Even absence can match both sides of an interrupted no-op.
+  if (bytesDigest === previousBytesDigest) return "ambiguous_equal_digests";
+  if (observedDigest === bytesDigest) return "distinct_matches_next";
+  if (observedDigest === previousBytesDigest) return "distinct_matches_previous";
+  return "matches_neither";
+}
+
+export function classifyMarkerlessSourceEvidence(
+  {policy, recorded, outbox_tail, digest_relation}: MarkerlessSourceEvidenceObservation,
+): MarkerlessSourceEvidenceVerdict {
+  if (outbox_tail !== "clean") return "unproved";
+  if (digest_relation === "distinct_matches_next" &&
+      (policy === "derive_from_source" || recorded === "committed_proven_by_readback"))
+    return "committed_proven_by_readback";
+  if (digest_relation === "distinct_matches_previous" &&
+      (policy === "derive_from_source" || recorded === "abandoned")) return "abandoned";
+  return "unproved";
+}
+
 /** Resolve markerless evidence again under the actual primary lock, and keep
  * that lock through the candidate commit. A caller's earlier observation can
  * have become stale while it crossed the Python/TypeScript process boundary.
@@ -84,40 +119,39 @@ export async function withMarkerlessSourceProof<T>(
   request: CommitEntryRequest,
   binding: Awaited<ReturnType<typeof requireShadowCaptureBinding>>,
   operation: () => Promise<T>,
-  resolutionPolicy: "assert_recorded" | "derive_from_source",
+  resolutionPolicy: MarkerlessResolutionPolicy,
 ): Promise<T> {
   if (request.entry.committed_sha256 !== null) return await operation();
   const entry = request.entry;
   const proveAndCommit = async (sourcePath: string): Promise<T> => {
     await verifyPendingEntryFiles(request);
     const directory = join(request.runtime_root, "authority-shadow", "outbox", request.goal_id, entry.partition);
-    for (const item of await readdir(directory, { withFileTypes: true })) {
-      requireLineage(item.isFile() && !item.isSymbolicLink(), "source_transaction_unproved");
-      if (item.name === "drain-cursor.json") continue;
+    const clean = (await readdir(directory, { withFileTypes: true })).every(item => {
+      if (!item.isFile() || item.isSymbolicLink()) return false;
+      if (item.name === "drain-cursor.json") return true;
       const match = OUTBOX_ENTRY_FILE_PATTERN.exec(item.name);
-      requireLineage(match !== null && Number(match[1]) <= entry.seq &&
-        (Number(match[1]) !== entry.seq || match[2] === entry.entry_id), "source_transaction_unproved");
-    }
+      return match !== null && Number(match[1]) <= entry.seq &&
+        (Number(match[1]) !== entry.seq || match[2] === entry.entry_id);
+    });
     let source: Buffer | null = null;
-    try { source = await readFile(sourcePath); } catch (error) {
+    try { if (clean) source = await readFile(sourcePath); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const digest = source === null ? null : `sha256:${createHash("sha256").update(source).digest("hex")}`;
+    requireLineage(entry.resolution !== "seed", "source_transaction_unproved");
+    const verdict = classifyMarkerlessSourceEvidence({
+      policy: resolutionPolicy, recorded: entry.resolution,
+      outbox_tail: clean ? "clean" : "later_or_foreign",
+      digest_relation: observeMarkerlessSourceDigest(digest, entry.source.bytes_digest, entry.source.previous_bytes_digest),
+    });
+    requireLineage(verdict !== "unproved", "source_transaction_unproved");
     if (resolutionPolicy === "derive_from_source") {
-      // Only the source owner under its primary lock may choose a resolution.
-      // Equality with both versions cannot distinguish an interrupted no-op.
-      requireLineage(entry.source.bytes_digest !== entry.source.previous_bytes_digest,
-        "source_transaction_unproved");
-      if (digest === entry.source.bytes_digest) entry.resolution = "committed_proven_by_readback";
-      else if (digest === entry.source.previous_bytes_digest) {
-        entry.resolution = "abandoned";
+      entry.resolution = verdict;
+      if (verdict === "abandoned") {
         request.partition_projection = null;
         request.partition_digest = null;
-      } else throw new ShadowLineageError("source_transaction_unproved");
+      }
     }
-    const expected = entry.resolution === "abandoned" ? entry.source.previous_bytes_digest : entry.source.bytes_digest;
-    requireLineage((entry.resolution === "abandoned" || entry.resolution === "committed_proven_by_readback") &&
-      digest === expected, "source_transaction_unproved");
     return await operation();
   };
   // Do not wait behind a primary writer while holding maintenance exclusion.
