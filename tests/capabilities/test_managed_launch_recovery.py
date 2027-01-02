@@ -178,6 +178,22 @@ def test_lost_chat_reply_advances_only_from_original_settlement(
     # that the original transaction finished with its artifacts intact.
     _, root = managed_progress.native_goal_source(runtime, actor["goal_id"])
     runs = root / "goals" / actor["goal_id"] / "runs"
+    if not portfolio:
+        # The original single task cannot yield paid progress without its
+        # debit. A missing row must not trigger a scan of unrelated journals.
+        index = runs / "index.jsonl"
+        snapshot = index.read_bytes()
+        kept = [line for line in snapshot.splitlines(keepends=True)
+                if json.loads(line)["classification"] != "quota_slot_spent"]
+        assert len(kept) == len(snapshot.splitlines()) - 1
+        try:
+            index.write_bytes(b"".join(kept))
+            with monkeypatch.context() as unpaid:
+                unpaid.setattr(managed_progress, "find_loopx_turn_key_by_instance",
+                               lambda *a, **kw: pytest.fail("scanned journals without a debit"))
+                assert recover() is None
+        finally:
+            index.write_bytes(snapshot)
     transaction, = (runs / ".transactions" / "quota-spend").glob("*.json")
     committed = transaction.read_bytes()
     record = json.loads(committed)

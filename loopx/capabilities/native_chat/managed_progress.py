@@ -413,6 +413,8 @@ def _lost_reply(
     *, held: Mapping[str, object] | None = None,
 ) -> ProgressReadback | None:
     """The Chat worker exited without returning a native receipt. Never infer a retry."""
+    from ...control_plane.goals.goal_ref_validation import exact_goal_ref
+    from ...control_plane.quota.settlement import read_quota_spend_precheck
     from .managed_retry import _interruption_trace, advancement_operation, choice_operation, owns_attempt
 
     request = turn.get("loopx_request")
@@ -443,6 +445,20 @@ def _lost_reply(
     results = [e["payload"] for e in events if e["kind"] == "native_loopx.result"]
     if len(results) > 1 or (results and (not isinstance(results[0], Mapping) or results[0].get("ok") is not True)):
         return None
+    # A lost reply needs a confirmed debit. Reject an unpaid attempt
+    # before scanning journals; only the journal can bind an unresolved choice.
+    todo = held["todo_id"] if held is not None else request.get("todo_id")
+    if todo is not None:
+        actor = request["actor"]
+        goal, instance = actor["goal_id"], actor.get("goal_instance_id")
+        registry, root = native_goal_source(controller, goal)
+        debit = read_quota_spend_precheck(
+            root, registry_path=registry, goal_id=goal, agent_id=actor["agent_id"], todo_id=todo,
+            turn_instance_id=request["turn_instance_id"],
+            goal_ref=exact_goal_ref(goal, instance) if instance is not None else None,
+        )
+        if not debit or not debit.spend_run_present:
+            return None
     recovered = _committed_progress(controller, turn, None, held=held, saved=results[0] if results else None)
     if not results or not recovered:
         return recovered
@@ -452,8 +468,6 @@ def _lost_reply(
 
 def release_settled_holds(service: Any, actor: dict[str, Any], todos: set[str]) -> bool:
     """Reconcile by exact operation, even after a restart or unrelated later replies."""
-    from ...control_plane.goals.goal_ref_validation import exact_goal_ref
-    from ...control_plane.quota.settlement import read_quota_spend_precheck
     from ...control_plane.turn_driver.lane_fence import agent_lane_lock
     from ...control_plane.work_items.task_lease import inspect_task_lease
     from ...managed_runtime.task_lease import release_execution_lease
@@ -480,15 +494,7 @@ def release_settled_holds(service: Any, actor: dict[str, Any], todos: set[str]) 
                 if not _committed_progress(service.controller, turn, result, held=lease):
                     continue
             elif turn.get("status") == "failed":
-                # A missing debit rules out retirement without a journal scan.
-                # A present debit still needs the original Turn and generation.
-                instance = actor.get("goal_instance_id")
-                debit = read_quota_spend_precheck(
-                    root, registry_path=registry, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=key,
-                    goal_ref=exact_goal_ref(goal, instance) if instance is not None else None,
-                )
-                if (not debit or not debit.spend_run_present
-                        or not _lost_reply(service.controller, service.store, turn, held=lease)):
+                if not _lost_reply(service.controller, service.store, turn, held=lease):
                     continue
             else:
                 continue
