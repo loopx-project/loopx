@@ -273,6 +273,12 @@ interface ImportedDecisionSummary {
   decidedAt: string;
 }
 
+function hasActiveProposalWithFingerprint(queue: QueueState, fingerprint: string, excludeProposalId?: string): boolean {
+  return queue.proposals.some(
+    p => p.status === "open" && p.fingerprint === fingerprint && (excludeProposalId === undefined || p.proposal_id !== excludeProposalId),
+  );
+}
+
 function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unknown, now: string): boolean {
   if (rawImport === undefined || rawImport === null) return false;
   const imp = obj(rawImport, "imported_dreaming");
@@ -374,7 +380,7 @@ function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unk
     const freq = typeof src.normalized.frequency_count === "number" ? src.normalized.frequency_count : undefined;
     const turns = typeof src.normalized.sample_human_turns === "number" ? src.normalized.sample_human_turns : undefined;
     if (!histDec) {
-      if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns) || queue.proposals.some(p => p.status === "open" && p.fingerprint === fp) || queue.proposals.filter(p => p.status === "open").length >= MAX_ACTIVE_SUGGESTIONS_PER_GOAL) continue;
+      if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns) || hasActiveProposalWithFingerprint(queue, fp) || queue.proposals.filter(p => p.status === "open").length >= MAX_ACTIVE_SUGGESTIONS_PER_GOAL) continue;
       need(queue.proposals.length < LIMITS.proposals, "proposal capacity exceeded");
       queue.proposals.push({...src.normalized, content_digest: src.contentDigest, status: "open", adopted_todo_id: null, revision: 1, created_at: src.createdAt, updated_at: src.createdAt, imported_from_dreaming: true});
       changed = true;
@@ -510,7 +516,7 @@ export async function executeGoalSuggestions(
           suppressedIds.push(pid);
           continue;
         }
-        if (queue.proposals.some(p => p.status === "open" && p.fingerprint === fp)) continue;
+        if (hasActiveProposalWithFingerprint(queue, fp)) continue;
         const openCount = queue.proposals.filter(p => p.status === "open").length;
         need(openCount < MAX_ACTIVE_SUGGESTIONS_PER_GOAL && queue.proposals.length < LIMITS.proposals,
           "active SuggestionProposal cap (5) reached for this Goal", "suggestion_active_cap_reached");
@@ -551,6 +557,8 @@ export async function executeGoalSuggestions(
         need(false, "deferred proposal must be reopened before a new decision", "suggestion_deferred_requires_reopen");
       } else if (decision === "reopen") {
         need(curStatus === "deferred", "only a deferred proposal can be reopened", "suggestion_invalid_transition");
+        need(!hasActiveProposalWithFingerprint(queue, String(proposal.fingerprint), pid),
+          `active proposal with fingerprint ${proposal.fingerprint} already exists`, "suggestion_active_fingerprint_conflict");
         need(queue.proposals.filter(p => p.status === "open").length < MAX_ACTIVE_SUGGESTIONS_PER_GOAL,
           "active SuggestionProposal cap (5) reached for this Goal", "suggestion_active_cap_reached");
         proposal.status = "open"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;

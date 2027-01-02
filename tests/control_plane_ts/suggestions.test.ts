@@ -79,7 +79,34 @@ for (const provider of ["file", "sqlite"] as const) {
 
     const reopened = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "reopen-2", proposal_id: "sug_2", decision: "reopen"});
     assert.equal(reopened.ok, true);
-    const revBeforeRace = String(reopened.provider_revision);
+
+    // Re-proposing a deferred proposal's fingerprint while deferred opens the new proposal, and reopening
+    // the deferred one must fail closed without duplicating the active fingerprint or mutating store state.
+    const reproposedSameFp = await executeGoalSuggestions(store, {
+      operation: "propose", goal_id: goalId, operation_id: "repropose-fp3",
+      candidates: [sampleCandidate(30, {fingerprint: "fp_issue_3"})],
+    });
+    assert.equal(reproposedSameFp.ok, true);
+    assert.deepEqual(reproposedSameFp.accepted_proposal_ids, ["sug_30"]);
+    const beforeConflictInspect = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
+    const reopenDupFp = await executeGoalSuggestions(store, {
+      operation: "decide", goal_id: goalId, operation_id: "reopen-dup-fp3", proposal_id: "sug_3", decision: "reopen",
+    });
+    assert.equal(reopenDupFp.ok, false);
+    assert.equal(reopenDupFp.reason_code, "suggestion_active_fingerprint_conflict");
+    const afterConflictInspect = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
+    assert.equal(afterConflictInspect.provider_revision, beforeConflictInspect.provider_revision);
+    assert.equal(afterConflictInspect.queue_revision, beforeConflictInspect.queue_revision);
+    assert.equal(
+      (afterConflictInspect.active_proposals as JsonObject[]).filter(p => p.fingerprint === "fp_issue_3").length,
+      1,
+    );
+    assert.equal(
+      (afterConflictInspect.proposals as JsonObject[]).find(p => p.proposal_id === "sug_3")?.status,
+      "deferred",
+    );
+
+    const revBeforeRace = String(afterConflictInspect.provider_revision);
     const dismissed = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "dismiss-2", proposal_id: "sug_2", decision: "reject", reason: "Low priority noise", expected_provider_revision: revBeforeRace});
     assert.equal(dismissed.ok, true);
     const staleAdopt = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "stale-adopt-2", proposal_id: "sug_2", decision: "adopt", expected_provider_revision: revBeforeRace});
