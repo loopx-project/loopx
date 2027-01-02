@@ -1084,12 +1084,13 @@ def _slot_meets_active_target(row: dict[str, Any], target: int | None) -> bool:
 
 def _read_finished_slot(
     directory: Path, identity: dict[str, Any], target: int | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     path = directory / "slot-summary.json"
     if directory.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("Cannot resume an incomplete clone; preserve it for driver recovery")
     with clone_exclusive_lock(directory):
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        saved = json.loads(raw.decode("utf-8"))
         binding = directory / "clone-binding.json"
         if binding.is_symlink() or not binding.is_file():
             raise ValueError("Cannot resume without the original clone binding")
@@ -1108,7 +1109,8 @@ def _read_finished_slot(
             raise ValueError(f"Cannot reuse a slot without a finite {key}")
     if not _slot_meets_active_target(saved, target):
         raise ValueError("Cannot reuse a short or unmeasured slot; preserve it for driver recovery")
-    return saved
+    # Bind the bytes actually parsed, even if another writer later replaces the file.
+    return saved, hashlib.sha256(raw).hexdigest()
 
 
 def run_ckpt_ablation(
@@ -1127,11 +1129,21 @@ def run_ckpt_ablation(
     score_direction: str = "higher_is_better",
     slot_budget: SlotBudgetPolicy | None = None,
     resume: bool = False,
+    resume_slot_hashes: Callable[[str], dict[int, str]] | None = None,
     min_active_hours_per_slot: float | None = None,
     watched_tmp_paths: list[Path] | tuple[Path, ...] | None = None,
     tmp_quarantine_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
+    """Verify the checkpoint and run isolated ABBA clones.
+
+    Real subscription resumes require a read-only evidence provider. Under the
+    schedule lock, it receives plan_sha256 and returns the complete settlement
+    inventory keyed by one-based slot index, with lowercase SHA-256 digests
+    of the original slot-summary.json bytes. Verify retained clocks, scores
+    and effect ownership independently before returning these pins. Never
+    derive expected hashes from the mutable summaries being checked. Raise
+    on missing evidence. An empty mapping attests no settled slots.
+    """
     if type(resume) is not bool:
         raise ValueError("resume must be a boolean")
     if min_active_hours_per_slot is not None and (
@@ -1175,6 +1187,9 @@ def run_ckpt_ablation(
     target = slot_budget.active_compute_seconds if slot_budget is not None else None
     plan_path = output_dir / "ablation-plan.json"
     existing = output_dir.exists()
+    if resume and (evidence_tier == "long_horizon_real_subscription" or resume_slot_hashes is not None):
+        if not existing or not callable(resume_slot_hashes):
+            raise ValueError("Cannot resume without the original output directory and resume_slot_hashes")
     if existing and not resume:
         raise ValueError(f"Ablation output directory already exists: {output_dir}")
     if existing and (not plan_path.is_file() or plan_path.is_symlink()):
@@ -1192,7 +1207,7 @@ def run_ckpt_ablation(
 
         audit_log_path = output_dir / "tmp-quarantine.jsonl" if tmp_quarantine_dir is not None else None
         quarantine_events_total = 0
-        resumed = 0
+        cached_hashes: dict[int, str] = {}
         prepared = []
         # Check every existing slot before a single new driver call, even after a gap.
         for slot in plan["slots"]:
@@ -1218,9 +1233,17 @@ def run_ckpt_ablation(
             }
             cached = None
             if clone_dir.exists() or clone_dir.is_symlink():
-                cached = _read_finished_slot(clone_dir, identity, target)
-                resumed += 1
+                cached, cached_hashes[index] = _read_finished_slot(clone_dir, identity, target)
             prepared.append((slot, clone_dir, identity, cached))
+
+        if resume and resume_slot_hashes is not None:
+            expected = resume_slot_hashes(plan["plan_sha256"])
+            if (
+                type(expected) is not dict
+                or any(type(k) is not int or type(v) is not str for k, v in expected.items())
+                or expected != cached_hashes
+            ):
+                raise ValueError("Cannot resume: settled slot inventory or summary digest mismatch")
 
         slot_results: list[dict[str, Any]] = []
         for slot, clone_dir, identity, cached in prepared:
@@ -1275,7 +1298,7 @@ def run_ckpt_ablation(
         )
         summary["compute_boundary_check"] = compute_check
         summary["resume_used"] = resume
-        summary["resumed_slot_count"] = resumed
+        summary["resumed_slot_count"] = len(cached_hashes)
         summary["tmp_quarantine_events_count"] = quarantine_events_total
         if min_active_hours_per_slot is not None:
             summary["min_active_hours_per_slot"] = float(min_active_hours_per_slot)
