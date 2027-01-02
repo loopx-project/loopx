@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import {mkdtemp} from "node:fs/promises";
+import {spawnSync} from "node:child_process";
+import {mkdtemp, readFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname, join} from "node:path";
 import test from "node:test";
 
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import {closeSqliteAuthorityHandles} from "../../loopx/control_plane/coordination/sqlite_authority_pool.ts";
 import {sqliteRuntimeIdentity} from "../../loopx/control_plane/coordination/sqlite_runtime.ts";
 import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {TODO_DOMAIN_ITEM_SCHEMA, TODO_DOMAIN_READ_RECORD_SCHEMA, TODO_DOMAIN_RECORD_CONTRACT} from
@@ -16,12 +18,89 @@ import {executeCoordinationTodoUpdate, type CoordinationTodoUpdateInput} from
 import {executeCoordinationTodoTerminalLifecycle, type CoordinationTodoTerminalLifecycleInput} from
   "../../loopx/control_plane/coordination/todo_terminal_lifecycle.ts";
 import {leaseOwnerRejection} from "../../loopx/control_plane/work_items/task_lease_eligibility.ts";
+import {ownerAdministrativeRepositoryRejection} from "../../loopx/control_plane/work_items/task_lease_repository.ts";
+import {classifyPauseResumeLeaseAdmission, pauseResumeLeaseRejection} from
+  "../../loopx/control_plane/coordination/todo_deferred_lifecycle.ts";
 
 const NOW = new Date("2026-09-05T23:00:00Z");
 const GOAL = "synthetic-goal";
 const TODO = "todo_task";
 const OWNER = "agent-a";
 const AGENTS = [OWNER, "agent-b"];
+const REPO = "git:github.com/team/a";
+const ALIAS = "git:github.com/Team/A";
+const OTHER = "git:github.com/team/b";
+
+function* flags() {
+  for (let mask = 0; mask < 32; mask++) yield [1, 2, 4, 8, 16].map(bit => Boolean(mask & bit));
+}
+
+function* admissionCells() {
+  for (const kind of ["blocked", "deferred_resume"] as const)
+  for (const actorState of ["registered", "unscoped_zero_agent", "unregistered"] as const)
+  for (const leaseState of ["absent", "released", "expired", "active"] as const)
+  for (const [hasExplicitProof, proofValidated, sameLeaseOwner, allowCurrentHolder, repositoryAligned] of flags()) {
+    const actual = classifyPauseResumeLeaseAdmission({kind, actorState, hasExplicitProof, proofValidated,
+      leaseState, sameLeaseOwner, allowCurrentHolder, repositoryAligned});
+    const args = ["." + kind, "." + actorState, hasExplicitProof, proofValidated, "." + leaseState,
+      sameLeaseOwner, allowCurrentHolder, repositoryAligned].join(", ");
+    const resume = kind === "deferred_resume";
+    const expected = actorState === "unregistered" ? "actor_not_registered"
+      : hasExplicitProof && (resume || !proofValidated) ? "execution_proof_not_allowed"
+      : leaseState === "absent" ? null
+      : !repositoryAligned ? "lease_repository_divergence"
+      : leaseState === "active" && (resume || !sameLeaseOwner || !allowCurrentHolder) ? "active_lease"
+      : actorState === "registered" ? null : "actor_not_registered";
+    yield {args, actual, expected};
+  }
+}
+
+function* repositoryCells() {
+  for (const bits of flags()) {
+    const [released, present, same, claimed, matches] = bits;
+    const actual = ownerAdministrativeRepositoryRejection(
+      {task_repository: matches ? ALIAS : OTHER, claimed_by: claimed ? OWNER : null},
+      {write_repository: REPO, status: released ? "released" : "active", owner: same ? OWNER : "agent-b"},
+      present ? OWNER : null);
+    const expected = matches || (released && present && same && claimed) ? null : "lease_repository_divergence";
+    yield {args: bits.join(", "), actual, expected};
+  }
+}
+
+test("pause/resume admission covers 768 decisions and 32 repository observations", () => {
+  const decisions = [...admissionCells()], repositories = [...repositoryCells()];
+  assert.equal(new Set(decisions.map(c => c.args)).size, 768);
+  assert.equal(new Set(repositories.map(c => c.args)).size, 32);
+  for (const {args, actual, expected} of [...decisions, ...repositories]) assert.equal(actual, expected, args);
+});
+
+test("Lean verifies all 800 TypeScript decisions", async t => {
+  const model = await readFile(new URL("../models/pause_resume_admission/PauseResumeAdmission.lean", import.meta.url), "utf8");
+  const witnesses = [
+    ...Array.from(admissionCells(), ({args, actual}) =>
+      `example : classify ⟨${args}⟩ = ${actual === null ? "none" : "some ." + actual} := rfl`),
+    ...Array.from(repositoryCells(), ({args, actual}) =>
+      `example : repoAligned ⟨${args}⟩ = ${actual === null} := rfl`),
+  ];
+  assert.equal(witnesses.length, 800);
+  const result = spawnSync(process.env.LEAN_BIN ?? "lean", ["-DwarningAsError=true", "--stdin"], {
+    encoding: "utf8", input: [model, "open PauseResumeAdmission", ...witnesses].join("\n"),
+  });
+  if (result.error && "code" in result.error && result.error.code === "ENOENT") return t.skip("Lean is not installed");
+  assert.ifError(result.error);
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.doesNotMatch(output, /depends on axioms/);
+});
+
+test("actor and proof refusals precede lease decoding, corrupt expiry precedes drift", () => {
+  const input = {...resume("probe"), kind: "deferred_resume" as const, todo: {task_repository: OTHER},
+    lease_idempotency_key: "stale", lease_expected_version: null, lease: {}};
+  assert.equal(pauseResumeLeaseRejection({...input, registered_agents: []})?.code, "actor_not_registered");
+  assert.equal(pauseResumeLeaseRejection(input)?.code, "deferred_resume_execution_proof_not_allowed");
+  assert.throws(() => pauseResumeLeaseRejection({...input, lease_idempotency_key: null,
+    lease: {...oldLease("active", "invalid"), write_repository: REPO}}), /expires_at/);
+});
 
 async function seeded(provider: "file" | "sqlite", overrides: JsonObject = {}, lease?: JsonObject) {
   const root = await mkdtemp(join(tmpdir(), `loopx-deferred-${provider}-`));
@@ -73,12 +152,87 @@ function oldLease(status: "active" | "released", expires_at: string): JsonObject
     version: 3, lease_epoch: 2, write_scopes: [], acquire_ttl_seconds: 900};
 }
 
+function reopen(store: FileAuthorityStore | SqliteAuthorityStore) {
+  if (store instanceof FileAuthorityStore) return new FileAuthorityStore(store.directory, GOAL, {existingOnly: true});
+  closeSqliteAuthorityHandles(store.path);
+  return new SqliteAuthorityStore(dirname(store.path), GOAL, {existingOnly: true});
+}
+
+async function assertDriftRejected(store: FileAuthorityStore | SqliteAuthorityStore,
+  lifecycle: CoordinationTodoUpdateInput, edit: CoordinationTodoUpdateInput) {
+  const before = await read(store);
+  for (const input of [lifecycle, edit]) {
+    for (const dry_run of [true, false]) {
+      const result = await executeCoordinationTodoUpdate(store, {...input, dry_run});
+      assert.equal(result.status, "failed", JSON.stringify(result));
+      if (input === lifecycle) assert.equal(result.reason_code, "lease_repository_divergence");
+      assert.equal((result.recovery as JsonObject).retry, undefined);
+    }
+  }
+  const fresh = reopen(store);
+  assert.deepEqual(await read(fresh), before);
+  for (const input of [lifecycle, edit]) assert.equal((await fresh.readReceipt(input.operation_id)).status, "missing");
+  const scan = await fresh.scanCommitted(before.cursor, 2);
+  assert.equal(scan.status, "page");
+  assert.deepEqual(scan.transactions, []);
+}
+
 const sqliteSkip = sqliteRuntimeIdentity().sqlite_authority_qualified
   ? false : "requires the qualified SQLite runtime";
 
 for (const provider of ["file", "sqlite"] as const) {
   const providerTest = (name: string, run: () => Promise<void>) =>
     test(name, {skip: provider === "sqlite" && sqliteSkip}, run);
+  const expired = {...oldLease("active", "2026-09-05T22:30:00Z"), write_repository: REPO};
+  const released = {...expired, status: "released"};
+
+  providerTest(`${provider}: divergent deferred history blocks resume and wait-revision retry after restart`, async () => {
+    for (const [claimed_by, lease] of [[OWNER, expired], [OWNER, {...released, owner: "agent-b"}],
+      [null, released]] as const) {
+      const store = await seeded(provider, {claimed_by, task_repository: OTHER}, lease);
+      await assertDriftRejected(store, resume("resume-drift"), {...resume("revise-drift"),
+        planning_intent: {status: "deferred", resume_when: "resume_at:2026-09-06T01:00:00Z", reason: "Later"}});
+    }
+  });
+
+  providerTest(`${provider}: blocked recovery cannot recommend a divergent reopen`, async () => {
+    const store = await seeded(provider, {status: "blocked", done: false, task_repository: OTHER}, expired);
+    const input = {...resume("reopen-drift"), planning_intent: {status: "open", reason: "Dependency resolved"}};
+    await assertDriftRejected(store, input, {...input, operation_id: "bundled-drift", patch: {text: "Revised"}});
+  });
+
+  providerTest(`${provider}: aligned expiry and released owner history each resume exactly once across restart`, async () => {
+    for (const [task_repository, lease] of [[ALIAS, expired], [OTHER, released]] as const) {
+      const store = await seeded(provider, {task_repository}, lease);
+      const before = await read(store);
+      const input = resume("resume-history");
+      const applied = await executeCoordinationTodoUpdate(store, input);
+      assert.equal(applied.status, "applied", JSON.stringify(applied));
+      const fresh = reopen(store);
+      const after = await read(fresh);
+      assert.equal((after.head.todos as JsonObject[])[0].status, "open");
+      const retired = (after.head.leases as JsonObject[])[0];
+      assert.equal(retired.status, "released");
+      if (lease === released) assert.deepEqual(retired, released);
+      assert.notEqual(after.cursor, before.cursor);
+      assert.equal(after.cursor, applied.cursor);
+      const receipt = await fresh.readReceipt(input.operation_id);
+      assert.equal(receipt.status, "found");
+      assert.equal(receipt.cursor, after.cursor);
+      assert.equal(receipt.provider_revision, after.provider_revision);
+      const replay = await executeCoordinationTodoUpdate(fresh, input);
+      assert.equal(replay.status, "replayed");
+      assert.equal(replay.changed, false);
+      assert.deepEqual(await read(fresh), after);
+      const scan = await fresh.scanCommitted(before.cursor, 2);
+      assert.equal(scan.status, "page");
+      assert.deepEqual(scan.transactions.map(tx => tx.operation_id), [input.operation_id]);
+      assert.equal(scan.transactions[0].cursor, after.cursor);
+      assert.deepEqual(scan.transactions[0].receipts, receipt.receipts);
+      assert.deepEqual(scan.transactions[0].projection, after.head);
+    }
+  });
+
   providerTest(`${provider}: deferred resume is one CAS transition and never grants execution`, async () => {
     const store = await seeded(provider);
     const before = await read(store);
