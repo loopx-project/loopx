@@ -58,7 +58,7 @@ def main() -> int:
     )
     receipts: list[dict[str, object]] = []
     with TemporaryDirectory(prefix="loopx-doubao-terminal-settlement-") as temp_dir:
-        temp_root = Path(temp_dir)
+        temp_root = Path(temp_dir).resolve()
         for attempt in range(1, args.attempts + 1):
             run_id = f"{args.qualification_id}:r{attempt}"
             run_digest = sha256(run_id.encode("utf-8")).hexdigest()[:16]

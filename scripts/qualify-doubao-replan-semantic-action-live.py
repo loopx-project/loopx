@@ -49,7 +49,7 @@ def main() -> int:
     with TemporaryDirectory(prefix="loopx-doubao-replan-semantic-") as temp_dir:
         result = actor.qualify(
             qualification_id=args.qualification_id,
-            fixture_root=Path(temp_dir),
+            fixture_root=Path(temp_dir).resolve(),
             required_vision=args.required_vision,
         )
     result["source"] = source
