@@ -325,7 +325,6 @@ def test_vt_todo_01_goal_todo_lifecycle_and_boundary_validation(tmp_path: Path) 
         "Verified via black-box CLI contract",
         "--next-agent-todo",
         "Follow-up verification item",
-        "--execute",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -662,7 +661,6 @@ def test_vt_turn_01_quota_admission_replay_and_settlement_binding(tmp_path: Path
         "--evidence",
         "Premature completion before writeback",
         "--no-follow-up",
-        "--execute",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -746,7 +744,6 @@ def test_vt_turn_01_quota_admission_replay_and_settlement_binding(tmp_path: Path
         "--evidence",
         "Verified portable contract",
         "--no-follow-up",
-        "--execute",
         cwd=project_dir,
         home_dir=home_dir,
     )
