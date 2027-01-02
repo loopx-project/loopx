@@ -1,20 +1,54 @@
 /** Shared ownership migration rules; store promotion and policy upgrade use one owner. */
 import type {JsonObject} from "../effect_program.ts";
 import {requireStringLiteral} from "../runtime_decode.ts";
-import {canonicalAuthoritySha256} from "./authority_store_codec.ts";
 import {
-  indexCoordinationProjection,
-  validateCoordinationTodoReadModel,
-} from "./coordination_projection.ts";
+  AuthorityStoreProtocolError, canonicalAuthorityObjectList, canonicalAuthoritySha256, requireAuthorityStoreId,
+} from "./authority_store_codec.ts";
+import {CoordinationProjectionRead} from "./coordination_projection.ts";
 import {
   HANDOFF_MODES,
   type HandoffMode,
 } from "./handoff_mode_policy.ts";
 import {canonicalTaskLease, canonicalLeaseTodoFact} from "./task_lease_state.ts";
+import {leaseRepositoryRejection} from "../work_items/task_lease_repository.ts";
 import {leaseOwnerRejection} from "../work_items/task_lease_eligibility.ts";
 import {leaseEpoch, leaseIsActive, leaseVersion} from "../work_items/task_lease_acquire.ts";
 import {normalizeRegisteredTodoAgents, normalizeTodoAgent} from "./todo_agents.ts";
 import {coordinationTodoWriteScopes} from "./todo_write_scopes.ts";
+
+export type HandoffPolicyLeaseStatus = "active" | "released";
+export type HandoffPolicyLeaseDisposition = "preserved_released" | "preserved_active" | "preserved_expired" | "conflict";
+export type HandoffPolicyLeaseConflictKind = "active_lease_incompatible_with_soft_claim" | "active_lease_not_safe_to_preserve";
+
+export interface HandoffPolicyLeaseMigrationObservation {
+  readonly validate_ownership: boolean;
+  readonly target_mode: HandoffMode;
+  readonly lease_status: HandoffPolicyLeaseStatus;
+  readonly lease_time_active: boolean;
+  readonly owner_eligible: boolean;
+  readonly scope_match: boolean;
+  readonly repository_match: boolean;
+}
+
+export type HandoffPolicyLeaseMigrationVerdict =
+  | {readonly disposition: Exclude<HandoffPolicyLeaseDisposition, "conflict">; readonly conflict_kind: null}
+  | {readonly disposition: "conflict"; readonly conflict_kind: HandoffPolicyLeaseConflictKind};
+
+export function classifyHandoffPolicyLeaseMigration(
+  observation: HandoffPolicyLeaseMigrationObservation,
+): HandoffPolicyLeaseMigrationVerdict {
+  if (observation.lease_status === "released") return {disposition: "preserved_released", conflict_kind: null};
+  // Expiry alone cannot prove the Host stopped. A downgrade must retain its fence.
+  if (observation.validate_ownership && observation.target_mode === "soft_claim") {
+    return {disposition: "conflict", conflict_kind: "active_lease_incompatible_with_soft_claim"};
+  }
+  if (!observation.lease_time_active) return {disposition: "preserved_expired", conflict_kind: null};
+  if (observation.validate_ownership &&
+      !(observation.owner_eligible && observation.scope_match && observation.repository_match)) {
+    return {disposition: "conflict", conflict_kind: "active_lease_not_safe_to_preserve"};
+  }
+  return {disposition: "preserved_active", conflict_kind: null};
+}
 
 export interface HandoffPolicyMigrationPlan {
   readonly ready: boolean;
@@ -36,11 +70,26 @@ export function planHandoffPolicyMigration(
   validateOwnership = true,
 ): HandoffPolicyMigrationPlan {
   const registeredAgents = normalizeRegisteredTodoAgents(registeredAgentsValue);
-  const indexed = indexCoordinationProjection(head, goalId);
-  validateCoordinationTodoReadModel(head, goalId);
+  const read = new CoordinationProjectionRead(head, goalId);
+  const {todos} = read.todoIndex;
+  let leases: ReadonlyMap<string, JsonObject>;
+  let graphError: AuthorityStoreProtocolError | undefined;
+  try {
+    leases = read.coordinationIndex.leases;
+  } catch (error) {
+    // A dangling edge fails indexing before we can report todo_not_found.
+    // Inspect the original rows for diagnostics only, never to authorize a write.
+    if (!validateOwnership || !(error instanceof AuthorityStoreProtocolError) || !Array.isArray(head.leases)) throw error;
+    graphError = error;
+    const rows = canonicalAuthorityObjectList(head.leases, "projection.leases");
+    const diagnostic = new Map(rows.map(row => [requireAuthorityStoreId(row.todo_id, "lease.todo_id"), row]));
+    if (diagnostic.size !== rows.length) throw error;
+    leases = diagnostic;
+  }
+  read.validateTodoReadModel();
   const previousMode = requireStringLiteral(head.handoff_mode ?? "legacy", HANDOFF_MODES, "source handoff_mode");
   const conflicts: JsonObject[] = [];
-  const preservedClaims = [...indexed.todos.values()]
+  const preservedClaims = [...todos.values()]
     .filter((todo) => todo.archive_state === "active" && todo.done !== true &&
       typeof todo.claimed_by === "string" && todo.claimed_by.trim().length > 0)
     .map((todo) => {
@@ -64,48 +113,34 @@ export function planHandoffPolicyMigration(
     });
 
   const leaseDispositions: JsonObject[] = [];
-  for (const [todoId, rawLease] of indexed.leases) {
+  let orphanConflict = false;
+  for (const [todoId, rawLease] of leases) {
     const lease = canonicalTaskLease(rawLease, goalId, todoId);
     const active = leaseIsActive(lease, observedAt);
-    let disposition = lease.status === "released"
-      ? "preserved_released"
-      : active ? "preserved_active" : "preserved_expired";
-    // An expired execution token is historical, but its active status does not
-    // prove the Host stopped. A downgrade must not remove its execution fence.
-    if (validateOwnership && lease.status === "active" && targetMode === "soft_claim") {
-      conflicts.push({
-        kind: "active_lease_incompatible_with_soft_claim",
-        reason_code: "active_lease_incompatible_with_soft_claim",
-        todo_id: todoId,
-        owner: lease.owner,
-        target_mode: targetMode,
-      });
-      disposition = "conflict";
-    } else if (validateOwnership && active) {
-      const todo = canonicalLeaseTodoFact(indexed.todos.get(todoId));
-      const owner = normalizeTodoAgent(lease.owner, "lease.owner");
-      const rejection = leaseOwnerRejection(todo, owner, registeredAgents);
-      const expectedScopes = coordinationTodoWriteScopes(indexed.todos.get(todoId)!);
-      const observedScopes = Array.isArray(lease.write_scopes) ? lease.write_scopes : [];
-      // Required scopes are task requirements, not the lease's exact grant.
-      // Standalone acquire can declare additional scopes (including when the
-      // Todo declares none). Preserve that grant verbatim; require each named
-      // requirement without inventing glob containment or widening the lease.
-      const scopeMatch = expectedScopes.every(scope => observedScopes.includes(scope));
-      if (rejection !== null || !scopeMatch) {
-        conflicts.push({
-          kind: "active_lease_not_safe_to_preserve",
-          todo_id: todoId,
-          owner,
-          reason_code: rejection ?? "active_lease_scope_mismatch",
-          scope_match: scopeMatch,
-        });
-        disposition = "conflict";
-      }
-      // Validate both fencing counters even when they are zero/defaulted.
-      leaseVersion(lease);
-      leaseEpoch(lease);
+    const rawTodo = todos.get(todoId);
+    const validateActive = validateOwnership && active;
+    const ownerRejection = validateActive
+      ? leaseOwnerRejection(canonicalLeaseTodoFact(rawTodo), normalizeTodoAgent(lease.owner, "lease.owner"), registeredAgents)
+      : null;
+    const repositoryRejection = validateActive ? leaseRepositoryRejection(rawTodo, lease) : null;
+    const granted = Array.isArray(lease.write_scopes) ? lease.write_scopes : [];
+    // Standalone grants may contain extra scopes. Require only the named requirements.
+    const scopeMatch = validateActive && rawTodo !== undefined &&
+      coordinationTodoWriteScopes(rawTodo).every(scope => granted.includes(scope));
+    const {disposition, conflict_kind} = classifyHandoffPolicyLeaseMigration({
+      validate_ownership: validateOwnership, target_mode: targetMode,
+      lease_status: lease.status === "released" ? "released" : "active", lease_time_active: active,
+      owner_eligible: ownerRejection === null, scope_match: scopeMatch, repository_match: repositoryRejection === null,
+    });
+    if (conflict_kind === "active_lease_incompatible_with_soft_claim") {
+      conflicts.push({kind: conflict_kind, reason_code: conflict_kind, todo_id: todoId,
+        owner: lease.owner, target_mode: targetMode});
+    } else if (conflict_kind === "active_lease_not_safe_to_preserve") {
+      conflicts.push({kind: conflict_kind, todo_id: todoId, owner: lease.owner,
+        reason_code: ownerRejection ?? repositoryRejection ?? "active_lease_scope_mismatch",
+        scope_match: scopeMatch, repository_match: repositoryRejection === null});
     }
+    if (rawTodo === undefined && disposition === "conflict") orphanConflict = true;
     leaseDispositions.push({
       todo_id: todoId,
       owner: lease.owner,
@@ -117,6 +152,7 @@ export function planHandoffPolicyMigration(
     });
   }
 
+  if (graphError && !orphanConflict) throw graphError;
   const targetProjection = previousMode === targetMode ? head : {...head, handoff_mode: targetMode};
   const firstConflict = conflicts[0];
   return {

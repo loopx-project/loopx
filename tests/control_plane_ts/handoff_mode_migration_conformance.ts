@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname, join} from "node:path";
 import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import type {AuthorityStore} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {canonicalAuthoritySha256 as sha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {verifyAuthorityArchive, restoreAuthorityArchive} from "../../loopx/control_plane/coordination/authority_archive.ts";
+import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import {closeSqliteAuthorityHandles} from "../../loopx/control_plane/coordination/sqlite_authority_pool.ts";
+import {projection, todo} from "./shadow_file_fixture.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {planHandoffModeMigration, executeHandoffModeMigration} from "../../loopx/control_plane/coordination/handoff_mode_migration.ts";
 import {productionScaleCoordinationFixture} from "./production_scale_coordination_fixture.ts";
@@ -102,6 +105,104 @@ export function registerHandoffModeMigrationConformance(provider: string, factor
     const backup = await verifyAuthorityArchive(String(result.backup_path));
     assert.equal(backup.commits, "2");
   });
+
+  for (const reason of ["todo_not_found", "lease_repository_divergence"]) {
+    test(`${provider}: handoff migration rejects ${reason} across reopen, then preserves repaired fences`, async t => {
+      const {store, contender} = await factory(t);
+      function reopen() {
+        if (store instanceof FileAuthorityStore) return new FileAuthorityStore(store.directory, store.goalId);
+        if (store instanceof SqliteAuthorityStore) {
+          closeSqliteAuthorityHandles(store.path);
+          return new SqliteAuthorityStore(dirname(store.path), store.goalId);
+        }
+        return contender;
+      }
+      const runtime = await mkdtemp(join(tmpdir(), "handoff-lease-"));
+      t.after(() => rm(runtime, {recursive: true, force: true}));
+      const input = {goal_id: "goal-a", runtime_root: runtime, registered_agents: ["agent-a"],
+        observed_at: "2026-10-01T00:00:00Z", plan: join(runtime, "blocked.json"), requested_mode: "hard_lease"};
+      const frozen = "git:example.org/team/project";
+      const item = {...todo(), claimed_by: "agent-a", task_repository: frozen, required_write_scopes: ["src/**"]};
+      const lease = {schema_version: "task_lease_v0", goal_id: input.goal_id, todo_id: "todo_one", owner: "agent-a",
+        idempotency_key: "turn:one", write_repository: frozen, write_scopes: ["src/**"], status: "active",
+        version: 7, lease_epoch: 3, expires_at: "2026-10-01T01:00:00Z"};
+      const orphan = {...lease, todo_id: "todo_old", idempotency_key: "turn:old"};
+      const missing = reason === "todo_not_found";
+      const source = missing ? projection([item], [lease, orphan], "legacy")
+        : projection([{...item, task_repository: "git:example.org/team/other"}], [lease], "legacy");
+      assert.equal((await store.commitAuthority({expected_provider_revision: null, operation_id: "unsafe",
+        next_projection: source, events: [], receipts: []})).status, "applied");
+      const before = await reopen().loadAuthority();
+      assert.equal(before.status, "loaded");
+      async function unchanged() {
+        assert.deepEqual(await reopen().loadAuthority(), before);
+        await assert.rejects(readFile(`${input.plan}.backup.jsonl`), {code: "ENOENT"});
+      }
+      const rejected = await planHandoffModeMigration(reopen(), input);
+      assert.equal(rejected.status, "failed");
+      assert.equal(rejected.reason_code, reason);
+      await assert.rejects(readFile(input.plan), {code: "ENOENT"});
+      await unchanged();
+
+      // Supply an exact-source carrier so execution must recheck policy, even if preview refused it.
+      const identity = await store.storeIdentity();
+      assert.equal(identity.status, "available");
+      const carrier = {schema_version: "loopx_handoff_mode_migration_plan_v0", goal_id: input.goal_id,
+        runtime_root: runtime, requested_mode: input.requested_mode, registered_agents: input.registered_agents,
+        source: {store_identity: identity.store_identity, provider_revision: before.provider_revision,
+          cursor: before.cursor, projection_sha256: sha256(source)}};
+      await writeFile(input.plan, JSON.stringify(carrier));
+      assert.deepEqual(await executeHandoffModeMigration(reopen(),
+        {...input, execute: true, plan_sha256: sha256(carrier)}), rejected);
+      await unchanged();
+
+      assert.equal((await reopen().readReceipt(`handoff-mode-migrate:${sha256(carrier)}`)).status, "missing");
+
+      // Restore the historical Todo as well as releasing its lease to repair the identity graph.
+      const repaired = missing ? projection([todo("todo_old", "done"), item], [{...orphan, status: "released"}, lease], "legacy")
+        : projection([item], [lease], "legacy");
+      assert.equal((await store.commitAuthority({expected_provider_revision: before.provider_revision,
+        operation_id: "repair", next_projection: repaired, events: [], receipts: []})).status, "applied");
+      const fresh = {...input, plan: join(runtime, "repaired.json")};
+      const plan = await planHandoffModeMigration(reopen(), fresh);
+      assert.equal(plan.status, "planned", JSON.stringify(plan));
+      assert.equal(plan.plan_sha256, sha256(plan.plan));
+      assert.deepEqual((plan.lease_dispositions as JsonObject[]).find(row => row.todo_id === lease.todo_id), {
+        todo_id: lease.todo_id, status: "active", owner: lease.owner, active: true, version: 7, lease_epoch: 3,
+        disposition: "preserved_active",
+      });
+      const request = {...fresh, execute: true, plan_sha256: String(plan.plan_sha256)};
+      const applied = await executeHandoffModeMigration(reopen(), request);
+      assert.equal(applied.status, "applied", JSON.stringify(applied));
+      const after = await reopen().loadAuthority();
+      assert.equal(after.status, "loaded");
+      assert.deepEqual(after.head, {...repaired, handoff_mode: "hard_lease"});
+      assert.equal(after.cursor, "3");
+      assert.equal(after.provider_revision, applied.provider_revision);
+      const backup = await verifyAuthorityArchive(String(applied.backup_path));
+      assert.equal(backup.projection_sha256, sha256(repaired));
+      assert.equal(backup.commits, "2");
+      assert.equal(backup.archive_sha256, applied.backup_archive_sha256);
+      const operation = `handoff-mode-migrate:${request.plan_sha256}`;
+      const receipt = await reopen().readReceipt(operation);
+      assert.equal(receipt.status, "found");
+      assert.equal(receipt.provider_revision, after.provider_revision);
+      assert.equal(receipt.cursor, after.cursor);
+      assert.equal(receipt.receipts.length, 1);
+      assert.equal(receipt.receipts[0]?.request_sha256, request.plan_sha256);
+      assert.deepEqual(receipt.receipts[0]?.decision, {goal_id: input.goal_id, operation_id: operation,
+        previous_mode: "legacy", handoff_mode: "hard_lease", changed: true, plan_sha256: request.plan_sha256,
+        backup_archive_sha256: backup.archive_sha256, preserved_claim_count: 1});
+      assert.deepEqual(await executeHandoffModeMigration(reopen(), request), {...applied, status: "replayed", changed: false});
+      assert.deepEqual(await reopen().readReceipt(operation), receipt);
+      const history = await reopen().scanCommitted(null, 4);
+      assert.equal(history.status, "page");
+      assert.equal(history.has_more, false);
+      assert.deepEqual(history.transactions.flatMap(tx => tx.receipts), receipt.receipts);
+      assert.deepEqual(await reopen().loadAuthority(), after);
+      assert.deepEqual(await verifyAuthorityArchive(String(applied.backup_path)), backup);
+    });
+  }
 
   for (const drift of ["digest", "registration", "head", "corrupt_backup"] as const) {
     test(`${provider}: reviewed ${drift} drift is rejected without a policy write`, async t => {
