@@ -71,6 +71,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary = "请求超过执行器的输入上限，模型尚未启动。"
     elif quota_exhausted:
         summary = "执行器上游额度已达限制，本轮未完成。"
+    elif result.get("error_code") == "context_window_exceeded":
+        summary = "执行器的上下文已超出容量，本轮未完成。"
     elif unsupported_model:
         summary = "本轮执行失败。" + _UNSUPPORTED_MODEL_CAUSE
     elif result.get("ok") is False:

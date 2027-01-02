@@ -855,14 +855,19 @@ def build_goal_frontier_projection_context_from_status(
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
     held_reviewed = False
-    unblocked = (
-        frontier_replan_obligation is None and replan_obligation is None
-        and goal_status == "active" and agent_id
+    available = (
+        frontier_replan_obligation is None and goal_status == "active" and agent_id
         and not _blocking_user_open_count(user_todo_summary)
         and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
     )
+    # A pending cutover must be acknowledged by its receiver. Reusing the
+    # source's periodic obligation would leave the receiver behind that failed slot.
+    unblocked = available and replan_obligation is None
+    if available:
+        match replan_obligation:
+            case None | {"triggers": [{"kind": "periodic_review_due"}]}:
+                frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
     if unblocked:
-        frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
         if frontier_replan_obligation is None and held_review_alternative(
             user_todo_summary, agent_todo_summary, agent_id=agent_id,
         ):

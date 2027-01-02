@@ -78,9 +78,9 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const ownsSource = !bound || sourceThread === bound;
   const keepReview = Boolean(reviewDue && pending.to_executor === current?.executor_id);
   const canRotate = ledger.pending_cutover === null || keepReview;
+  const settledSource = sourceThread === bound && ledger.pending_cutover === null;
   if (request.event === "pending") {
-    if (sourceThread) return {allowed: request.require_settled === true
-      ? sourceThread === bound && ledger.pending_cutover === null : ownsSource && canRotate};
+    if (sourceThread) return {allowed: request.require_settled === true ? settledSource : ownsSource && canRotate};
     return {review: reviewDue
       ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
   }
@@ -114,7 +114,12 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   // A bounded history can establish prior work, never erase a durable positive.
   const priorWork = ledger.has_prior_work === true || request.prior_work === true;
   const rotation = request.event === "cutover" && request.auto_rotation === true &&
-    request.source_executor === target && (!current || current.executor_id === target) && request.explicit_replan !== true;
+    request.source_executor === target && (!current || current.executor_id === target);
+  // A recovery requiring a fresh review must still own the exact, settled
+  // source at publication. It cannot replace or inherit an outstanding review.
+  if (rotation && request.explicit_replan === true && (!sourceThread || !settledSource || request.recover_empty === true)) {
+    throw new EffectRuntimeRequestError("reviewed rotation requires the settled source thread");
+  }
   const reconnect = request.recover_empty === true;
   // Direct ledger recording has no provider launch. Managed publication supplies the original thread.
   if ((request.event === "cutover" && sourceThread && (!rotation || !ownsSource || !session || session === sourceThread)) ||
