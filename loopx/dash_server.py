@@ -1,6 +1,6 @@
 """Live single-page session dash server.
 
-`loopx dash` starts this loopback HTTP server so an operator can open one
+`loopx dash serve --legacy` starts this loopback HTTP server so an operator can open one
 single-page panel that tracks agent session task progress/status and refreshes
 itself in place. The page is read-only: it renders public-safe projections and
 exposes no write controls.
@@ -206,7 +206,10 @@ def normalize_dash_goal_id(goal_id: str | None) -> str | None:
     normalized = str(goal_id).strip()
     if not normalized:
         raise ValueError("--goal-id must be a non-empty goal id when provided")
-    return normalized
+
+    from .paths import validate_goal_id_path_segment
+
+    return validate_goal_id_path_segment(normalized)
 
 
 def serve_dash(
