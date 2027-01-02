@@ -639,9 +639,11 @@ def _quota_worker_trace(prior: Mapping[str, Any], events: list[Any], result: Map
     ]
 
 
-def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
+def _preparation_failure(prior: Mapping[str, Any], events: list[Any], *, native: bool = False) -> bool:
+    kinds = ["turn.queued", "agent.phase", "turn.failed"] if native else ["turn.queued", "turn.failed"]
     return (prior.get("response") is None and "execution_dispatch" not in prior
-            and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and [e.get("kind") for e in events] == kinds
+            and (not native or events[1].get("payload") == {"phase": "native_loopx_preparation"})
             and _intact_opening(events) and events[0].get("payload") == {}
             and isinstance(events[-1].get("payload"), Mapping)
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
@@ -836,8 +838,9 @@ def quota_recovery_probe(
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
         # Route possible interruptions to Core without inferring retry permission from silence.
+        worker_exit = prior.get("error_code") == "execution_worker_exited"
         restart_probe = prior.get("response") is None and prior.get("delta_count") == 0 and (
-            prior.get("status") == "interrupted" or prior.get("error_code") == "server_restarted"
+            worker_exit or prior.get("status") == "interrupted" or prior.get("error_code") == "server_restarted"
         )
         pre_dispatch = not restart_probe and _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
@@ -889,6 +892,9 @@ def quota_recovery_probe(
         trace = None
         if restart_probe:
             if not (trace := _interruption_trace(prior, events)):
+                return None
+            # A queued-only exit belongs to the ordinary admission retry.
+            if worker_exit and not _preparation_failure(prior, events, native=True):
                 return None
             # Stop and launch already rule out precommit retry in Core.
             # Lost replies still require independent settlement readback.

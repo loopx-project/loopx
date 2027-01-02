@@ -22,6 +22,87 @@ def _start_count(capture):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("attempt_recorded", [False, True])
+def test_exited_worker_needs_an_unstarted_journal(steward, tmp_path, monkeypatch, provider, attempt_recorded):
+    import time
+    from types import SimpleNamespace
+
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.control_plane.turn_driver import executor
+    from loopx.managed_runtime.session_poll import idle_for_poll
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    write, run = executor._write_journal, runtime._run_turn
+    journals = []
+    before = _start_count(capture)
+
+    class Exit(BaseException):
+        pass
+
+    def interrupt(path, snapshot, **kwargs):
+        if snapshot["host_attempt_count"] == 1:
+            if attempt_recorded:
+                write(path, snapshot, **kwargs)
+            journals.append(path)
+            raise Exit
+        return write(path, snapshot, **kwargs)
+
+    def worker(**kwargs):
+        try:
+            run(**kwargs)
+        except Exit:
+            pass
+
+    def offer():
+        return continuation.advance_idle_session(service, actor)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runtime, "_run_turn", worker)
+        fault.setattr(executor, "_write_journal", interrupt)
+        tid = offer()["turn_id"]
+        with runtime.lock:
+            done = runtime.turn_done_events.get((sid, tid))
+        assert done is None or done.wait(20)
+    assert idle_for_poll(runtime, store.load_session(sid), {})
+    prior = store.load_turn(sid, tid)
+    assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
+    journal, = journals
+    saved = journal.read_bytes()
+    assert json.loads(saved)["host_attempt_count"] == int(attempt_recorded)
+    assert offer() is None
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+    op = prior["client_turn_id"].removeprefix("managed.")
+    probe = managed_retry.quota_recovery_probe(service, actor, todo_id=task)
+    for change in ({"_managed_source_thread_id": "other"}, {"_automatic_continuation": False},
+                   {"execution_dispatch": "committed"}, {"upstream_turn_id": "started"}):
+        assert probe(op, op, {**prior, **change}) is None
+    events = store.recovery_events(sid, tid)
+    with monkeypatch.context() as stop:
+        stopped = [events[0], {**events[1], "kind": "turn.interrupt_requested"}, events[2]]
+        stop.setattr(store, "recovery_events", lambda *args, **kwargs: stopped)
+        assert probe(op, op, prior) is None
+    with monkeypatch.context() as missing:
+        missing.setattr(managed_retry, "_launch_keys", lambda *_: (None, None))
+        assert offer() is None
+    assert _start_count(capture) == before
+    retry = offer()
+    if attempt_recorded:
+        assert retry is None and _start_count(capture) == before
+    else:
+        assert retry and retry["loopx_request"]["todo_id"] == task
+        assert retry["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        result = finish(runtime, retry)["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert _start_count(capture) == before + 1
+        following = offer()
+        assert following["client_turn_id"] == prior["client_turn_id"] + ".progress.1"
+        assert finish(runtime, following)["status"] == "completed"
+    assert journal.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_ended_worker_before_native_context_recovers_once(steward, tmp_path, monkeypatch, provider):
     from loopx.chat.runtime import WORKER_EXITED_CODE
     from loopx.managed_runtime.session_poll import idle_for_poll
