@@ -36,7 +36,7 @@ from ..quota.goal_boundary import (
 )
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..runtime.time import now_utc_iso
-from ..quota.selected_todo_projection import raw_todo_rows, selected_todo_projection
+from ..quota.selected_todo_projection import selected_todo_projection
 from ..quota.states import (
     AutomaticTurnPauseCause,
     automatic_turn_pause_cause,
@@ -891,17 +891,9 @@ def build_quota_should_run(
         if prepared.replan_obligation:
             candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
             details = (receipt_event or {}).get("details") or {}
-            # The compact action omits validation metadata. Use the same Goal
-            # snapshot, never another host lookup or a sibling's declaration.
-            declared = next((
-                row.get("completion_validation_required")
-                for key, row in raw_todo_rows(prepared.item.get("agent_todos"))
-                if key == candidate.get("todo_id")
-            ), None) if candidate and native_validation_scope else None
             prepared.periodic_replan_work = {
                 "requested": prepared.requested_action_todo_id,
                 "native_validation_scope": native_validation_scope,
-                "completion_validation_required": declared,
                 "bound": receipt_bound_todo_id,
                 "phase": receipt_bound_replay_phase,
                 "receipt_action": (receipt_event or {}).get("status"),
@@ -909,7 +901,9 @@ def build_quota_should_run(
                 "lease_required": details.get("prepared_lease_required"),
                 "claim_epoch": details.get("claim_lease_epoch"),
                 "receipt_replan_obligation_id": details.get("semantic_replan_obligation_id"),
-                "candidate": {key: candidate.get(key) for key in ("todo_id", "task_class", "status")},
+                "candidate": {key: candidate.get(key) for key in (
+                    "todo_id", "task_class", "status", "agent_id", "claimed_by",
+                )},
                 "lane": (prepared.work_lane_contract or {}).get("lane"),
                 "monitor_only": prepared.agent_monitor_only,
             }

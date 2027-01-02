@@ -12,10 +12,17 @@ for (const scenario of fixture.cases) {
   });
 }
 
-test("periodic work needs a compatible validator and complete triggers", () => {
+const owned = {todo_id: "chosen", task_class: "advancement_task", status: "open", agent_id: "a", claimed_by: "a"};
+
+test("periodic work requires a scoped native validator on the chosen agent's task and complete triggers", () => {
   for (const [facts, expected] of [
     [{}, true],
-    [{native_validation_scope: "selected_todo", completion_validation_required: true}, true],
+    [{native_validation_scope: "selected_todo", candidate: owned}, true],
+    [{native_validation_scope: "selected_todo", candidate: owned, completion_validation_required: true}, true],
+    [{native_validation_scope: "selected_todo", candidate: {...owned, claimed_by: "b"}}, false],
+    [{native_validation_scope: "selected_todo", candidate: {...owned, claimed_by: null}}, false],
+    [{native_validation_scope: "selected_todo", candidate: {...owned, agent_id: "", claimed_by: ""}}, false],
+    [{native_validation_scope: "selected_todo", completion_validation_required: true}, false],
     [{native_validation_scope: "selected_todo"}, false],
     [{native_validation_scope: "selected_todo", completion_validation_required: "true"}, false],
     [{native_validation_scope: "all", completion_validation_required: true}, false],
@@ -62,6 +69,11 @@ test("direct Turn launch needs the current open task and its explicit delivery g
     replan_required: true, replan_applies: true, replan_execution_pending: pending,
     periodic_replan_work: {...work, ...patch}});
   assert.equal(launch({}).normal_delivery_allowed, true);
+  const managed = {native_validation_scope: "selected_todo", candidate: owned};
+  assert.equal(launch(managed).normal_delivery_allowed, true);
+  assert.equal(launch({...managed, candidate: {...owned, claimed_by: "b"}}).normal_delivery_allowed, false);
+  assert.equal(launch({...managed, receipt_delivery: false}).normal_delivery_allowed, false);
+  assert.equal(launch(managed, true).normal_delivery_allowed, false);
   for (const patch of [{receipt_delivery: null}, {receipt_delivery: false}, {receipt_delivery: "true"},
     {receipt_replan_obligation_id: "earlier"}, {bound: "other"}, {phase: "settlement_pending"},
     {native_validation_scope: "all"}, {native_validation_scope: "selected_todo"}, {trigger_count: 2}, {binding: "heartbeat_receipt"}, {receipt_action: "normal_run"},
