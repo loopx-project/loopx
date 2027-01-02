@@ -124,12 +124,16 @@ export function buildTodoMutationPayload(
       if (agentId) params.agent_id = agentId;
       if (note) params.note = note;
       break;
-    case 'defer':
-      params.operation = 'defer';
+    case 'defer': {
+      const condition = request.resumeWhen?.trim();
+      // Core gates monitor waits by generation. Leave the current status and successor checks to Core.
+      const monitorWait = request.role === 'agent' && condition?.toLowerCase().startsWith('monitor_changed:');
+      params.operation = monitorWait ? 'edit' : 'defer';
       if (agentId) params.agent_id = agentId;
-      if (request.resumeWhen?.trim()) params.resume_when = request.resumeWhen.trim();
+      if (condition) params.resume_when = condition;
       if (note) params.note = note;
       break;
+    }
     case 'archive':
       params.operation = 'archive';
       params.role = request.role;

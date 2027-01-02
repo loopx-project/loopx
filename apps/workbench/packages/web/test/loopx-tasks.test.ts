@@ -495,3 +495,21 @@ test('validation rule versions distinguish zero, missing values and historical l
     { revision: 'rev-2', sha256: 'a'.repeat(64), at: 'yesterday', actorAgentId: null },
   ]);
 });
+
+test('agent monitor waits edit the condition without forcing a lifecycle transition', () => {
+  const payload = (role: 'agent' | 'user', resumeWhen: string) => buildTodoMutationPayload({
+    goalId: 'g', todoId: 'todo_waiting', role, kind: 'defer', agentId: 'codex',
+    summary: 'Wait for review', note: ' Keep the review open ', resumeWhen,
+  }).normalized_parameters;
+  const monitor = 'monitor_changed:todo_reviews';
+  for (const condition of [monitor, 'MONITOR_CHANGED:todo_reviews@Case-A/Run-1']) {
+    assert.deepEqual(payload('agent', ` ${condition} `), {
+      goal_id: 'g', todo_id: 'todo_waiting', agent_id: 'codex', note: 'Keep the review open',
+      operation: 'edit', resume_when: condition,
+    });
+  }
+  assert.equal(payload('user', monitor).operation, 'defer');
+  for (const condition of ['todo_done:todo_reviews', 'resume_at:2027-02-01T09:00:00Z', 'other_monitor_changed:todo_reviews']) {
+    assert.equal(payload('agent', condition).operation, 'defer');
+  }
+});
