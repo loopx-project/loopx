@@ -222,6 +222,20 @@ topology; omitted behavior is unchanged. Select it only for new attempts and
 retain the setting in each arm's runtime receipt. It changes routing, not
 credentials, allowed ports, task input or feedback policy.
 
+## Resuming checkpoint ablations
+
+Use a separate output directory for each run of `ckpt_ablation`, including
+repetitions of an identical plan. Resume in the original location. The clone
+ID binds the plan digest, resolved output directory and slot index. The plan
+digest stays independent of the local path. A symlink at the output directory
+or at a restored component is rejected.
+
+Before reusing a slot and around each driver call, the runner checks the
+session binding and historical effect barrier against the verified checkpoint.
+Preserve rejected directories for investigation. Old clone IDs and relocated
+clones cannot establish ownership. Keep their original runner and records
+together. Do not relabel or automatically rerun a rejected slot.
+
 ## Inert checkpoint capture
 
 This is a developer prerequisite for the [research checkpoint contract](../docs/architecture/rfcs/hierarchical-agent-stride-control-v0.md#77-research-state-branching-and-matched-continuation),
