@@ -490,6 +490,14 @@ def _normalize_check(
     }, sorted(set(failures)), sorted(set(source_mismatches))
 
 
+def _head_commit_tree(repo_root: Path) -> tuple[str, str]:
+    # Read both IDs from one commit even if HEAD moves between Git invocations.
+    commit, tree = _git(
+        repo_root, "show", "-s", "--no-notes", "--no-show-signature", "--format=%H%n%T", "HEAD", "--",
+    ).splitlines()
+    return _hex_id(commit, field="git_commit"), _hex_id(tree, field="git_tree")
+
+
 def release_input_delta(
     repo_root: Path, candidate: Mapping[str, Any], prior: object,
 ) -> frozenset[str] | None:
@@ -505,7 +513,7 @@ def release_input_delta(
         if any(source[k] != candidate[k] for k in ("package_version", "version_tag")):
             return None
         before, after = source["git_commit"], candidate["git_commit"]
-        if _git(repo_root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines() != [after, candidate["git_tree"]]:
+        if _head_commit_tree(repo_root) != (after, candidate["git_tree"]):
             return None
         if _git(repo_root, "merge-base", before, after) != before:
             return None
@@ -513,12 +521,14 @@ def release_input_delta(
             return None
         if source["git_tree"] == candidate["git_tree"]:
             return frozenset()
-        args = ("diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
-                "--name-only", "-z", before, after, "--")
-        paths = _git(repo_root, *args)
-        if not paths or paths != _git(repo_root, "diff", "--diff-filter=M", *args[1:]):
+        fields = _git(
+            repo_root, "diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+            "--name-status", "-z", before, after, "--",
+        ).split("\0")
+        # With renames off each record is a status and a path, both NUL-terminated.
+        if fields.pop() or not fields or len(fields) % 2 or any(kind != "M" for kind in fields[::2]):
             return None
-        changed = frozenset(paths.removesuffix("\0").split("\0"))
+        changed = frozenset(fields[1::2])
         if all(re.fullmatch(r"tests/(?:[\w.-]+/)*test_[\w-]+\.py", name)
                and (repo_root / name).is_file() and not (repo_root / name).is_symlink()
                for name in changed):
@@ -707,14 +717,28 @@ def _git(repo_root: Path, *args: str) -> str:
     return completed.stdout if "-z" in args else completed.stdout.strip()
 
 
+def _release_status(repo_root: Path) -> tuple[str, bool]:
+    # Include untracked inputs regardless of the user's status display settings.
+    status = _git(
+        repo_root, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+        "--untracked-files=normal", "--ignore-submodules=none", "-z",
+    )
+    records = status.removesuffix("\0").split("\0")
+    prefix = "# branch.oid "
+    commit, = (line.removeprefix(prefix) for line in records if line.startswith(prefix))
+    return _hex_id(commit, field="git_commit"), any(not line.startswith("# ") for line in records)
+
+
 def clean_release_revision(repo_root: Path, *, tracked_path: str | None = None) -> str:
     """Require the exact checkout root, including any script selected for execution."""
-    if (Path(_git(repo_root, "rev-parse", "--show-toplevel")).resolve() != repo_root
-            or _git(repo_root, "status", "--porcelain", "--untracked-files=all")):
+    if Path(_git(repo_root, "rev-parse", "--show-toplevel")).resolve() != repo_root:
         raise ValueError("release verification requires a clean repository root")
     if tracked_path:
         _git(repo_root, "ls-files", "--error-unmatch", "--", tracked_path)
-    return _git(repo_root, "rev-parse", "HEAD")
+    commit, dirty = _release_status(repo_root)
+    if dirty:
+        raise ValueError("release verification requires a clean repository root")
+    return commit
 
 
 def _checkout_package_version(repo_root: Path) -> str:
@@ -729,12 +753,15 @@ def _checkout_package_version(repo_root: Path) -> str:
 
 def collect_release_source_identity(repo_root: Path) -> dict[str, Any]:
     root = repo_root.expanduser().resolve()
-    status = _git(root, "status", "--porcelain")
+    commit, tree = _head_commit_tree(root)
     package_version = _checkout_package_version(root)
+    observed_commit, dirty = _release_status(root)
+    if observed_commit != commit:
+        raise ValueError("release checkout changed while reading the package version")
     return {
-        "git_commit": _hex_id(_git(root, "rev-parse", "HEAD"), field="git_commit"),
-        "git_tree": _hex_id(_git(root, "rev-parse", "HEAD^{tree}"), field="git_tree"),
-        "git_dirty": bool(status),
+        "git_commit": commit,
+        "git_tree": tree,
+        "git_dirty": dirty,
         "package_version": package_version,
         "version_tag": f"v{package_version}",
     }
