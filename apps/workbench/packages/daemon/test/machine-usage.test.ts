@@ -164,6 +164,34 @@ test('minutes without usage are gaps only when the daemon was not running', asyn
   } finally { m.done(); }
 });
 
+test('reports stop at the current minute even inside a wider chart bucket', async () => {
+  const m = makeMeter();
+  try {
+    m.now = Date.parse('2026-11-09T10:37:45Z');
+    claudeTranscript(m.home, '11111111-1111-1111-1111-111111111111', [
+      claudeReply('current', '2026-11-09T10:37:30Z', { input_tokens: 10 }),
+    ]);
+    claudeTranscript(m.home, '22222222-2222-2222-2222-222222222222', [
+      claudeReply('ahead', '2026-11-09T10:38:00Z', { input_tokens: 50 }, 'ahead-model'),
+    ]);
+    await m.meter.scan();
+    for (const hours of [1, 24, 168]) {
+      const report = m.meter.report(hours, undefined, undefined);
+      const end = Math.floor(m.now / 1000 / report.step) * report.step;
+      assert.equal(report.points.at(-1)?.t, end);
+      assert.equal(report.points[0].t, end - hours * 3600);
+      assert.equal(report.points.at(-1)?.input, 10);
+      assert.equal(report.total.input, 10);
+      assert.deepEqual(report.models.map(row => row.name), ['claude-sonnet-5']);
+      assert.deepEqual(report.launchers.map(row => row.name), ['claude']);
+      assert.equal(m.meter.report(hours, 'ahead-model', '-').total.replies, 0);
+    }
+    // A clock correction should reveal the recorded reply without another scan.
+    m.now = Date.parse('2026-11-09T10:38:00Z');
+    assert.equal(m.meter.report(1, 'ahead-model', '-').total.input, 50);
+  } finally { m.done(); }
+});
+
 test('model and launcher filters narrow the series but keep every option listed', async () => {
   const m = makeMeter();
   try {

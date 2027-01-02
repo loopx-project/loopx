@@ -294,24 +294,27 @@ export class MachineUsageMeter {
     if (hours !== 1 && hours !== 24 && hours !== 168) throw new HttpError(400, 'hours must be 1, 24 or 168');
     const step = hours === 1 ? 60 : hours === 24 ? 600 : 3600;
     const nowSec = Math.floor(this.now() / 1000);
-    const start = Math.floor((nowSec - hours * 3600) / step) * step;
+    const current = Math.floor(nowSec / step) * step;
+    const start = current - hours * 3600;
     const modelFilter = typeof model === 'string' && model ? model : null;
     // An empty launcher is a session the hub did not start; a URL cannot carry that as its own
     // value, so `-` names it (persona's convention).
     const launcherFilter = launcher === undefined || launcher === null ? null : launcher === '-' || launcher === '' ? '' : String(launcher);
+    // Bound the stored minutes before grouping: a clock-skewed reply can be ahead
+    // of now even inside the current ten-minute or hourly chart bucket.
     const rows = this.db.prepare(`SELECT minute, model, launcher, input, cache_write, cache_read, output, replies
-      FROM machine_usage WHERE minute + step > ? AND minute < ?`).all(start, nowSec + step) as unknown as UsageRow[];
+      FROM machine_usage WHERE minute + step > ? AND minute <= ?`).all(start, nowSec) as unknown as UsageRow[];
     const wanted = (row: UsageRow) =>
       (modelFilter === null || row.model === modelFilter) && (launcherFilter === null || row.launcher === launcherFilter);
 
     const total: UsageBucket = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, replies: 0 };
     const points = new Map<number, MachineUsagePoint>();
-    for (let t = start; t < nowSec + step; t += step) {
+    for (let t = start; t <= current; t += step) {
       points.set(t, { t, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, replies: 0, gap: true });
     }
     for (const row of rows) {
       const bucket = Math.floor(row.minute / step) * step;
-      if (bucket + step <= start || bucket >= nowSec + step || !wanted(row)) continue;
+      if (bucket + step <= start || !wanted(row)) continue;
       total.input += row.input; total.cacheWrite += row.cache_write; total.cacheRead += row.cache_read;
       total.output += row.output; total.replies += row.replies;
       const point = points.get(bucket);
