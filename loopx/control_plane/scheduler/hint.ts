@@ -5,7 +5,8 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { projectCadenceSchedule } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { schedulerQuotaContext, SCHEDULER_QUOTA_IDENTITY_KEYS as BASE_KEYS } from "../quota/turn_envelope.ts";
-import { rruleForMinutes, schedulerRruleIntervalMinutes,
+import { isNotificationGateSignature, notificationGateSignatureForIds,
+  rruleForMinutes, schedulerRruleIntervalMinutes,
   APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY } from "./state_store.ts";
 import { evaluateSchedulerStateTransition, SCHEDULER_STATE_TRANSITION_REQUEST_SCHEMA,
   type SchedulerBackoffTransitionResult, type SchedulerSettledReplayResult } from "./state_transition_rules.ts";
@@ -237,6 +238,7 @@ function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObj
     app.recommended_rrule = backoff.current_rrule;
     app.failure_hint = schedulerFailureHint({...scope, failed_rrule: backoff.current_rrule, observed_host_rrule: observed,
       scheduler_host_facts: facts ? {...facts, operation: "host_failure", applied_rrule: observed, observed_host_rrule: observed,
+        ...(backoff.notification_gate_signature ? {notification_gate_signature: backoff.notification_gate_signature} : {}),
         failure_kind: "host_tool_failure", source: "quota_scheduler_host_update_failure", host_match_observed: false} : null});
     if (scope.surface === "codex_app" && !app.execution_interval_policy)
       app.fallback_hint = schedulerFallbackHint({...scope, automation_id: request.automation_id});
@@ -248,19 +250,60 @@ function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObj
       observed_host_rrule: observed, source: "quota_scheduler_ack", host_match_observed: true} : null});
 }
 
-function notificationCooldown(profile: HintProfile, decision: SchedulerBackoffTransitionResult, request: JsonObject): JsonObject | null {
-  if (profile.cadence_class !== "human_gate" || decision.host_transition !== "recorded_failure_suppressed") return null;
-  const failed = hintTimestamp(request, decision.recorded_host_failure?.failed_at);
+function notificationGateSignature(payload: JsonObject): string | null {
+  const summary = jsonObject(payload.user_todo_summary);
+  if (isNotificationGateSignature(summary?.notification_gate_signature)) {
+    return summary.notification_gate_signature;
+  }
+  const ids: unknown[] = [];
+  for (const lane of ["gate_open_items", "first_open_items"]) {
+    const rows = summary?.[lane];
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const item = jsonObject(row);
+      if (!item || (lane === "first_open_items" && item.task_class !== "user_gate")) continue;
+      ids.push(typeof item.todo_id === "string" && item.todo_id.trim() ? item.todo_id : item.gate_id);
+    }
+  }
+  const fallback = typeof payload.gate_id === "string" && payload.gate_id.trim()
+    ? payload.gate_id
+    : payload.operator_gate_id;
+  return notificationGateSignatureForIds(ids) ?? notificationGateSignatureForIds([fallback]);
+}
+
+function notificationProjection(profile: HintProfile, decision: SchedulerBackoffTransitionResult,
+  request: CompleteHintRequest, gateSignature: string | null): JsonObject {
+  const failure = decision.recorded_host_failure;
+  if (profile.cadence_class !== "human_gate" || decision.host_transition !== "recorded_failure_suppressed" || !failure) return {};
+  const failed = hintTimestamp(request, failure.failed_at);
   const hostInterval = schedulerRruleIntervalMinutes(decision.effective_host_rrule);
   const interval = Math.max(1, profile.notification_interval ?? decision.current_interval_minutes);
-  if (!failed || hostInterval === null || hostInterval >= interval) return null;
-  const elapsed = Math.max(0, -failed.after_seconds), cycle = Math.floor(elapsed / (interval * 60));
+  if (!failed || hostInterval === null || hostInterval >= interval) return {};
+
+  // Keep the original gate on its failure clock. A replacement has no host
+  // write to acknowledge, so use its own committed NOTIFY heartbeat instead.
+  let anchor = failed;
+  const projection: JsonObject = {};
+  if ((failure.notification_gate_signature ?? null) !== gateSignature) {
+    const key = digest(JSON.stringify([request.context.host_surface, failure.target_rrule,
+      failure.observed_host_rrule, failure.failed_at, gateSignature]), 16);
+    projection.gate_notice_key = key;
+    const notice = hintTimestamp(request, jsonObject(request.scheduler_state?.gate_notices)?.[key]);
+    if (!notice || notice.after_seconds < failed.after_seconds) return projection;
+    // Rollout receipts have subsecond precision but the scheduler clock ticks
+    // in whole seconds. A receipt from the current tick is already committed.
+    const offset = (Date.parse(notice.utc) - Date.parse(request.generated_at)) / 1000;
+    if (!Number.isFinite(offset) || offset > 0) return projection;
+    anchor = {...notice, iso: notice.utc, after_seconds: offset};
+  }
+  const elapsed = Math.max(0, -anchor.after_seconds), cycle = Math.floor(elapsed / (interval * 60));
   const due = cycle >= 1 && elapsed - cycle * interval * 60 < hostInterval * 60;
-  const next = new Date(Date.parse(failed.iso) + (cycle + 1) * interval * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  return {schema_version: "user_gate_notification_cooldown_v0", active: true, notification_due: due,
+  const next = new Date(Date.parse(anchor.iso) + (cycle + 1) * interval * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  projection.user_gate_notification_cooldown = {schema_version: "user_gate_notification_cooldown_v0", active: true, notification_due: due,
     notification_suppressed: !due, policy: "failed_host_update_bounded_reminder_window", cooldown_minutes: interval,
     reminder_window_minutes: hostInterval, failed_at: failed.utc, next_reminder_at: next,
     reason: "the user gate is still pending, but the failed host cadence update left a tighter poll; suppress duplicate notices outside the bounded human-gate reminder window"};
+  return projection;
 }
 
 function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): JsonObject {
@@ -278,6 +321,10 @@ function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): 
   const stateKey = state.state_key || APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY;
   const ackCapable = schedulerAckAgentId(payload) !== null;
   const app = appAutomation(decision, cadence, identity, stateKey, ackCapable);
+  const gateSignature = profile.cadence_class === "human_gate" ? notificationGateSignature(payload) : null;
+  if (gateSignature && decision.host_transition === "apply_required") {
+    (app.stateful_backoff as JsonObject).notification_gate_signature = gateSignature;
+  }
   if (cadence.floor) {
     app.execution_interval_policy = payload.automation_cadence;
     app.guarantee = cadence.guarantee;
@@ -288,12 +335,12 @@ function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): 
     identity_signature: identity.identity_signature, progression_minutes: cadence.app});
   const withObservation = {...request, effective_host_rrule: decision.effective_host_rrule};
   attachAppFollowups(app, withObservation, facts);
-  return completeCadenceProjection(request, profile, {cadence, identity, decision, app});
+  return completeCadenceProjection(request, profile, {cadence, identity, decision, app, gateSignature});
 }
 
 interface CadenceObservation {
   cadence: Cadence; identity: HintIdentity; decision: SchedulerBackoffTransitionResult;
-  app: JsonObject;
+  app: JsonObject; gateSignature: string | null;
 }
 
 function completeCadenceProjection(request: CompleteHintRequest, profile: HintProfile, observation: CadenceObservation): JsonObject {
@@ -315,8 +362,7 @@ function completeCadenceProjection(request: CompleteHintRequest, profile: HintPr
       hot_path_runtime_fields: ["app_automation", "unchanged_poll", "reset_policy"], contains}};
   const retry = hintPendingRetry(payload);
   if (retry) hint.pending_retry = retry;
-  const cooldown = notificationCooldown(profile, decision, request);
-  if (cooldown) hint.user_gate_notification_cooldown = cooldown;
+  Object.assign(hint, notificationProjection(profile, decision, request, observation.gateSignature));
   const frontier = hintFrontier(request);
   const frontierSeconds = frontier?.frontier_recheck_after_seconds;
   const scheduled = arbitration.scheduled_recheck_after_seconds;

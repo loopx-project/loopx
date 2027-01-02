@@ -478,6 +478,11 @@ def quota_rollout_details(
         ),
         "closeout_required": closeout_required,
     }
+    notice_key = mapping_or_empty(payload.get("scheduler_hint")).get("gate_notice_key")
+    if (notice_key and payload.get("ok") is True and details["quota_command"] == "should-run"
+            and not getattr(args, "scheduler_observation", False)
+            and mapping_or_empty(interaction.get("user_channel")).get("notify") == "NOTIFY"):
+        details["gate_notice_key"] = notice_key
     runtime_profile = scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
     if replan_obligation_id and runtime_profile is SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT:
         details["scheduler_runtime_profile"] = SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value

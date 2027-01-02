@@ -280,6 +280,24 @@ test("same-identity progression cannot skip cadence stages", async (t) => {
   assert.equal(await readFile(path, "utf8"), before);
 });
 
+test("a host failure receipt is bound to the notification gate that failed", async (t) => {
+  const root = await tempRuntime(t);
+  const initial = request(root, {
+    operation: "host_failure", cadence_class: "human_gate", apply_needed: true,
+    observed_host_rrule: "FREQ=MINUTELY;INTERVAL=3", notification_gate_signature: "0123456789abcdef",
+  });
+  const first = await evaluateSchedulerHeartbeatCommit(initial);
+  assert.equal(first.status, "written");
+  const saved = await readFile(first.path);
+  assert.equal((first.state?.host_update_failure as JsonObject).notification_gate_signature, "0123456789abcdef");
+  assert.equal((await evaluateSchedulerHeartbeatCommit(initial)).status, "replayed");
+  const changed = await evaluateSchedulerHeartbeatCommit({...initial, notification_gate_signature: "fedcba9876543210"});
+  assert.equal(changed.reason_code, "effect_id_conflict");
+  await assert.rejects(evaluateSchedulerHeartbeatCommit({...initial, notification_gate_signature: "raw gate text"}),
+    /invalid scheduler notification gate signature/);
+  assert.deepEqual(await readFile(first.path), saved);
+});
+
 test("host failure increments a matching target/host pair", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const first = await evaluateSchedulerHeartbeatCommit(request(runtimeRoot, {

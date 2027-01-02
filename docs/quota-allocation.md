@@ -2179,7 +2179,21 @@ For a human gate whose observed host interval is tighter than the failed target,
 the same packet also projects `user_gate_notification_cooldown_v0`. The first
 notice is preserved; short host polls are quiet, one host-sized window opens at
 each target cadence, and a changed gate identity or host RRULE bypasses the old
-cooldown. This changes notification delivery only, not the underlying user todo.
+cooldown. Each failed update for an identified gate stores a compact
+`notification_gate_signature` derived from the complete scoped sorted set of
+open gate IDs before display compaction. Changing the set lets the new request
+reach the user while the failed host update remains suppressed. For a replacement, the first committed heartbeat
+with a `NOTIFY` decision starts its own reminder window. The receipt stores
+an opaque `gate_notice_key` bound to the gate set, surface and failed RRULE
+pair and timestamp. The scheduler reads the latest matching notice among
+the last 128 committed `quota_should_run` events for the Goal, scoped to the
+same Goal instance and agent. Without a matching receipt it allows the
+first notice. External delivery confirmation remains with the notification sink.
+Previews, quiet polls and replay of the same Turn do not start a new window.
+Reordering gates or editing display text keeps the same reminder window.
+Legacy failures without a signature retain their original cooldown for
+unidentified gates only. These rules leave the underlying Todo and delivery
+permissions unchanged.
 `scheduler-ack` is not a second `should-run`: it confirms the host update or
 matching readback and does not emit or make immediately due a successor RRULE
 in the same turn. User
