@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { isAbsolute, join } from 'node:path';
+import { constants, createGzip, type Gzip } from 'node:zlib';
 import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
@@ -237,6 +238,20 @@ function observeResponse(answer: IncomingMessage, { onGoalTitle, onDirectory }: 
   });
 }
 
+/**
+ * The core answers in plain bytes, which is fine on loopback but not on the way to a phone: a page
+ * showing a Goal reads its whole status again every few seconds. Text goes out compressed when the
+ * page takes it, as the daemon's own JSON does. An event stream is flushed at every chunk, so an
+ * event never waits for the next one.
+ */
+function gzipFor(req: IncomingMessage, answer: IncomingMessage): Gzip | null {
+  const { 'content-type': type = '', 'content-encoding': encoding, 'content-length': length } = answer.headers;
+  if (!String(req.headers['accept-encoding'] ?? '').includes('gzip') || encoding || req.method === 'HEAD') return null;
+  if ([204, 206, 304].includes(answer.statusCode ?? 0) || (length !== undefined && Number(length) <= 1024)) return null;
+  if (!/^(?:application\/json|text\/)/i.test(type)) return null;
+  return createGzip(/^text\/event-stream/i.test(type) ? { flush: constants.Z_SYNC_FLUSH } : {});
+}
+
 /** Streams the request to the core and the answer back, so event streams (SSE) keep flowing. */
 export function proxyToCore(
   req: IncomingMessage,
@@ -307,9 +322,19 @@ export function proxyToCore(
         headers: { ...headers, host: core.host,
           ...(payload.length || (req.method !== 'GET' && req.method !== 'HEAD') ? { 'content-length': String(payload.length) } : {}) } },
       (answer) => {
-        res.writeHead(answer.statusCode ?? 502, forwardable(answer.headers, DROP_RESPONSE));
+        const reply = forwardable(answer.headers, DROP_RESPONSE);
+        const gzip = gzipFor(req, answer);
+        if (gzip) {
+          delete reply['content-length'];
+          reply['content-encoding'] = 'gzip';
+          reply.vary = [answer.headers.vary, 'Accept-Encoding'].filter(Boolean).join(', ');
+        }
+        res.writeHead(answer.statusCode ?? 502, reply);
         if (options && (titles || apply || options.onDirectory)) observeResponse(answer, options, titles);
-        answer.pipe(res);
+        if (gzip) {
+          answer.pipe(gzip).pipe(res);
+          res.on('close', () => gzip.destroy());
+        } else answer.pipe(res);
         answer.on('end', resolve);
         answer.on('error', () => { res.destroy(); resolve(); });
       },

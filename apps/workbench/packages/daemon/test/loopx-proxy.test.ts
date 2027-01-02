@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
-import { createServer, request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createGunzip, gunzipSync } from 'node:zlib';
 import { CORE_URL_DEFAULT, corePath, coreUrl, proxyToCore } from '../src/adapters/loopx/proxy.js';
 
 test('default core port is 8767 and respects LOOPX_WORKBENCH_LOOPX_CORE_URL (with legacy LOOCHAT_LOOPX_CORE_URL fallback)', () => {
@@ -302,4 +303,53 @@ test('POST /api/chat/goals/<id>/todo-supervise requires localOwner and localCore
   const r4 = await fetch(base, { method: 'GET' });
   assert.equal(r4.status, 200);
   assert.equal(seenOwnerHeader, undefined);
+});
+
+test('core text is compressed for a page that takes it; events are not held back and other bytes are untouched', async (t) => {
+  const status = JSON.stringify({ ok: true, run_history: { goals: Array.from({ length: 400 }, (_, i) => ({ id: `goal-${i}`, title: `Goal ${i}`, todos: [] })) } });
+  const binary = Buffer.alloc(5000, 'a');
+  let events: import('node:http').ServerResponse;
+  const core = createServer((req, res) => {
+    const reply = (type: string, body: string | Buffer, status = 200) => { res.writeHead(status, { 'Content-Type': type, 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' }); res.end(body); };
+    if (req.url === '/status.json') reply('application/json; charset=utf-8', status);
+    else if (req.url === '/healthz') reply('application/json', '{"ok":true}');
+    else if (req.url === '/api/file') reply('application/octet-stream', binary);
+    else { res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' }); events = res; res.write('data: one\n\n'); }
+  });
+  await new Promise<void>((r) => core.listen(0, '127.0.0.1', r));
+  const target = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+  let observed: unknown;
+  const front = createServer((req, res) => void proxyToCore(req, res, req.url!, '', target, { onDirectory: (value) => { observed = value; } }));
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
+  t.after(() => { for (const server of [front, core]) { server.closeAllConnections(); server.close(); } });
+  // node:http hands over the bytes as sent; fetch would decode them.
+  const get = (path: string, encoding?: string) => new Promise<IncomingMessage>((resolve, reject) => {
+    httpRequest({ port: (front.address() as AddressInfo).port, host: '127.0.0.1', path, headers: encoding ? { 'accept-encoding': encoding } : {} }, resolve).on('error', reject).end();
+  });
+  const read = async (res: IncomingMessage) => { const chunks: Buffer[] = []; for await (const c of res) chunks.push(c as Buffer); return Buffer.concat(chunks); };
+
+  const packed = await get('/status.json', 'gzip, deflate, br');
+  const bytes = await read(packed);
+  assert.equal(packed.headers['content-encoding'], 'gzip');
+  assert.equal(packed.headers['content-length'], undefined);
+  assert.equal(packed.headers.vary, 'Accept-Encoding');
+  assert.equal(packed.headers['cache-control'], 'no-store');
+  assert.equal(gunzipSync(bytes).toString(), status);
+  assert.ok(bytes.length * 5 < status.length, `${bytes.length} of ${status.length}`);
+  assert.deepEqual(observed, JSON.parse(status), 'the daemon still reads what passes through');
+
+  for (const [path, encoding, body] of [['/status.json', undefined, status], ['/healthz', 'gzip', '{"ok":true}'], ['/api/file', 'gzip', binary.toString()]] as const) {
+    const plain = await get(path, encoding);
+    assert.equal(plain.headers['content-encoding'], undefined, path);
+    assert.equal(plain.headers['content-length'], String(body.length), path);
+    assert.equal((await read(plain)).toString(), body, path);
+  }
+
+  const stream = await get('/api/stream', 'gzip');
+  assert.equal(stream.headers['content-encoding'], 'gzip');
+  const text = stream.pipe(createGunzip()).setEncoding('utf8');
+  const next = async () => { for (;;) { const chunk = text.read() as string | null; if (chunk !== null) return chunk; await new Promise((r) => text.once('readable', r)); } };
+  assert.equal(await next(), 'data: one\n\n');
+  events!.write('data: two\n\n');
+  assert.equal(await next(), 'data: two\n\n');
 });
