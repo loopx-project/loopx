@@ -891,6 +891,8 @@ def ingest_lark_event_inbox(
     verified_create_times: Mapping[str, str] | None = None,
     verified_identities: Mapping[str, Mapping[str, str]] | None = None,
     provider_mutable_content_ids: Collection[str] | None = None,
+    max_ambient_events: int | None = None,
+    protected_message_ids: Collection[str] = (),
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -1101,6 +1103,9 @@ def ingest_lark_event_inbox(
             accepted[message_id] = event
 
     recovered = False
+    pruned_ambient_count = 0
+    if max_ambient_events is not None and (isinstance(max_ambient_events, bool) or not isinstance(max_ambient_events, int) or max_ambient_events < 0):
+        raise ValueError("max_ambient_events must be a non-negative integer")
     if execute and (accepted or parent_candidates):
         inbox.mkdir(parents=True, exist_ok=True)
         os.chmod(inbox, 0o700)
@@ -1163,7 +1168,16 @@ def ingest_lark_event_inbox(
                             allow_content_drift=allow_drift,
                             prior_verified_time=prior_verified.get(message_id),
                         )
-        if accepted or recovered:
+        if not recover_history_parent and accepted and max_ambient_events:
+            pruned_ambient_count = files.prune_ambient(
+                max_ambient_events=max_ambient_events,
+                protected_ids={*protected_message_ids, *accepted},
+                sort_key=lambda mid, created: (
+                    (0, parsed[0].timestamp(), created, mid) if (parsed := _parse_create_time(created)) is not None else (1, 0.0, created, mid)
+                ),
+                lock_factory=lambda: exclusive_file_lock(settlement_lock, operation="prune_lark_event_inbox"),
+            )
+        if accepted or recovered or pruned_ambient_count:
             files.save()
 
     if recover_history_parent:
@@ -1229,6 +1243,7 @@ def ingest_lark_event_inbox(
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,
+        **({"pruned_ambient_count": pruned_ambient_count} if max_ambient_events is not None else {}),
     }
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -114,6 +114,40 @@ class CaptureFiles:
             )
         except OSError:
             pass
+
+    def prune_ambient(
+        self,
+        *,
+        max_ambient_events: int,
+        protected_ids: Collection[str],
+        sort_key: Callable[[str, str], tuple[int, float, str, str]],
+        lock_factory: Callable[[], Any],
+    ) -> int:
+        """Prune oldest unprotected ambient capture files above max_ambient_events."""
+        ambient = [
+            (mid, entry)
+            for mid, entry in self.entries.items()
+            if entry.ambient_attachments is not None
+        ]
+        excess = len(ambient) - max_ambient_events
+        if excess <= 0:
+            return 0
+        protected = {str(mid) for mid in protected_ids}
+        prunable = [(mid, entry) for mid, entry in ambient if mid not in protected]
+        prunable.sort(key=lambda pair: sort_key(pair[0], pair[1].created))
+        victims = prunable[:excess]
+        if not victims:
+            return 0
+        pruned = 0
+        with lock_factory():
+            for victim_id, _ in victims:
+                victim_path = self.inbox / f"{victim_id}.json"
+                if not self.unchanged(victim_path):
+                    continue
+                victim_path.unlink(missing_ok=True)
+                self.entries.pop(victim_id, None)
+                pruned += 1
+        return pruned
 
     def save(self) -> None:
         try:

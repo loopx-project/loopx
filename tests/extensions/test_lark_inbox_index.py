@@ -619,3 +619,61 @@ def test_dangling_processed_symlink_is_not_a_fresh_inbox(tmp_path: Path) -> None
             project=tmp_path, config_path=config, message_ids=["om_000001"], execute=True,
         )
     assert ledger.is_symlink()
+
+
+def test_ingest_prunes_oldest_ambient_events_and_preserves_addressed_and_protected(tmp_path: Path) -> None:
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    cfg_payload = json.loads(config.read_text(encoding="utf-8"))
+    cfg_payload["reply"]["bot_open_id"] = "ou_bot0000000001"
+    config.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    args = {"project": tmp_path, "config_path": config}
+    inbox = tmp_path / ".loopx/inbox/demo"
+
+    with pytest.raises(ValueError, match="max_ambient_events"):
+        event_inbox.ingest_lark_event_inbox(**args, events=[], execute=True, max_ambient_events=-1)
+    with pytest.raises(ValueError, match="max_ambient_events"):
+        event_inbox.ingest_lark_event_inbox(**args, events=[], execute=True, max_ambient_events=True)
+
+    # Seed 4 ambient messages plus 1 @Bot mention and 1 reply-to-bot message.
+    seed = [
+        _event_payload(1),
+        _event_payload(2),
+        {
+            **_event_payload(3, content="@Demo Bot please check"),
+            "mentions": [{"name": "Demo Bot", "id": {"open_id": "ou_bot0000000001"}}],
+        },
+        {
+            **_event_payload(4),
+            "parent_id": "om_bot_parent01",
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+        },
+        _event_payload(5),
+        _event_payload(6),
+    ]
+    event_inbox.ingest_lark_event_inbox(**args, events=seed, execute=True)
+
+    # Dry-run must never prune files.
+    preview = event_inbox.ingest_lark_event_inbox(
+        **args, events=[_event_payload(7)], execute=False, max_ambient_events=2,
+    )
+    assert preview["pruned_ambient_count"] == 0
+    assert (inbox / "om_000001.json").is_file()
+
+    # Protect om_000001 (oldest ambient) so om_000002 and om_000005 are pruned first while
+    # om_000003 (@Bot), om_000004 (reply_to_bot), om_000001 (protected), om_000006, and om_000007 survive.
+    ingested = event_inbox.ingest_lark_event_inbox(
+        **args,
+        events=[_event_payload(7)],
+        execute=True,
+        max_ambient_events=3,
+        protected_message_ids=("om_000001",),
+    )
+    assert ingested["accepted_count"] == 1
+    assert ingested["pruned_ambient_count"] == 2
+    surviving = sorted(
+        p.stem for p in inbox.glob("om_*.json")
+    )
+    assert surviving == ["om_000001", "om_000003", "om_000004", "om_000006", "om_000007"]
+    cache = json.loads((inbox / ".state" / "event-index.v1.cache").read_text(encoding="utf-8"))
+    assert sorted(cache) == surviving
