@@ -1498,6 +1498,11 @@ def build_premerge_validation_gate(
     *,
     self_merge_delegation: str = "unknown",
     changed_files: list[str] | None = None,
+    surfaces: list[str] | None = None,
+    families: list[str] | None = None,
+    profiles: list[str] | None = None,
+    max_checks_per_family: int = 3,
+    max_checks_per_profile: int = 4,
     base_ref: str = "origin/main",
     tier: str = "standard",
     execute: bool = True,
@@ -1514,7 +1519,10 @@ def build_premerge_validation_gate(
     base_ref = (base_ref or "origin/main").strip() or "origin/main"
     files = _dedupe(list(changed_files or []))
     scope = _review_scope(target_repo_root, base_ref, files) if execute and self_merge_delegation == "yes" else None
-    if files:
+    requested = bool(surfaces or families or profiles)
+    if requested and any(not value.strip() for value in (surfaces or []) + (families or []) + (profiles or [])):
+        raise ValueError("Premerge catalog selectors cannot be blank")
+    if files or requested:
         catalog_path = resolve_canary_catalog_path(catalog_path, repo_root=target_repo_root)
     classification = dict(classify_premerge_surfaces(files, repo_root=target_repo_root))
     volume_budget = compute_premerge_volume_budget(files, base_ref=base_ref, repo_root=target_repo_root)
@@ -1526,7 +1534,7 @@ def build_premerge_validation_gate(
             "kind": "architecture_volume_budget",
             "reason": (
                 f"Diff adds +{volume_budget['additions']}/-{volume_budget['deletions']} lines "
-                f"(del/add={float(volume_budget['del_add_ratio']):.2f} < {ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO:.2f} "
+                f"(del/add={volume_budget['del_add_ratio']:.2f} < {ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO:.2f} "
                 f"across {len(files)} files); split into <=500 net-line slices or converge into existing canonical "
                 "owners and obtain architectural review before merge."
             ),
@@ -1599,9 +1607,9 @@ def build_premerge_validation_gate(
     cache_cleanup_failures: list[dict[str, object]] = []
     with _borrowed_worktree_node_modules(target_repo_root), _run_scoped_node_compile_cache(
         cache_cleanup_failures,
-        enabled=execute and bool(files),
+        enabled=execute and bool(files or requested),
     ):
-        if files:
+        if files or requested:
             catalog_progress = _section_progress_callback(
                 progress_callback,
                 section="catalog_canaries",
@@ -1617,8 +1625,12 @@ def build_premerge_validation_gate(
                 catalog_path=catalog_path,
                 changed_files=files,
                 include_deep_checks=include_deep,
-                max_checks_per_family=3,
-                max_checks_per_profile=4,
+                surfaces=surfaces,
+                families=families,
+                profiles=profiles,
+                supplement_diff=requested,
+                max_checks_per_family=max_checks_per_family if requested else 3,
+                max_checks_per_profile=max_checks_per_profile if requested else 4,
                 limit=int(limits["catalog_limit"]),
                 execute=execute,
                 timeout_seconds=timeout_seconds,
@@ -1627,22 +1639,7 @@ def build_premerge_validation_gate(
                 progress_callback=catalog_progress if execute else None,
                 cli_output_base_ref=base_ref,
             )
-            _emit_section_progress(
-                catalog_progress,
-                event="section_finished",
-                status="passed" if catalog_run.get("ok") else "failed",
-                ok=bool(catalog_run.get("ok")),
-                selected_check_count=catalog_run.get("selected_check_count"),
-                executed_check_count=catalog_run.get("executed_check_count"),
-                reused_check_count=catalog_run.get("reused_check_count"),
-                failure_count=catalog_run.get("failure_count"),
-            )
-            adjusted_catalog_run = downgrade_inherited_baseline_failures(
-                catalog_run,
-                changed_files=files,
-            )
-            assert adjusted_catalog_run is not None  # A dictionary input retains a result.
-            catalog_run = adjusted_catalog_run
+            catalog_run = _finish_section(catalog_progress, catalog_run, files)
         else:
             catalog_run = _empty_smoke_suite_run(
                 suite="catalog-plan",
@@ -1690,20 +1687,7 @@ def build_premerge_validation_gate(
                 cli_output_base_ref=base_ref,
                 reusable_results_by_command=reusable_results or None,
             )
-            _emit_section_progress(
-                risk_progress,
-                event="section_finished",
-                status="passed" if risk_profile_run.get("ok") else "failed",
-                ok=bool(risk_profile_run.get("ok")),
-                selected_check_count=risk_profile_run.get("selected_check_count"),
-                executed_check_count=risk_profile_run.get("executed_check_count"),
-                reused_check_count=risk_profile_run.get("reused_check_count"),
-                failure_count=risk_profile_run.get("failure_count"),
-            )
-            risk_profile_run = downgrade_inherited_baseline_failures(
-                risk_profile_run,
-                changed_files=files,
-            )
+            risk_profile_run = _finish_section(risk_progress, risk_profile_run, files)
     if cache_cleanup_failures:
         _attach_compile_cache_cleanup_failures(
             cache_cleanup_failures,
@@ -1723,19 +1707,7 @@ def build_premerge_validation_gate(
             timeout_seconds=direct_timeout,
             repo_root=target_repo_root,
         )
-        _emit_section_progress(
-            boundary_progress,
-            event="section_finished",
-            status="passed" if boundary_run.get("ok") else "failed",
-            ok=bool(boundary_run.get("ok")),
-            selected_check_count=boundary_run.get("selected_check_count"),
-            executed_check_count=boundary_run.get("executed_check_count"),
-            failure_count=boundary_run.get("failure_count"),
-        )
-        boundary_run = downgrade_inherited_baseline_failures(
-            boundary_run,
-            changed_files=files,
-        )
+        boundary_run = _finish_section(boundary_progress, boundary_run, files)
 
     if scope and scope != _review_scope(target_repo_root, base_ref, files):
         raise ValueError("Self-review scope changed during validation")
@@ -1854,6 +1826,21 @@ def _emit_section_progress(
             **fields,
         }
     )
+
+
+def _finish_section(
+    callback: ProgressCallback | None, run: dict[str, Any], files: list[str],
+) -> dict[str, Any]:
+    # Report execution before applying any inherited-baseline advisory.
+    _emit_section_progress(
+        callback, event="section_finished", status="passed" if run.get("ok") else "failed",
+        ok=bool(run.get("ok")), selected_check_count=run.get("selected_check_count"),
+        executed_check_count=run.get("executed_check_count"), failure_count=run.get("failure_count"),
+        **({} if run.get("suite") == "premerge-public-boundary" else {"reused_check_count": run.get("reused_check_count")}),
+    )
+    adjusted = downgrade_inherited_baseline_failures(run, changed_files=files)
+    assert adjusted is not None  # A dictionary input retains a result.
+    return adjusted
 
 
 def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:

@@ -619,6 +619,7 @@ def register_canary_commands(
     )
     add_subcommand_format(premerge_parser)
     _add_canary_selector_args(premerge_parser)
+    premerge_parser.set_defaults(max_checks_per_profile=4)
     register_merge_authorization(premerge_parser)
     for parser in (run_parser, smoke_parser, premerge_parser):
         parser.add_argument("--timeout-seconds", type=float, help=CANARY_TIMEOUT_HELP)
@@ -807,6 +808,11 @@ def handle_canary_command(
                 raise ValueError("Supply --self-merge-authorization only once")
             payload = build_premerge_validation_gate(
                 self_merge_delegation=authorization[0],
+                surfaces=args.surface,
+                families=args.family,
+                profiles=args.profile,
+                max_checks_per_family=args.max_checks_per_family,
+                max_checks_per_profile=args.max_checks_per_profile,
                 catalog_path=catalog_path,
                 changed_files=changed_files,
                 base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),
