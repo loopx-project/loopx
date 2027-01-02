@@ -465,6 +465,50 @@ for (const [step, prefix] of [
     terminal_closeout_required: step === "terminal_closeout",
     effect_attempts: { [step]: { status: "prepared", effect_ref: effectRef } },
   };
+  if (step !== "terminal_closeout") {
+    test(`${step}: failure cannot authorize a new effect or retry after absence`, () => {
+      for (const turn_result_kind of [
+        "iteration_failed", "host_failure", "validation_failed", "writeback_failed",
+        "quota_spend_failed", "terminal_closeout_failed",
+      ]) {
+        for (const evidence of [
+          { effect_attempts: {} },
+          { provider_observations: { [step]: { kind: "absent" } } },
+        ]) {
+          assert.throws(
+            () => reduceTurnSettlementTransaction(request({ ...pending, turn_result_kind, ...evidence })),
+            (error) => {
+              const failure = effectRuntimeErrorPayload(error);
+              return failure.kind === "request_rejected" && failure.code === "invalid_request"
+                && failure.message.includes(turn_result_kind);
+            },
+          );
+        }
+      }
+    });
+
+    test(`${step}: failed input preserves prepared readback and committed evidence`, () => {
+      const reduce = (extra = {}) => reduceTurnSettlementTransaction(
+        request({ ...pending, turn_result_kind: "host_failure", ...extra }),
+      );
+      assert.equal(reduce().provider_effects[0]?.action, "resolve_prepared");
+      const observed = reduce({ provider_observations: { [step]: { kind: "committed", payload: committed } } });
+      assert.equal(observed.provider_effects[0]?.action, "checkpoint");
+      assert.ok("payload" in observed.provider_effects[0]);
+      assert.deepEqual(observed.provider_effects[0].payload, committed);
+      const unknown = reduce({ provider_observations: { [step]: { kind: "unknown" } } });
+      assert.equal(unknown.result?.failure?.kind, "effect_outcome_unknown");
+      assert.deepEqual(unknown.provider_effects, []);
+      const rejected = reduce({
+        effect_attempts: {},
+        failed_provider_attempt: { step_kind: step, payload: { ok: false } },
+      });
+      assert.equal(rejected.result?.failure?.kind,
+        step === "durable_writeback" ? "writeback_rejected" : "quota_spend_rejected");
+      assert.deepEqual(rejected.result?.receipts.map(r => r.step_kind), phases.slice(2, prefix));
+      assert.deepEqual(rejected.provider_effects, []);
+    });
+  }
   for (const [label, evidence, action, failure] of [
     ["returned commitment", { returned_provider_attempt: { step_kind: step, payload: committed } }, "checkpoint", null],
     ["returned rejection", { returned_provider_attempt: { step_kind: step, payload: { ok: false } } }, "abort_prepared", null],
@@ -592,3 +636,22 @@ for (const terminal of [false, true]) {
     assert.equal(completion.provider_detail, "not part of the completion contract");
   });
 }
+
+
+test("late writeback evidence does not report a quota failure", () => {
+  const reduced = reduceTurnSettlementTransaction(request({
+    turn_result_kind: "validated_progress",
+    provider_observations: { durable_writeback: { kind: "unknown" } },
+  }));
+  assert.equal(reduced.decision, "failed");
+  assert.equal(reduced.result.failure?.kind, "receipt_missing");
+  assert.equal(reduced.result.failure?.step_kind, "durable_writeback");
+  assert.deepEqual(reduced.settlement_result.turn_outcome, {
+    schema_version: "loopx_turn_settlement_outcome_v0",
+    result_kind: "writeback_failed",
+    completed_phases: phases.slice(0, 5),
+    failed_phase: "durable_writeback",
+  });
+  assert.deepEqual(reduced.result.receipts.map(r => r.step_kind), phases.slice(2, 5));
+  assert.deepEqual(reduced.provider_effects, []);
+});
