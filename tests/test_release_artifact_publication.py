@@ -158,22 +158,33 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
 
 
-@pytest.fixture
-def split_install_report(split_artifacts):
-    packages, checksums, command = split_artifacts
-    optional = "loopx-optional-helper"
+def _write_core_runtime_extra(packages, optional):
     for artifact in packages.glob("loopx_core-*"):
         _write_split_artifact(artifact, "loopx-core", pins=(f'{optional}=={SPLIT_VERSION}; extra == "runtime"',))
     for suffix in ("-py3-none-any.whl", ".tar.gz"):
-        _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", optional)
-    assert command("write-checksums", "--output", checksums).returncode == 0
+        _write_split_artifact(packages / f"{optional.replace('-', '_')}-{SPLIT_VERSION}{suffix}", optional)
+
+
+def _meta_install_report(packages):
     entries = []
     for wheel in sorted(packages.glob("*.whl")):
         name = wheel.name.split("-", 1)[0].replace("_", "-")
         entries.append({"metadata": {"name": name, "version": SPLIT_VERSION},
                         "requested": name == "loopx",
                         "download_info": {"archive_info": {"hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}}}})
-    report = {"version": "1", "install": entries}
+    return {"version": "1", "install": entries}
+
+
+@pytest.fixture
+def split_install_report(split_artifacts):
+    return _verified_meta_install(split_artifacts, "loopx-optional-helper")
+
+
+def _verified_meta_install(split_artifacts, optional):
+    packages, checksums, command = split_artifacts
+    _write_core_runtime_extra(packages, optional)
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    report = _meta_install_report(packages)
     report_path = packages.parent / "install.json"
 
     def check():
@@ -191,6 +202,58 @@ def test_split_install_requires_meta_dependencies_not_every_artifact(split_insta
     report["install"].append({"metadata": {"name": "packaging", "version": "26.0"}, "requested": False})
     result = check()
     assert result.returncode == 0, result.stderr
+
+
+def test_meta_install_must_omit_even_a_verified_node_runtime(split_artifacts):
+    _, checksums, command = split_artifacts
+    _, report, check = _verified_meta_install(split_artifacts, "loopx-node-runtime")
+    assert command("verify-checksums", "--checksum-file", checksums).returncode == 0
+    rejected = check()
+    assert rejected.returncode == 2 and "loopx-node-runtime" in rejected.stderr
+    report["install"] = [e for e in report["install"] if e["metadata"]["name"] != "loopx-node-runtime"]
+    accepted = check()
+    assert accepted.returncode == 0, accepted.stderr
+
+
+@pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz", "*"])
+def test_meta_node_runtime_pin_fails_before_any_writes(split_artifacts, extension):
+    packages, checksums, command = split_artifacts
+    _write_core_runtime_extra(packages, "loopx-node-runtime")
+    for artifact in packages.glob(f"loopx-{extension}"):
+        _write_split_artifact(artifact, "loopx", pins=(*SPLIT_PINS, f"LoopX_Node.Runtime=={SPLIT_VERSION}"))
+    checksums.write_text(owner.render_manifest(tuple(sorted(packages.iterdir()))), encoding="ascii")
+    report = packages.parent / "install.json"
+    report.write_text(json.dumps(_meta_install_report(packages)))
+    output = packages.parent / "new-checksums"
+    before = {p: p.read_bytes() for p in (*packages.iterdir(), checksums, report)}
+    for operation, args in (
+        ("normalize-sdist", ("--source-date-epoch", 1_700_000_000)),
+        ("write-checksums", ("--output", output)),
+        ("verify-checksums", ("--checksum-file", checksums)),
+        ("verify-split-install", ("--checksum-file", checksums, "--report", report)),
+    ):
+        result = command(operation, *args, split=operation != "verify-split-install")
+        assert result.returncode == 2 and "metapackage must omit loopx-node-runtime" in result.stderr, result.stderr
+        assert not output.exists()
+        assert {p: p.read_bytes() for p in (*packages.iterdir(), checksums, report)} == before
+
+
+@pytest.mark.parametrize(("name", "requirement"), [
+    ("loopx-core", f"loopx-node-runtime=={SPLIT_VERSION}"),
+    ("loopx-core", f'loopx-node-runtime=={SPLIT_VERSION}; extra == "standard"'),
+    ("loopx-core", f'loopx-node-runtime=={SPLIT_VERSION}; extra == "runtime" or sys_platform == "win32"'),
+    ("loopx-core", 'loopx-node-runtime==1.2.2; extra == "runtime"'),
+    ("loopx-workspace", f"loopx-node-runtime=={SPLIT_VERSION}"),
+    ("loopx-workspace", f'loopx-node-runtime=={SPLIT_VERSION}; extra == "runtime"'),
+])
+def test_only_core_runtime_extra_can_pin_node_runtime(split_artifacts, name, requirement):
+    packages, checksums, command = split_artifacts
+    _write_core_runtime_extra(packages, "loopx-node-runtime")
+    for artifact in packages.glob(name.replace("-", "_") + "-*"):
+        _write_split_artifact(artifact, name, pins=(requirement,))
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and "loopx-core[runtime]" in result.stderr, result.stderr
+    assert not checksums.exists()
 
 
 @pytest.mark.parametrize("corruption", ["missing_required", "wrong_hash", "wrong_version", "unverified_loopx",
@@ -237,10 +300,7 @@ def test_split_install_report_refuses_invalid_origin_or_missing_required(split_i
 )
 def test_core_runtime_install_binds_the_selected_companion(split_artifacts, corruption):
     packages, checksums, command = split_artifacts
-    for artifact in packages.glob("loopx_core-*"):
-        _write_split_artifact(artifact, "loopx-core", pins=(f'loopx-node-runtime=={SPLIT_VERSION}; extra == "runtime"',))
-    for suffix in ("-py3-none-any.whl", ".tar.gz"):
-        _write_split_artifact(packages / f"loopx_node_runtime-{SPLIT_VERSION}{suffix}", "loopx-node-runtime")
+    _write_core_runtime_extra(packages, "loopx-node-runtime")
     assert command("write-checksums", "--output", checksums).returncode == 0
     entries = []
     for name in ("loopx-core", "loopx-node-runtime", *(["loopx-workspace"] if corruption == "workspace" else [])):
