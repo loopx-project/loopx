@@ -87,7 +87,7 @@ def test_shared_target_store_is_local_private_and_lists_only_public_names(
 
 
 def test_binding_resolves_shared_target_without_merging_goal_local_state() -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
         "bindings": {
             GOAL_ID: {
@@ -209,7 +209,7 @@ def test_effectful_attach_stops_after_first_failed_goal(
         goal_channel_cli,
         "_source_context",
         lambda **kwargs: (
-            {"goals": []},
+            {"goals": [{"id": kwargs["goal_id"]}]},
             tmp_path / ".loopx" / "registry.json",
             tmp_path / ".loopx" / "goal-channel.json",
             tmp_path / "runtime",
@@ -224,6 +224,7 @@ def test_effectful_attach_stops_after_first_failed_goal(
             "ok": ok,
             "status": "configured" if ok else "failed",
             "blocker": None if ok else "provider_api_failed",
+            "details": {"pin_write_status": "not_performed" if not ok else CHAT_ID},
             "external_write_performed": ok,
             "readback_verified": ok,
         }
@@ -243,3 +244,83 @@ def test_effectful_attach_stops_after_first_failed_goal(
     assert result["details"]["completed_count"] == 2
     assert result["external_write_performed"] is True
     assert attempted == ["goal-ok", "goal-fail"]
+    first, failed = result["details"]["results"]
+    assert first["readback_verified"] and "pin_write_status" not in first
+    assert failed["pin_write_status"] == "not_performed"
+    assert not failed["readback_verified"]
+    _assert_public_packet(result)
+
+
+@pytest.mark.parametrize(
+    ("failure", "execute", "prior_write", "uncertain"),
+    [
+        ("unregistered", True, True, False),
+        ("route", True, False, False),
+        ("setup", True, False, True),
+        ("persist", True, False, True),
+        ("setup", False, False, False),
+    ],
+)
+def test_attach_interruption_keeps_only_completed_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    failure: str, execute: bool, prior_write: bool, uncertain: bool,
+) -> None:
+    attempted: list[str] = []
+    second = "goal-second"
+    ids = [GOAL_ID, second, "never"]
+    registry = {
+        "common_runtime_root": str(tmp_path),
+        "goals": [{"id": g} for g in ids if g != second or failure != "unregistered"],
+    }
+    source = goal_channel_cli._source_context
+
+    def route(**kwargs: Any) -> Any:
+        if failure == "route" and kwargs["goal_id"] == second:
+            raise ValueError(CHAT_ID)
+        return source(**kwargs)
+
+    def setup(**kwargs: Any) -> dict[str, Any]:
+        attempted.append(kwargs["goal_id"])
+        if kwargs["goal_id"] == second:
+            if failure == "persist":
+                raise OSError(CONTROL_MESSAGE_ID)
+            raise ValueError(CHAT_ID)
+        return {
+            "ok": True, "status": "configured" if execute else "preview_ready",
+            "external_write_performed": prior_write, "readback_verified": True,
+            "details": {"profile": "private-profile"},
+        }
+
+    monkeypatch.setattr(goal_channel_cli, "_source_context", route)
+    monkeypatch.setattr(goal_channel_cli, "setup_lark_goal_channel", setup)
+    monkeypatch.setattr(goal_channel_cli, "load_registry", lambda _: registry)
+    monkeypatch.setattr(goal_channel_cli, "resolve_extension_activation", lambda *a, **kw: {})
+    target = tmp_path / "targets.json"
+    assert add_lark_goal_channel_target(
+        target_path=target, target_name="loopx-dev", chat_id=CHAT_ID,
+        bot_app_id="cli_public_fixture", execute=True,
+    )["ok"]
+    args = build_parser().parse_args([
+        "goal-channel", "attach", "--target", "loopx-dev", "--target-path", str(target),
+        *(arg for goal in [GOAL_ID, *ids] for arg in ("--goal-id", goal)),
+        *(["--execute"] if execute else []),
+    ])
+    packets: list[dict[str, Any]] = []
+    rc = goal_channel_cli.handle_goal_channel_command(
+        args, registry_path=tmp_path / ".loopx" / "registry.json", runtime_root_arg=str(tmp_path),
+        print_payload=lambda packet, *_: packets.append(packet), output_format=lambda _: "json",
+    )
+    assert rc == 1
+    (result,) = packets
+    assert not result["ok"] and not result["readback_verified"]
+    assert result["blocker"] == ("provider_api_failed" if failure == "persist" else "invalid_configuration")
+    assert result["external_write_performed"] is (prior_write or uncertain)
+    details = result["details"]
+    assert details["goal_count"] == 3 and details["completed_count"] == 1
+    assert details["interrupted_write_status"] == ("unknown" if uncertain else "not_attempted")
+    assert [row["goal_id"] for row in details["results"]] == [GOAL_ID]
+    assert details["results"][0]["readback_verified"] is execute
+    assert details["results"][0]["external_write_performed"] is prior_write
+    assert attempted == ([GOAL_ID] if failure in {"route", "unregistered"} else ids[:2])
+    assert "private-profile" not in json.dumps(result)
+    _assert_public_packet(result)
