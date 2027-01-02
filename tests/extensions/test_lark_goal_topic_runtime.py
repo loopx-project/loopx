@@ -139,7 +139,7 @@ def _connection_runner(state: dict[str, Any]):
         elif "chats" in args and "get" in args:
             payload = {"data": {"chat_id": "oc_public_fixture"}}
         elif "+chat-members-list" in args:
-            payload = {"data": {"chats": [{"app_id": "cli_public_fixture"}]}}
+            payload = {"data": {"bots": [{"app_id": "cli_public_fixture"}]}}
         elif "+messages-send" in args:
             payload = {"data": {"message_id": "om_topic_alpha"}}
             state["topic_text"] = args[args.index("--text") + 1]

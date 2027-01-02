@@ -6,7 +6,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Never, Protocol
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,10 +15,10 @@ from tests.extensions.conftest import notification_transport_synthesis  # noqa: 
 
 from loopx.cli_commands import goal_channel as goal_channel_cli
 from loopx.cli_commands import goal_channel_operation as goal_channel_operation_cli
-from loopx.extensions.lark.cli_transport import default_subprocess_runner
+from loopx.extensions.lark.cli_transport import CommandRunner, default_subprocess_runner
 from loopx.extensions.lark import goal_channel_contracts
 from loopx.extensions.lark import goal_channel_lifecycle
-from loopx.extensions.lark import goal_channel_runtime
+from loopx.extensions.lark import goal_channel_runtime, outbound
 from loopx.extensions.lark.goal_channel import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
     configure_lark_goal_channel_automation,
@@ -41,6 +42,8 @@ from loopx.extensions.lark.goal_topic_connections import disconnect_lark_goal_to
 from loopx.file_lock import exclusive_file_lock, LockAcquireTimeoutError
 from loopx.extensions.lark.presentation.kanban import (
     lark_kanban_schema_payload,
+    lark_kanban_views,
+    setup_lark_kanban_board,
     save_lark_kanban_board_config,
 )
 
@@ -77,7 +80,7 @@ def _result(payload: object) -> dict[str, object]:
 
 def _fake_runner(
     calls: list[list[str]],
-):
+) -> CommandRunner:
     sent_texts: dict[str, str] = {}
 
     def runner(
@@ -108,7 +111,8 @@ def _fake_runner(
         if "+chat-create" in args:
             return _result({"ok": True, "data": {"chat_id": CHAT_ID}})
         if "chats" in args and "get" in args:
-            return _result({"ok": True, "data": {"chat_id": CHAT_ID}})
+            selected = args[args.index("--chat-id") + 1]
+            return _result({"ok": True, "data": {"chat_id": selected}})
         if "+chat-members-list" in args:
             return _result(
                 {
@@ -245,6 +249,13 @@ def _write_binding(binding_path: Path, kanban_path: Path) -> None:
     )
 
 
+def _bindings(payload: dict[str, object]) -> dict[str, dict[str, Any]]:
+    bindings = payload["bindings"]
+    assert isinstance(bindings, dict)
+    assert all(isinstance(row, dict) for row in bindings.values())
+    return bindings
+
+
 def _gate_test_binding(tmp_path: Path) -> Path:
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     binding_path.parent.mkdir(parents=True)
@@ -252,7 +263,9 @@ def _gate_test_binding(tmp_path: Path) -> Path:
     return binding_path
 
 
-def _notify_goal_gate(tmp_path, binding_path, quota_packet, runner):
+def _notify_test_gate(
+    tmp_path: Path, binding_path: Path, quota_packet: dict[str, Any], runner: CommandRunner,
+) -> dict[str, Any]:
     return notify_lark_goal_channel_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -261,16 +274,6 @@ def _notify_goal_gate(tmp_path, binding_path, quota_packet, runner):
         execute=True,
         runner=runner,
     )
-
-
-def _notify_test_gate(
-    *,
-    tmp_path: Path,
-    binding_path: Path,
-    quota_packet: dict[str, Any],
-    runner: Any,
-) -> dict[str, Any]:
-    return _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
 
 def _provider_target() -> dict[str, Any]:
@@ -304,7 +307,7 @@ def _assert_public_packet(payload: dict[str, Any]) -> None:
     assert "config_path" not in serialized
 
 
-def _operator_gate():
+def _operator_gate() -> dict[str, Any]:
     return {
         "state": "operator_gate",
         "notify_user_on_gate": True,
@@ -316,21 +319,36 @@ def test_notifications_only_uses_existing_group_and_deduplicates_real_gate(tmp_p
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
-    args = dict(registry=_registry(tmp_path), registry_path=tmp_path / ".loopx" / "registry.json",
-                goal_id=GOAL_ID, binding_path=binding_path, provider_target=_provider_target(), runner=runner)
-    setup = dict(**args, target_name="loopx-dev", notifications_only=True)
-    assert setup_lark_goal_channel(**setup)["ok"] and not binding_path.exists()
-    assert setup_lark_goal_channel(**setup, execute=True)["readback_verified"]
-    assert doctor_lark_goal_channel(**args)["ok"]
-    raw = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    registry = _registry(tmp_path)
+    registry_path = binding_path.parent / "registry.json"
+    target = _provider_target()
+
+    def setup(*, execute: bool = False) -> dict[str, Any]:
+        return setup_lark_goal_channel(
+            registry=registry, registry_path=registry_path, goal_id=GOAL_ID,
+            binding_path=binding_path, provider_target=target, runner=runner,
+            target_name="loopx-dev", notifications_only=True, execute=execute,
+        )
+
+    def notify(packet: dict[str, Any]) -> dict[str, Any]:
+        return notify_lark_goal_channel_gate(
+            registry=registry, goal_id=GOAL_ID, binding_path=binding_path,
+            provider_target=target, runner=runner, quota_packet=packet, execute=True,
+        )
+
+    assert setup()["ok"] and not binding_path.exists()
+    assert setup(execute=True)["readback_verified"]
+    assert doctor_lark_goal_channel(
+        registry=registry, registry_path=registry_path, goal_id=GOAL_ID,
+        binding_path=binding_path, provider_target=target, runner=runner,
+    )["ok"]
+    raw = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert raw["notifications_only"] and "kanban" not in raw
     assert not any("base" in cmd or "+messages-send" in cmd or "pin" in cmd for cmd in calls)
-    gate = dict(args)
-    gate.pop("registry_path")
-    assert not notify_lark_goal_channel_gate(**gate, quota_packet={}, execute=True)["ok"]
-    notified = notify_lark_goal_channel_gate(**gate, quota_packet=_operator_gate(), execute=True)
+    assert not notify({})["ok"]
+    notified = notify(_operator_gate())
     assert notified["ok"] and notified["readback_verified"]
-    duplicate = notify_lark_goal_channel_gate(**gate, quota_packet=_operator_gate(), execute=True)
+    duplicate = notify(_operator_gate())
     assert duplicate["ok"] and not duplicate["external_write_performed"]
 
 
@@ -354,7 +372,7 @@ def test_target_setup_keeps_shared_provider_values_out_of_goal_binding(
     )
 
     assert result["ok"] is True
-    raw = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    raw = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert raw["target_ref"] == "loopx-dev"
     assert raw["channel"] == {"pinned_message_id": CONTROL_MESSAGE_ID}
     assert raw["identity"] == {}
@@ -382,7 +400,7 @@ def test_target_setup_keeps_shared_provider_values_out_of_goal_binding(
         runner=_fake_runner([]),
     )
     assert notified["ok"] is True
-    after_notify = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    after_notify = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert len(after_notify["receipts"]) == 2
     assert CHAT_ID not in json.dumps(after_notify)
     assert "cli_public_fixture" not in json.dumps(after_notify)
@@ -417,7 +435,7 @@ def test_two_goals_share_target_but_keep_kanban_and_receipts_separate(
         )
         assert result["ok"] is True
 
-    bindings = read_goal_channel_binding(binding_path)["bindings"]
+    bindings = _bindings(read_goal_channel_binding(binding_path))
     first = bindings[GOAL_ID]
     second = bindings[second_goal_id]
     assert first["target_ref"] == second["target_ref"] == "loopx-dev"
@@ -494,13 +512,13 @@ def test_setup_and_disconnect_share_a_complete_file_transaction(tmp_path: Path) 
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
 
-    def delayed_runner(args, cwd, timeout):
+    def delayed_runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
         if "+chat-create" in args:
             entered.set()
             assert release.wait(3)
         return runner(args, cwd, timeout)
 
-    def disconnect():
+    def disconnect() -> dict[str, Any]:
         disconnect_started.set()
         return disconnect_lark_goal_topic(
             binding_path=binding_path,
@@ -532,7 +550,7 @@ def test_setup_and_disconnect_share_a_complete_file_transaction(tmp_path: Path) 
             release.set()
         assert setup.result()["ok"]
         assert removed.result()["status"] == "disconnected"
-    assert GOAL_ID not in read_goal_channel_binding(binding_path)["bindings"]
+    assert GOAL_ID not in _bindings(read_goal_channel_binding(binding_path))
 
 
 def test_default_setup_preview_does_not_create_a_lock(tmp_path: Path) -> None:
@@ -547,6 +565,24 @@ def test_default_setup_preview_does_not_create_a_lock(tmp_path: Path) -> None:
     assert result["status"] == "preview_ready"
     assert not binding_path.exists()
     assert not binding_path.with_name(binding_path.name + ".lock").exists()
+
+
+def test_setup_rejects_blank_chat_name_before_provider_calls(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    binding_path = tmp_path / ".loopx" / "goal-channel.json"
+    with pytest.raises(ValueError, match="chat name"):
+        setup_lark_goal_channel(
+            registry=_registry(tmp_path),
+            registry_path=tmp_path / ".loopx" / "registry.json",
+            goal_id=GOAL_ID,
+            binding_path=binding_path,
+            chat_name="   ",
+            bot_app_id="cli_public_fixture",
+            execute=True,
+            runner=_fake_runner(calls),
+        )
+    assert not calls
+    assert not binding_path.exists()
 
 
 def test_setup_execute_persists_private_binding_after_verified_pin(
@@ -572,7 +608,7 @@ def test_setup_execute_persists_private_binding_after_verified_pin(
     assert payload["status"] == "configured"
     assert payload["readback_verified"] is True
     assert payload["details"]["control_message_pinned"] is True
-    persisted = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    persisted = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert persisted["channel"]["chat_id"] == CHAT_ID
     assert persisted["channel"]["pinned_message_id"] == CONTROL_MESSAGE_ID
     assert persisted["kanban"]["base_token"] == "base_public_fixture"
@@ -608,6 +644,271 @@ def test_setup_execute_persists_private_binding_after_verified_pin(
     _assert_public_packet(payload)
 
 
+def _setup_control(binding: Path, runner: CommandRunner) -> dict[str, Any]:
+    return setup_lark_goal_channel(
+        registry=_registry(binding.parents[1]), registry_path=binding.with_name("registry.json"),
+        goal_id=GOAL_ID, binding_path=binding,
+        kanban_config_path=binding.with_name("lark-kanban.json"),
+        bot_app_id="cli_public_fixture", execute=True, runner=runner,
+    )
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_setup_rejects_a_control_message_in_another_chat(
+    tmp_path: Path, reuse: bool,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+
+    def conflict(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "+messages-mget" not in args:
+            return result
+        rows = json.loads(str(result["stdout"]))["data"]["items"]
+        rows[0]["chat_id"] = "oc_other"
+        rows.append({**rows[0], "message_id": "om_other", "chat_id": CHAT_ID})
+        return _result({"data": {"items": rows}})
+
+    if reuse:
+        assert _setup_control(binding, base)["ok"]
+        before = _bindings(read_goal_channel_binding(binding))[GOAL_ID]["receipts"]
+        calls.clear()
+    failed = _setup_control(binding, conflict)
+    assert not failed["ok"] and not failed["readback_verified"]
+    assert failed["blocker"] == "readback_mismatch"
+    assert not any("pins" in args and "create" in args for args in calls)
+    assert sum("+messages-send" in args for args in calls) == int(not reuse)
+    stored = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+    if reuse:
+        assert stored["receipts"] == before
+        assert _setup_control(binding, base)["ok"]
+        assert not any("+messages-send" in args for args in calls)
+    else:
+        assert not stored.get("enabled")
+        (receipt,) = stored["receipts"].values()
+        assert receipt["message_id"] == CONTROL_MESSAGE_ID
+        assert receipt["verified_at"] is None
+        assert _setup_control(binding, base)["ok"]
+        assert sum("+messages-send" in args for args in calls) == 1
+        recovered = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+        (verified,) = recovered["receipts"].values()
+        assert verified["message_id"] == CONTROL_MESSAGE_ID and verified["verified_at"]
+
+
+@pytest.mark.parametrize(
+    ("response", "verified", "pages", "creates"),
+    [
+        (None, False, 1, 0),
+        ({"ok": False, "items": [{"message_id": CONTROL_MESSAGE_ID}]}, False, 1, 0),
+        ({"items": [{"metadata": {"message_id": CONTROL_MESSAGE_ID}}]}, False, 1, 0),
+        ({"items": [{"message_id": CONTROL_MESSAGE_ID, "chat_id": "oc_other"}]}, False, 1, 0),
+        ({"items": [], "has_more": True}, False, 1, 0),
+        ({"items": [], "page_token": "unknown"}, False, 1, 0),
+        ({"items": [], "has_more": True, "page_token": "long"}, False, 4, 0),
+        ({"items": [], "has_more": True, "page_token": "cycle"}, False, 2, 0),
+        ({"items": [], "has_more": True, "page_token": "next"}, True, 2, 0),
+        ({"items": [], "has_more": False}, True, 2, 1),
+    ],
+)
+def test_setup_retry_only_repins_after_confirmed_absence(
+    tmp_path: Path, response: dict[str, Any] | None, verified: bool, pages: int, creates: int,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    assert _setup_control(binding, base)["ok"]
+    before = binding.read_bytes()
+    calls.clear()
+
+    def retry(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "pins" in args and "list" in args:
+            if response is None:
+                raise subprocess.TimeoutExpired(args, 30)
+            if response.get("page_token") == "long":
+                return _result({**response, "page_token": str(len(calls))})
+            if "next" not in args and not any("pins" in a and "create" in a for a in calls):
+                return _result({"data": response})
+        return result
+
+    result = _setup_control(binding, retry)
+    assert not any("+messages-send" in a for a in calls)
+    assert sum("pins" in a and "create" in a for a in calls) == creates
+    assert sum("pins" in a and "list" in a for a in calls) == pages
+    assert result["ok"] is result["readback_verified"] is verified
+    assert any("+view-set-filter" in a and "--help" not in a for a in calls)
+    assert result["external_write_performed"] is True
+    if not verified:
+        assert result["blocker"] == "readback_mismatch"
+        assert result["status"] == "blocked"
+        assert binding.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("failure", "wrote"),
+    [("+field-list", False), ("+view-set-filter", False), ("+view-set-group", True), (None, True)],
+)
+def test_setup_retry_reports_only_successful_board_writes(
+    tmp_path: Path, failure: str | None, wrote: bool,
+) -> None:
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    assert _setup_control(binding, base)["ok"]
+    calls.clear()
+
+    def retry(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "--help" not in args:
+            if failure and failure in args:
+                return _result({"ok": False})
+            if "+view-list" in args:
+                items = [dict(view, view_id=f"vew_{i}") for i, view in enumerate(lark_kanban_views())]
+                return _result({"data": {"items": items}})
+        return result
+
+    result = _setup_control(binding, retry)
+    assert result["ok"] and result["readback_verified"]
+    assert not any("+messages-send" in a or ("pins" in a and "create" in a) for a in calls)
+    assert not any("+view-create" in a and "--help" not in a for a in calls)
+    if failure:
+        assert any(failure in a and "--help" not in a for a in calls)
+    assert result["external_write_performed"] is wrote
+
+
+@pytest.mark.parametrize(
+    ("failure", "board_writes"),
+    [
+        ("spawn", False), ("reject", False), ("reject", True), ("timeout", False),
+        ("opaque", False), ("empty", False), ("api", False), ("code", False),
+        ("conflict", False),
+    ],
+)
+def test_setup_control_send_requires_acknowledgement(
+    tmp_path: Path, failure: str, board_writes: bool,
+) -> None:
+    binding, board = _write_kanban_config(tmp_path)
+    _write_binding(binding, board)
+    before = binding.read_bytes()
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def run(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if not board_writes and "+field-list" in args and "--help" not in args:
+            return _result({"ok": False})
+        if "+messages-send" not in args:
+            return result
+        if failure == "spawn":
+            return default_subprocess_runner([str(tmp_path / "absent"), *args[1:]], cwd, timeout)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 30)
+        if failure in {"reject", "conflict"}:
+            return {
+                "returncode": 1,
+                "stdout": result["stdout"] if failure == "conflict" else "",
+                "stderr": json.dumps({"ok": False, "identity": "bot", "error": {
+                    "type": "api", "code": 230001, "message": "private diagnostic",
+                }}),
+            }
+        if failure == "opaque":
+            return {"returncode": 1, "stderr": "private diagnostic"}
+        if failure == "empty":
+            return _result({"ok": True})
+        error = {"ok": False} if failure == "api" else {"code": 42}
+        return _result({**error, "data": {"message_id": CONTROL_MESSAGE_ID}})
+
+    packet = _setup_control(binding, run)
+    assert not packet["ok"] and not packet["readback_verified"]
+    assert packet["status"] == "failed" and packet["blocker"] == "provider_api_failed"
+    excluded = failure in {"spawn", "reject"}
+    assert packet["external_write_performed"] is (board_writes or not excluded)
+    assert packet["details"]["send_write_status"] == ("not_performed" if excluded else "unknown")
+    assert "private diagnostic" not in json.dumps(packet)
+    _assert_public_packet(packet)
+    assert binding.read_bytes() == before
+    assert not any("+messages-mget" in a or "pins" in a for a in calls)
+    assert _setup_control(binding, base)["ok"]
+    sends = [a for a in calls if "+messages-send" in a]
+    assert len(sends) == 2 and sends[0] == sends[1]
+
+
+@pytest.mark.parametrize(
+    ("failure", "reuse", "board_writes"),
+    [
+        ("spawn", True, False), ("spawn", True, True), ("spawn", False, True),
+        ("timeout", True, False), ("timeout", False, True), ("wrapper", True, False),
+        ("opaque", True, False), ("api", True, False), ("code", True, False),
+    ],
+)
+def test_setup_pin_failure_preserves_write_uncertainty(
+    tmp_path: Path, failure: str, reuse: bool, board_writes: bool,
+) -> None:
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+    if reuse:
+        assert _setup_control(binding, base)["ok"]
+        before = binding.read_bytes()
+        calls.clear()
+
+    def run(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if not board_writes and "+field-list" in args and "--help" not in args:
+            return _result({"ok": False})
+        if "pins" in args and "list" in args:
+            return _result({"data": {"items": []}})
+        if "pins" not in args or "create" not in args:
+            return result
+        if failure == "spawn":
+            return default_subprocess_runner([str(tmp_path / "absent"), *args[1:]], cwd, timeout)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 30)
+        if failure == "wrapper":
+            raise FileNotFoundError("private diagnostic")
+        if failure == "api":
+            return _result({"ok": False, "error": "private diagnostic"})
+        if failure == "code":
+            return _result({"code": 42})
+        return {"returncode": 1, "stderr": "private diagnostic"}
+
+    packet = _setup_control(binding, run)
+    assert not packet["ok"] and not packet["readback_verified"]
+    assert packet["blocker"] == "provider_api_failed"
+    assert packet["status"] == ("failed" if reuse else "sent_unverified")
+    assert packet["external_write_performed"] is (board_writes or failure != "spawn")
+    assert packet["details"]["pin_write_status"] == (
+        "not_performed" if failure == "spawn" else "unknown"
+    )
+    assert "private diagnostic" not in json.dumps(packet)
+    _assert_public_packet(packet)
+    if reuse:
+        assert binding.read_bytes() == before
+    assert sum("pins" in a and "create" in a for a in calls) == 1
+    assert _setup_control(binding, base)["ok"]
+    assert sum("+messages-send" in a for a in calls) == int(not reuse)
+    assert sum("pins" in a and "create" in a for a in calls) == 1
+
+
+@pytest.mark.parametrize(("execute", "accepted"), [(False, True), (True, False), (True, True)])
+def test_board_creation_write_survives_missing_token(
+    tmp_path: Path, execute: bool, accepted: bool,
+) -> None:
+    base = _fake_runner([])
+
+    def create(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        if "+base-create" in args and "--help" not in args:
+            return _result({"ok": accepted})
+        return base(args, cwd, timeout)
+
+    result = setup_lark_kanban_board(
+        config_path=tmp_path / "board.json", base_name="Test", execute=execute, runner=create,
+    )
+    assert result["ok"] is not execute
+    assert result["external_write_performed"] is (execute and accepted)
+
+
 def test_setup_execute_defaults_human_gate_auto_notify_on(tmp_path: Path) -> None:
     registry_path = tmp_path / ".loopx" / "registry.json"
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
@@ -626,7 +927,7 @@ def test_setup_execute_defaults_human_gate_auto_notify_on(tmp_path: Path) -> Non
     )
     assert payload["ok"] is True
     assert payload["status"] == "configured"
-    persisted = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    persisted = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert persisted["automation"]["human_gate_auto_notify_enabled"] is True
     marker_path = goal_channel_contracts.human_gate_auto_notify_marker_path(
         binding_path, GOAL_ID
@@ -640,7 +941,7 @@ def test_setup_execute_preserves_explicit_auto_notify_opt_out(tmp_path: Path) ->
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     payload = read_goal_channel_binding(binding_path)
-    payload["bindings"][GOAL_ID]["automation"] = {
+    _bindings(payload)[GOAL_ID]["automation"] = {
         "human_gate_auto_notify_enabled": False
     }
     write_goal_channel_binding(binding_path, payload)
@@ -658,7 +959,7 @@ def test_setup_execute_preserves_explicit_auto_notify_opt_out(tmp_path: Path) ->
     )
     assert result["ok"] is True
     assert result["status"] == "configured"
-    persisted = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    persisted = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert persisted["automation"]["human_gate_auto_notify_enabled"] is False
     marker_path = goal_channel_contracts.human_gate_auto_notify_marker_path(
         binding_path, GOAL_ID
@@ -666,7 +967,7 @@ def test_setup_execute_preserves_explicit_auto_notify_opt_out(tmp_path: Path) ->
     assert not goal_channel_contracts.human_gate_auto_notify_marker_enabled(marker_path)
 
 
-def _enable_human_gate_notifications(tmp_path, binding_path):
+def _enable_human_gate_notifications(tmp_path: Path, binding_path: Path) -> dict[str, Any]:
     return configure_lark_goal_channel_automation(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -703,7 +1004,7 @@ def test_configure_auto_notify_is_preview_first_and_persists_private_opt_in(
     assert applied["ok"] is True
     assert applied["status"] == "configured"
     assert applied["readback_verified"] is True
-    binding = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    binding = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert binding["automation"]["human_gate_auto_notify_enabled"] is True
     marker_path = goal_channel_contracts.human_gate_auto_notify_marker_path(
         binding_path,
@@ -724,7 +1025,7 @@ def test_configure_can_disable_auto_notify_for_incomplete_binding(
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    goal_binding = binding["bindings"][GOAL_ID]
+    goal_binding = _bindings(binding)[GOAL_ID]
     goal_binding["enabled"] = False
     goal_binding["automation"] = {"human_gate_auto_notify_enabled": True}
     write_goal_channel_binding(binding_path, binding)
@@ -739,7 +1040,7 @@ def test_configure_can_disable_auto_notify_for_incomplete_binding(
 
     assert payload["ok"] is True
     assert payload["readback_verified"] is True
-    persisted = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    persisted = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert persisted["enabled"] is False
     assert persisted["automation"]["human_gate_auto_notify_enabled"] is False
     marker_path = goal_channel_contracts.human_gate_auto_notify_marker_path(
@@ -791,7 +1092,7 @@ def test_auto_notify_gate_is_disabled_when_unconfigured_and_suppressible(
     assert calls == []
 
 
-def _write_kanban_config(tmp_path):
+def _write_kanban_config(tmp_path: Path) -> tuple[Path, Path]:
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     binding_path.parent.mkdir(parents=True)
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
@@ -840,7 +1141,11 @@ def test_auto_notify_gate_sends_only_for_quota_selected_gate(
     assert sum("+messages-send" in args for args in calls) == 1
 
 
-def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+class _RefreshGate(Protocol):
+    def __call__(self, runner: CommandRunner, *, authorized: bool = True) -> dict[str, Any]: ...
+
+
+def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, _RefreshGate]:
     binding_path = _gate_test_binding(tmp_path)
     registry_path = binding_path.parent / "registry.json"
     registry_path.write_text(json.dumps(_registry(tmp_path)), encoding="utf-8")
@@ -854,7 +1159,7 @@ def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                             "gate_prompt": "Approve the bounded external write.",
                         })
 
-    def run(runner, *, authorized=True):
+    def run(runner: CommandRunner, *, authorized: bool = True) -> dict[str, Any]:
         return goal_channel_lifecycle.sync_human_gate_after_refresh(
             registry_path=registry_path, runtime_root_override=None,
             goal_id=GOAL_ID, agent_id="agent-public-fixture",
@@ -888,11 +1193,12 @@ def test_refresh_gate_preserves_safe_transport_failure_facts(
     calls: list[list[str]] = []
     base = _fake_runner(calls)
 
-    def runner(args, cwd, timeout):
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
         if command not in args:
             return base(args, cwd, timeout)
         calls.append(args)
         if failure == "timeout":
+            assert timeout is not None
             raise subprocess.TimeoutExpired(args, timeout, output="private provider details")
         if failure == "spawn":
             return default_subprocess_runner([str(tmp_path / "private CLI path"), *args[1:]], cwd, timeout)
@@ -932,10 +1238,10 @@ def test_refresh_gate_receipt_failure_keeps_send_identity_for_retry(
     before = binding_path.read_bytes()
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
-    save = goal_channel_runtime.save_goal_binding
+    save = goal_channel_contracts.save_goal_binding
 
     writes = 0
-    def fail(**kwargs):
+    def fail(**kwargs: Any) -> None:
         nonlocal writes
         writes += 1
         if writes > 1:
@@ -964,7 +1270,7 @@ def test_refresh_gate_selection_failure_is_local_and_redacted(
 ) -> None:
     _, run = _refresh_gate_fixture(tmp_path, monkeypatch)
 
-    def fail(**kwargs):
+    def fail(**kwargs: object) -> Never:
         raise TimeoutError("private coordination address")
 
     monkeypatch.setattr(goal_channel_lifecycle, "collect_status", fail)
@@ -983,7 +1289,7 @@ def test_refresh_gate_local_configuration_failure_is_typed(
 ) -> None:
     _, run = _refresh_gate_fixture(tmp_path, monkeypatch)
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> Never:
         raise ValueError("private configuration details")
 
     symbol = "resolve_extension_activation" if stage == "extension_activation" else "read_goal_channel_binding"
@@ -997,17 +1303,16 @@ def test_refresh_gate_local_configuration_failure_is_typed(
 
 
 def test_refresh_gate_observer_uses_command_position_and_preserves_runner_inputs() -> None:
-    calls = []
+    calls: list[tuple[list[str], Path | None, float | None]] = []
 
-    def runner(args, cwd, timeout):
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
         calls.append((args, cwd, timeout))
         return _result({"message_id": GATE_MESSAGE_ID})
 
     observation = goal_channel_lifecycle._DeliveryObservation(runner)
     argv = ["custom-lark-cli", "auth", "status", "--text", "im", "+messages-send"]
     observation(argv, Path("fixture"), 12)
-    assert observation.stage == "provider_preflight"
-    assert observation.write_status == "not_attempted"
+    assert (observation.stage, observation.write_status) == ("provider_preflight", "not_attempted")
     profiled = ["custom-lark-cli", "--profile", "fixture", "im", "+messages-send"]
     observation(profiled, None, 7)
     assert observation.stage == "provider_send" and observation.write_status == "performed"
@@ -1031,7 +1336,7 @@ def test_refresh_gate_noop_has_no_extra_provider_calls_or_failure(
         }
         monkeypatch.setattr(goal_channel_lifecycle, "build_quota_should_run",
                             lambda *args, **kwargs: packet)
-    def stale_extension(*args, **kwargs):
+    def stale_extension(*args: object, **kwargs: object) -> Never:
         raise AssertionError("a safe no-op must not require extension admission")
 
     monkeypatch.setattr(goal_channel_lifecycle, "resolve_extension_activation", stale_extension)
@@ -1043,6 +1348,53 @@ def test_refresh_gate_noop_has_no_extra_provider_calls_or_failure(
     assert calls == []
 
 
+@pytest.mark.parametrize("wrong_chat", [False, True])
+def test_refresh_rechecks_an_unverified_send_without_sending_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong_chat: bool,
+) -> None:
+    binding_path, run = _refresh_gate_fixture(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def stale(
+        args: list[str], cwd: Path | None, timeout: float | None,
+    ) -> dict[str, object]:
+        result: dict[str, object] = base(args, cwd, timeout)
+        if "+messages-mget" in args:
+            if not wrong_chat:
+                return _result({"data": {"items": []}})
+            payload = json.loads(str(result["stdout"]))
+            rows = payload["data"]["items"]
+            rows[0]["chat_id"] = "oc_other_fixture"
+            rows.append({**rows[0], "message_id": "om_other", "chat_id": CHAT_ID})
+            return _result(payload)
+        return result
+
+    first = run(stale)
+    assert first["status"] == "sent_unverified"
+    key = first["notification"]["idempotency_key"]
+    before = binding_path.read_bytes()
+    count = len(calls)
+    assert run(stale, authorized=False)["status"] == "external_sink_suppressed"
+    assert len(calls) == count
+    retry = run(stale)
+    assert retry["delivery_postcondition"]["blocks_delivery"] is True
+    assert retry["failure"]["reason_code"] == "readback_mismatch"
+    assert retry["external_write_performed"] is False
+    assert binding_path.read_bytes() == before
+    recovered = run(base)
+    assert recovered["status"] == "already_sent"
+    assert recovered["notification"]["idempotency_key"] == key
+    assert recovered["delivery_postcondition"]["satisfied"] is True
+    assert recovered["readback_verified"] is True
+    assert recovered["external_write_performed"] is False
+    count = len(calls)
+    assert run(base)["readback_verified"] is True
+    assert len(calls) == count
+    assert sum("+messages-send" in args for args in calls) == 1
+    assert sum("+messages-mget" in args for args in calls) == 3
+
+
 def test_refresh_gate_already_sent_does_not_require_extension_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1052,7 +1404,7 @@ def test_refresh_gate_already_sent_does_not_require_extension_again(
     assert run(runner)["status"] == "sent_verified"
     calls.clear()
 
-    def stale_extension(*args, **kwargs):
+    def stale_extension(*args: object, **kwargs: object) -> Never:
         raise AssertionError("verified delivery replay must not re-admit transport")
 
     monkeypatch.setattr(goal_channel_lifecycle, "resolve_extension_activation", stale_extension)
@@ -1070,7 +1422,7 @@ def test_setup_inherits_existing_bot_identity_when_flags_are_omitted(
     binding_path, kanban_path = _write_kanban_config(tmp_path)
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["identity"] = {
+    _bindings(binding)[GOAL_ID]["identity"] = {
         "mode": "project_bot",
         "sender_profile": "loopx-project-bot",
         "sender_identity": "bot",
@@ -1092,7 +1444,7 @@ def test_setup_inherits_existing_bot_identity_when_flags_are_omitted(
     )
 
     assert payload["ok"] is True
-    persisted = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    persisted = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert persisted["identity"] == {
         "mode": "project_bot",
         "sender_profile": "loopx-project-bot",
@@ -1119,6 +1471,72 @@ def test_setup_inherits_existing_bot_identity_when_flags_are_omitted(
         and ("base" in args or "+field-list" in args or "+view-list" in args)
     )
     _assert_public_packet(payload)
+
+
+@pytest.mark.parametrize("fault", [
+    "launch", "timeout", "interrupted", "missing", "contradiction", "conflict",
+    "nested", "unreadable", "wrong_chat", "read_error", "read_diagnostic",
+])
+def test_setup_chat_creation_recovery(tmp_path: Path, fault: str) -> None:
+    binding = tmp_path / ".loopx" / "goal-channel.json"
+    calls: list[list[str]] = []
+    base = _fake_runner(calls)
+
+    def run(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, object]:
+        result = base(args, cwd, timeout)
+        if "+chat-create" in args:
+            if fault == "launch":
+                return default_subprocess_runner([str(tmp_path / "absent"), *args[1:]], cwd, timeout)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(args, 30)
+            if fault == "interrupted":
+                raise KeyboardInterrupt
+            if fault == "missing":
+                return _result({"ok": True})
+            if fault == "contradiction":
+                return _result({"ok": False, "data": {"chat_id": CHAT_ID}})
+            if fault == "conflict":
+                return _result({"chat_id": "oc_other", "data": {"chat_id": CHAT_ID}})
+            if fault == "nested":
+                return _result({"error": {"chat_id": CHAT_ID}})
+        if "chats" in args and "get" in args:
+            if fault == "unreadable":
+                raise subprocess.TimeoutExpired(args, 30)
+            if fault == "wrong_chat":
+                return _result({"ok": True, "data": {"chat_id": "oc_other"}})
+            if fault == "read_diagnostic":
+                return _result({"error": {"message": "private diagnostic"}})
+            if fault == "read_error":
+                return _result({"code": 42, "data": {"chat_id": CHAT_ID}})
+        return result
+
+    acknowledged = fault in {"unreadable", "wrong_chat", "read_error", "read_diagnostic"}
+    if fault == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            _setup_control(binding, run)
+    else:
+        first = _setup_control(binding, run)
+        assert not first["ok"] and not first["readback_verified"]
+        assert first["external_write_performed"] is (fault != "launch")
+        if not acknowledged:
+            assert first["details"]["chat_write_status"] == ("not_performed" if fault == "launch" else "unknown")
+        _assert_public_packet(first)
+    assert not any("+chat-members-list" in a or "base" in a or "+messages-send" in a for a in calls)
+    if fault != "launch":
+        saved = _bindings(read_goal_channel_binding(binding))[GOAL_ID]
+        assert saved["enabled"] is False
+        assert saved["channel"].get("chat_id") == (CHAT_ID if acknowledged else None)
+        if not acknowledged:
+            before = binding.read_bytes()
+            blocked = _setup_control(binding, base)
+            assert not blocked["ok"] and not blocked["external_write_performed"]
+            assert "--chat-id" in blocked["public_summary"]
+            assert binding.read_bytes() == before
+            assert sum("+chat-create" in a for a in calls) == 1
+            return
+    calls.clear()
+    assert _setup_control(binding, base)["ok"]
+    assert sum("+chat-create" in a for a in calls) == int(fault == "launch")
 
 
 def test_setup_retry_reuses_verified_chat_after_later_failure(
@@ -1158,7 +1576,7 @@ def test_setup_retry_reuses_verified_chat_after_later_failure(
 
     assert first["ok"] is False
     assert first["blocker"] == "provider_api_failed"
-    recovery = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    recovery = _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]
     assert recovery["enabled"] is False
     assert recovery["channel"]["chat_id"] == CHAT_ID
     assert any("+chat-create" in args for args in first_calls)
@@ -1178,7 +1596,7 @@ def test_setup_retry_reuses_verified_chat_after_later_failure(
     assert retry["ok"] is True
     assert not any("+chat-create" in args for args in retry_calls)
     assert (
-        read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]["enabled"] is True
+        _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]["enabled"] is True
     )
     _assert_public_packet(first)
     _assert_public_packet(retry)
@@ -1193,7 +1611,7 @@ def test_setup_retry_adds_missing_bot_without_recreating_chat(
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["enabled"] = False
+    _bindings(binding)[GOAL_ID]["enabled"] = False
     binding_path.write_text(json.dumps(binding) + "\n", encoding="utf-8")
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1249,7 +1667,7 @@ def test_setup_retry_adds_missing_bot_without_recreating_chat(
         for args in calls
     )
     assert (
-        read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]["enabled"] is True
+        _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]["enabled"] is True
     )
     _assert_public_packet(payload)
 
@@ -1303,9 +1721,9 @@ def test_notify_gate_is_idempotent_after_verified_send(tmp_path: Path) -> None:
         },
     }
 
-    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
+    first = _notify_test_gate(tmp_path, binding_path, quota_packet, runner)
     send_count = sum("+messages-send" in args for args in calls)
-    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
+    second = _notify_test_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["ok"] is True
     assert first["status"] == "sent_verified"
@@ -1426,7 +1844,7 @@ def test_notify_gate_does_not_apply_legacy_receipt_to_unknown_material_state(
 ) -> None:
     binding_path = _gate_test_binding(tmp_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["receipts"] = {
+    _bindings(binding)[GOAL_ID]["receipts"] = {
         "sha256:legacy": {
             "kind": "gate_notification",
             "gate_identity": "todo_gate_fixture",
@@ -1462,14 +1880,24 @@ def test_notify_gate_does_not_apply_legacy_receipt_to_unknown_material_state(
     assert sum("+messages-send" in args for args in calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("prompt", "stored_question", "message_id", "verified"),
+    [
+        ("Approve the bounded external write.", "Approve the bounded external write.", GATE_MESSAGE_ID, True),
+        ("   ", None, GATE_MESSAGE_ID, False),
+        ("Review /tmp/private-review.txt", None, GATE_MESSAGE_ID, False),
+        ("Approve the bounded external write.", "Approve the bounded external write.", "", False),
+        ("Approve the bounded external write.", "Approve the bounded external write.", "invalid", False),
+    ],
+)
 def test_notify_gate_preserves_exact_legacy_delivery_for_same_target(
-    tmp_path: Path,
+    tmp_path: Path, prompt: str, stored_question: str | None, message_id: str, verified: bool,
 ) -> None:
     binding_path = _gate_test_binding(tmp_path)
     quota_packet = {
         "state": "operator_gate",
         "notify_user_on_gate": True,
-        "gate_prompt": "Approve the bounded external write.",
+        "gate_prompt": prompt,
         "user_todo_summary": {
             "gate_open_items": [
                 {
@@ -1485,15 +1913,15 @@ def test_notify_gate_preserves_exact_legacy_delivery_for_same_target(
         "lark",
         "notify_gate",
         "todo_gate_fixture",
-        "Approve the bounded external write.",
+        stored_question,
         CHAT_ID,
     )
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["receipts"] = {
+    _bindings(binding)[GOAL_ID]["receipts"] = {
         legacy_key: {
             "kind": "gate_notification",
             "gate_identity": "todo_gate_fixture",
-            "message_id": GATE_MESSAGE_ID,
+            "message_id": message_id,
             "verified_at": "2026-08-08T00:00:00+00:00",
         }
     }
@@ -1506,8 +1934,11 @@ def test_notify_gate_preserves_exact_legacy_delivery_for_same_target(
         runner=_fake_runner(calls),
     )
 
-    assert result["status"] == "already_sent"
-    assert sum("+messages-send" in args for args in calls) == 0
+    assert result["ok"] is verified
+    assert result["readback_verified"] is verified
+    assert result["status"] == ("already_sent" if verified else "blocked")
+    assert calls == []
+    assert read_goal_channel_binding(binding_path) == binding
 
 
 def test_notify_gate_sends_same_generation_once_to_replacement_channel(
@@ -1539,7 +1970,7 @@ def test_notify_gate_sends_same_generation_once_to_replacement_channel(
         runner=runner,
     )
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["channel"]["chat_id"] = "oc_second_fixture"
+    _bindings(binding)[GOAL_ID]["channel"]["chat_id"] = "oc_second_fixture"
     write_goal_channel_binding(binding_path, binding)
     second = _notify_test_gate(
         tmp_path=tmp_path,
@@ -1720,9 +2151,7 @@ def test_notify_gate_reports_missing_shared_target_for_direct_caller(
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["target_ref"] = "missing-target"
-    binding["bindings"][GOAL_ID]["channel"] = {}
-    binding["bindings"][GOAL_ID]["identity"] = {}
+    _bindings(binding)[GOAL_ID].update(target_ref="missing-target", channel={}, identity={})
     write_goal_channel_binding(binding_path, binding)
 
     payload = notify_lark_goal_channel_gate(
@@ -1763,9 +2192,9 @@ def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale
         return base_runner(args, cwd, timeout)
 
     quota_packet = _operator_gate()
-    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
+    first = _notify_test_gate(tmp_path, binding_path, quota_packet, runner)
     first_send_count = sum("+messages-send" in args for args in calls)
-    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
+    second = _notify_test_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["status"] == "sent_verified"
     assert second["status"] == "already_sent"
@@ -1776,9 +2205,18 @@ def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale
     _assert_public_packet(second)
 
 
+@pytest.mark.parametrize(
+    "fault", ["empty", "sibling", "metadata", "deleted", "duplicate", "suffix", "error", "timeout"],
+)
 def test_notify_gate_records_sent_unverified_generation_before_returning(
-    tmp_path: Path,
+    tmp_path: Path, fault: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if fault == "timeout":
+        def unavailable(**kwargs: Any) -> bool:
+            raise TimeoutError("readback verifier timed out")
+
+        monkeypatch.setattr(outbound, "lark_goal_channel_readback_matches", unavailable)
+
     binding_path = _gate_test_binding(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1788,10 +2226,28 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
         cwd: Path | None,
         timeout: float | None,
     ) -> dict[str, object]:
-        if "+messages-mget" in args:
-            calls.append(args)
-            return _result({"ok": True, "data": {"items": []}})
-        return base_runner(args, cwd, timeout)
+        result = base_runner(args, cwd, timeout)
+        if "+messages-mget" not in args:
+            return result
+        payload = json.loads(str(result["stdout"]))
+        items = payload["data"]["items"]
+        row = items[0]
+        if fault == "empty":
+            items.clear()
+        elif fault == "sibling":
+            items.append({**row, "message_id": "om_other"})
+            row["body"] = {"content": "unrelated"}
+        elif fault == "metadata":
+            row["description"] = row.pop("body")["content"]
+        elif fault == "deleted":
+            row["deleted"] = True
+        elif fault == "duplicate":
+            items.append({**row, "body": {"content": "conflict"}})
+        elif fault == "suffix":
+            row["body"]["content"] += " superseded"
+        elif fault == "error":
+            payload["ok"] = False
+        return _result(payload)
 
     quota_packet = _operator_gate()
     first = _notify_test_gate(
@@ -1808,6 +2264,10 @@ def test_notify_gate_records_sent_unverified_generation_before_returning(
     )
 
     assert first["status"] == "sent_unverified"
+    assert first["blocker"] == "readback_mismatch"
+    bindings = _bindings(read_goal_channel_binding(binding_path))
+    receipt = bindings[GOAL_ID]["receipts"][first["idempotency_key"]]
+    assert receipt["readback_verified"] is False and receipt["verified_at"] is None
     assert first["external_write_performed"] is True
     assert second["status"] == "already_sent"
     assert second["readback_verified"] is False
@@ -1823,7 +2283,7 @@ def test_notify_gate_respects_quota_cooldown_without_external_call(
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["receipts"] = {
+    _bindings(binding)[GOAL_ID]["receipts"] = {
         "sha256:prior-reminder": {
             "kind": "gate_notification",
             "gate_identity": "todo_gate_fixture",
@@ -1879,7 +2339,7 @@ def test_doctor_reports_missing_binding_with_typed_blocker(tmp_path: Path) -> No
     _assert_public_packet(payload)
 
 
-def _write_bound_kanban(tmp_path):
+def _write_bound_kanban(tmp_path: Path) -> tuple[Path, Path]:
     registry_path = tmp_path / ".loopx" / "registry.json"
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     binding_path.parent.mkdir(parents=True)
@@ -1893,7 +2353,19 @@ def _write_bound_kanban(tmp_path):
     return registry_path, binding_path
 
 
-def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("marker", "chat_id", "pinned", "verified"),
+    [
+        (GOAL_ID, CHAT_ID, False, False),
+        (GOAL_ID, CHAT_ID, True, True),
+        (GOAL_ID, None, True, True),
+        (GOAL_ID, "oc_other", True, False),
+        (GOAL_ID + "-other", CHAT_ID, True, False),
+    ],
+)
+def test_doctor_requires_live_control_message_and_pin(
+    tmp_path: Path, marker: str, chat_id: str | None, pinned: bool, verified: bool,
+) -> None:
     registry_path, binding_path = _write_bound_kanban(tmp_path)
     calls: list[list[str]] = []
     base_runner = _fake_runner(calls)
@@ -1903,7 +2375,17 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         cwd: Path | None,
         timeout: float | None,
     ) -> dict[str, object]:
-        if "pins" in args and "list" in args:
+        if "+messages-mget" in args:
+            calls.append(args)
+            message = {
+                "message_id": CONTROL_MESSAGE_ID,
+                "body": {"content": f"LoopX Goal: {marker}\nObjective: demo"},
+            }
+            if chat_id is not None:
+                message["chat_id"] = chat_id
+            sibling = {**message, "message_id": "om_other", "chat_id": CHAT_ID}
+            return _result({"data": {"items": [message, sibling]}})
+        if "pins" in args and "list" in args and not pinned:
             calls.append(args)
             return _result({"ok": True, "data": {"items": []}})
         return base_runner(args, cwd, timeout)
@@ -1916,9 +2398,10 @@ def test_doctor_requires_live_control_message_and_pin(tmp_path: Path) -> None:
         runner=runner,
     )
 
-    assert payload["ok"] is False
-    assert payload["blocker"] == "readback_mismatch"
-    assert payload["details"]["control_message_verified"] is False
+    assert payload["details"]["control_message_verified"] is verified
+    if not verified:
+        assert payload["ok"] is False
+        assert payload["blocker"] == "readback_mismatch"
     _assert_public_packet(payload)
 
 
@@ -1940,7 +2423,7 @@ def test_relative_kanban_path_resolves_from_source_registry_across_worktrees(
     )
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["kanban"]["config_path"] = ".loopx/lark-kanban.json"
+    _bindings(binding)[GOAL_ID]["kanban"]["config_path"] = ".loopx/lark-kanban.json"
     write_goal_channel_binding(binding_path, binding)
     observed: dict[str, object] = {}
 
@@ -2000,7 +2483,7 @@ def test_partial_binding_blocks_doctor_sync_and_notify(tmp_path: Path) -> None:
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["enabled"] = False
+    _bindings(binding)[GOAL_ID]["enabled"] = False
     binding_path.write_text(json.dumps(binding) + "\n", encoding="utf-8")
 
     doctor = doctor_lark_goal_channel(
@@ -2036,8 +2519,9 @@ def test_partial_binding_blocks_doctor_sync_and_notify(tmp_path: Path) -> None:
 def test_legacy_user_sender_binding_is_rejected(tmp_path: Path) -> None:
     registry_path, binding_path = _write_bound_kanban(tmp_path)
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["identity"]["sender_identity"] = "user"
-    binding["bindings"][GOAL_ID]["identity"].pop("bot_app_id")
+    identity = _bindings(binding)[GOAL_ID]["identity"]
+    identity["sender_identity"] = "user"
+    identity.pop("bot_app_id")
     binding_path.write_text(json.dumps(binding) + "\n", encoding="utf-8")
 
     doctor = doctor_lark_goal_channel(
@@ -2140,7 +2624,7 @@ def test_cli_can_disable_auto_notify_when_extension_is_unavailable(
     assert captured["ok"] is True
     assert captured["readback_verified"] is True
     assert (
-        read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]["automation"][
+        _bindings(read_goal_channel_binding(binding_path))[GOAL_ID]["automation"][
             "human_gate_auto_notify_enabled"
         ]
         is False
@@ -2183,7 +2667,7 @@ def test_cli_rejects_custom_binding_path_for_auto_notify(
     assert result == 1
     assert captured["blocker"] == "noncanonical_binding_path"
     assert (
-        read_goal_channel_binding(custom_binding)["bindings"][GOAL_ID].get("automation")
+        _bindings(read_goal_channel_binding(custom_binding))[GOAL_ID].get("automation")
         is None
     )
 
@@ -2270,7 +2754,7 @@ def test_cli_global_registry_routes_binding_to_source_registry_from_any_cwd(
     assert not (unrelated_two / ".loopx").exists()
 
 
-def _operation_delivery_args(*, proposal_id, execute):
+def _operation_delivery_args(*, proposal_id: str, execute: bool) -> argparse.Namespace:
     return argparse.Namespace(
         command="goal-channel",
         goal_channel_command="deliver-operation",
@@ -2633,22 +3117,23 @@ def test_gate_notice_redacts_and_bounds_additional_context() -> None:
     assert notice["incomplete"][0]["reason_code"] == "content_redacted"
 
 
-def test_notify_cli_compact_quota_joins_same_read_complete_request(tmp_path: Path, monkeypatch) -> None:
+def test_notify_cli_compact_quota_joins_same_read_complete_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from copy import deepcopy
     from loopx.control_plane.todos.quota_summary import compact_quota_todo_summary_for_payload
 
     body = "Review public release evidence and independent checks. " * 7
     body += "Learning only. Expires at 2026-10-01T07:00:00Z; do not execute after expiry."
-    canonical = {"todo_id": "todo_release_review", "role": "user", "task_class": "user_action",
+    canonical: dict[str, object] = {"todo_id": "todo_release_review", "role": "user", "task_class": "user_action",
                  "done": False, "status": "open", "updated_at": "2026-10-01T06:00:00Z",
                  "text": body, "note": "Version 2.0 release review; not execution authority.",
                  "evidence": "https://example.org/release/2.0"}
     status = {"attention_queue": {"items": [{"goal_id": GOAL_ID,
                "user_todos": {"items": [canonical]}}]}}
     before = deepcopy(status)
-    reads = []
-    monkeypatch.setattr(goal_channel_cli, "collect_status", lambda **kwargs: reads.append(kwargs) or status)
-    def quota_from_status(observed, **kwargs):
+    collect = Mock(return_value=status)
+    monkeypatch.setattr(goal_channel_cli, "collect_status", collect)
+
+    def quota_from_status(observed: object, **kwargs: object) -> dict[str, Any]:
         assert observed is status
         return {"goal_id": GOAL_ID, "state": "operator_gate", "notify_user_on_gate": True,
                 "interaction_contract": {"user_channel": {"action_required": True, "notify": "NOTIFY"}},
@@ -2656,14 +3141,15 @@ def test_notify_cli_compact_quota_joins_same_read_complete_request(tmp_path: Pat
     monkeypatch.setattr(goal_channel_cli, "build_quota_should_run", quota_from_status)
     quota = goal_channel_cli._quota_packet(registry_path=tmp_path / "registry.json", runtime_root_arg=None,
                                            goal_id=GOAL_ID, agent_id="fixture-agent")
-    assert len(reads) == 1  # no second provider read or snapshot race
+    collect.assert_called_once()  # no second provider read or snapshot race
     short = quota["user_todo_summary"]["gate_open_items"][0]
     assert len(short["text"]) <= 180 and "note" not in short
     notice = goal_channel_contracts._gate_notice_projection(goal_id=GOAL_ID, quota_packet=quota)
     message = json.dumps(notice, ensure_ascii=False)
+    assert isinstance(canonical["note"], str) and isinstance(canonical["evidence"], str)
     assert body in message and canonical["note"] in message and canonical["evidence"] in message
     assert "Expires at 2026-10-01T07:00:00Z" in message
-    calls = []
+    calls: list[list[str]] = []
     binding_path = _gate_test_binding(tmp_path)
     result = _notify_test_gate(tmp_path=tmp_path, binding_path=binding_path, quota_packet=quota, runner=_fake_runner(calls))
     assert result["status"] == "sent_verified" and result["readback_verified"] is True
@@ -2682,9 +3168,10 @@ def test_notify_cli_compact_quota_joins_same_read_complete_request(tmp_path: Pat
 
 @pytest.mark.parametrize("mismatch", ["missing", "other_goal", "revision", "lifecycle", "overflow"])
 def test_notify_complete_source_mismatch_or_overflow_is_not_decision_ready(mismatch: str) -> None:
-    canonical = {"todo_id": "todo_release_review", "role": "user", "task_class": "user_action",
+    canonical: dict[str, object] = {"todo_id": "todo_release_review", "role": "user", "task_class": "user_action",
                  "done": False, "status": "open", "updated_at": "2026-10-01T06:00:00Z",
                  "text": "Review public release evidence. " * 10 + "Expiry: 2026-10-01T07:00:00Z."}
+    assert isinstance(canonical["text"], str)
     selected = {**canonical, "text": canonical["text"][:177] + "..."}
     snapshot = {"goal_id": GOAL_ID, "items": [canonical]}
     if mismatch == "missing":
@@ -2705,7 +3192,7 @@ def test_notify_complete_source_mismatch_or_overflow_is_not_decision_ready(misma
     assert notice["incomplete"][0]["request_id"] == "todo_release_review"
 
 
-def test_refresh_auto_notify_uses_same_complete_snapshot(tmp_path: Path, monkeypatch) -> None:
+def test_refresh_auto_notify_uses_same_complete_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from loopx.control_plane.todos.quota_summary import compact_quota_todo_summary_for_payload
     _, run = _refresh_gate_fixture(tmp_path, monkeypatch)
     body = "Review public release evidence. " * 12 + "Learning only; expires at 2026-10-01T07:00:00Z."
@@ -2713,15 +3200,16 @@ def test_refresh_auto_notify_uses_same_complete_snapshot(tmp_path: Path, monkeyp
             "done": False, "status": "open", "updated_at": "2026-10-01T06:00:00Z", "text": body,
             "note": "Independent review, no execution authority."}
     status = {"attention_queue": {"items": [{"goal_id": GOAL_ID, "user_todos": {"items": [todo]}}]}}
-    reads = []
-    monkeypatch.setattr(goal_channel_lifecycle, "collect_status", lambda **kwargs: reads.append(kwargs) or status)
+    collect = Mock(return_value=status)
+    monkeypatch.setattr(goal_channel_lifecycle, "collect_status", collect)
     monkeypatch.setattr(goal_channel_lifecycle, "build_quota_should_run", lambda *args, **kwargs: {
         "goal_id": GOAL_ID, "state": "operator_gate", "notify_user_on_gate": True,
         "user_todo_summary": compact_quota_todo_summary_for_payload({"gate_open_items": [todo]}),
     })
-    calls = []
+    calls: list[list[str]] = []
     result = run(_fake_runner(calls))
     assert result["status"] == "sent_verified" and result["readback_verified"] is True
-    assert len(reads) == 1
+    collect.assert_called_once()
     sent = next(args for args in calls if "+messages-send" in args)
+    assert isinstance(todo["note"], str)
     assert body in sent[sent.index("--text") + 1] and todo["note"] in sent[sent.index("--text") + 1]

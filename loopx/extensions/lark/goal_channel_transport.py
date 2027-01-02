@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections.abc import Mapping
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 # Re-exported for the existing callers of this module; the shapes themselves are
@@ -51,11 +52,13 @@ class BotChatMembershipResult(str, Enum):
     ALREADY_UNVERIFIED = "already_unverified"
     ADDED_VERIFIED = "added_verified"
     ADD_FAILED = "add_failed"
+    ADD_UNKNOWN = "add_unknown"
     ADDED_UNVERIFIED = "added_unverified"
 
     @property
     def external_write_performed(self) -> bool:
         return self in {
+            BotChatMembershipResult.ADD_UNKNOWN,
             BotChatMembershipResult.ADDED_VERIFIED,
             BotChatMembershipResult.ADDED_UNVERIFIED,
         }
@@ -142,14 +145,6 @@ def contains_exact_field(
     if isinstance(payload, list):
         return any(contains_exact_field(value, key, expected) for value in payload)
     return False
-
-
-def payload_contains_text(payload: Any, expected: str) -> bool:
-    if isinstance(payload, Mapping):
-        return any(payload_contains_text(value, expected) for value in payload.values())
-    if isinstance(payload, list):
-        return any(payload_contains_text(value, expected) for value in payload)
-    return isinstance(payload, str) and expected in payload
 
 
 def payload_contains_exact(payload: Any, expected: str) -> bool:
@@ -248,6 +243,30 @@ def verified_app_id(
     return app_id
 
 
+def command_not_started(result: Mapping[str, Any]) -> bool:
+    """Only trust launcher evidence when no provider response contradicts it."""
+    return (
+        result.get("spawn_failed") is True and not result.get("timed_out")
+        and not result.get("stdout") and not json_payload({"stdout": result.get("stderr")})
+    )
+
+
+def command_failed(result: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
+    """Check the command and API envelope before consuming provider output."""
+    return (
+        result.get("returncode") != 0 or result.get("timed_out") is True
+        or result.get("spawn_failed") is True or response.get("ok", True) is not True
+        or response.get("code", 0) != 0 or bool(response.get("error"))
+    )
+
+
+def chat_response_ids(response: Mapping[str, Any]) -> list[Any]:
+    """Read chat identifiers only from the result, never diagnostics or nested records."""
+    data = response.get("data")
+    sources = (response, data) if isinstance(data, Mapping) else (response,)
+    return [source[key] for source in sources for key in ("chat_id", "open_chat_id") if key in source]
+
+
 def chat_verified(
     *,
     runner: CommandRunner,
@@ -274,62 +293,104 @@ def chat_verified(
             ],
         ),
     )
-    return result.get("returncode") == 0
+    response = json_payload(result)
+    data = response.get("data", response)
+    # A successful get by ID need not echo the ID. Reject explicit disagreement.
+    return (
+        isinstance(data, Mapping) and bool(data)
+        and response.get("identity", identity) == identity
+        and not any(command_failed(result, record) for record in (response, data))
+        and all(value == chat_id for value in chat_response_ids(response))
+    )
+
+
+def _listed_bot(
+    *, runner: CommandRunner, cli_bin: str, profile: str | None, chat_id: str,
+    app_id: str, before_invite: bool = False, require_access: bool = False,
+) -> bool | None:
+    """Only a complete bot list can establish absence for an invitation."""
+    def query(identity: str) -> Mapping[str, Any]:
+        return call(runner, lark_args(
+            cli_bin=cli_bin, profile=profile if identity == "bot" else None,
+            tail=[
+                "im", "+chat-members-list", "--chat-id", chat_id, "--member-types", "bot",
+                "--as", identity, "--page-all", "--format", "json",
+            ],
+        ))
+
+    def can_access() -> bool:
+        return chat_verified(runner=runner, cli_bin=cli_bin, profile=profile, identity="bot", chat_id=chat_id)
+
+    identity = "bot"
+    result = query(identity)
+    if result.get("returncode") != 0:
+        # Some tenants deny enumeration even to a member. Check the selected bot.
+        if can_access():
+            return True
+        if not before_invite:
+            return None
+        # A bot outside the group cannot enumerate it. Check as the local
+        # inviting user with existing grants, only on invitation-capable paths.
+        identity = "user"
+        result = query(identity)
+    response = json_payload(result)
+    data = response.get("data", response)
+    if not isinstance(data, Mapping) or any(value != chat_id for value in chat_response_ids(response)):
+        return None
+    if response.get("identity", identity) != identity or any(
+        command_failed(result, record) for record in (response, data)
+    ):
+        return None
+    rows = data.get("bots", data.get("items"))
+    if not isinstance(rows, list):
+        return None
+    ids: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or command_failed(result, row):
+            return None
+        member = row.get("app_id")
+        if not isinstance(member, str) or not APP_ID_PATTERN.fullmatch(member):
+            return None
+        ids.add(member)
+    if app_id in ids:
+        # A failed access check is inconclusive, never consent to invite.
+        if require_access and not can_access():
+            return None
+        return True
+    # The raw items shape can establish presence, but only the shortcut's
+    # bot bucket includes its own completeness information.
+    if "bots" not in data or "items" in data:
+        return None
+    total = data.get("bot_total", len(rows))
+    if type(total) is not int or total != len(ids) or len(ids) != len(rows):
+        return None
+    if any(
+        source.get("has_more", False) is not False or source.get("page_token")
+        or source.get("truncations", []) not in ([], None)
+        for source in (response, data)
+    ):
+        return None
+    return False
 
 
 def bot_membership_verified(
-    *,
-    runner: CommandRunner,
-    cli_bin: str,
-    profile: str | None,
-    chat_id: str,
-    app_id: str,
+    *, runner: CommandRunner, cli_bin: str, profile: str | None, chat_id: str, app_id: str,
 ) -> bool:
-    result = call(
-        runner,
-        lark_args(
-            cli_bin=cli_bin,
-            profile=profile,
-            tail=[
-                "im",
-                "+chat-members-list",
-                "--chat-id",
-                chat_id,
-                "--member-types",
-                "bot",
-                "--as",
-                "bot",
-                "--format",
-                "json",
-            ],
-        ),
-    )
-    if result.get("returncode") == 0:
-        return contains_exact_field(json_payload(result), "app_id", app_id)
-
-    # Some Lark tenants allow a bot to access its chats while denying the
-    # member-list endpoint. Accessing this exact chat with the selected bot
-    # profile still proves that the bot belongs to the chat; a bot outside the
-    # chat cannot resolve it through the bot identity.
-    return chat_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=profile,
-        identity="bot",
-        chat_id=chat_id,
-    )
+    return _listed_bot(
+        runner=runner, cli_bin=cli_bin, profile=profile, chat_id=chat_id, app_id=app_id,
+    ) is True
 
 
-def add_bot_to_chat(
+def _invite_bot(
     *,
     runner: CommandRunner,
     cli_bin: str,
     chat_id: str,
     app_id: str,
-) -> bool:
+) -> Mapping[str, Any]:
     """Ask the local user identity to add one exact App to one exact chat."""
 
-    result = call(
+    return call(
         runner,
         lark_args(
             cli_bin=cli_bin,
@@ -353,58 +414,81 @@ def add_bot_to_chat(
             ],
         ),
     )
-    return result.get("returncode") == 0
 
 
 def ensure_bot_chat_membership(
     *,
+    binding_path: Path,
+    target_path: Path | None,
     runner: CommandRunner,
     cli_bin: str,
-    membership_profile: str | None,
     bot_profile: str | None,
     chat_id: str,
     app_id: str,
 ) -> BotChatMembershipResult:
     """Add one App when needed and verify the exact bot-to-chat relationship."""
 
-    already_member = bot_membership_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=membership_profile,
-        chat_id=chat_id,
-        app_id=app_id,
-    )
-    if not already_member and not add_bot_to_chat(
-        runner=runner,
-        cli_bin=cli_bin,
-        chat_id=chat_id,
-        app_id=app_id,
-    ):
-        return BotChatMembershipResult.ADD_FAILED
-    verified = bot_membership_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=membership_profile,
-        chat_id=chat_id,
-        app_id=app_id,
-    ) and chat_verified(
-        runner=runner,
-        cli_bin=cli_bin,
-        profile=bot_profile,
-        identity="bot",
-        chat_id=chat_id,
-    )
-    if not verified:
-        return (
-            BotChatMembershipResult.ALREADY_UNVERIFIED
-            if already_member
-            else BotChatMembershipResult.ADDED_UNVERIFIED
+    from ...file_lock import exclusive_file_lock
+    from .goal_channel_gate_contracts import semantic_key
+
+    # Callers hold the project binding lock. Different projects can share a
+    # target store, so serialize their membership reads and writes per chat/App.
+    # Keep the binding reservation for direct callers and changes of store.
+    def reservation(path: Path) -> Path:
+        key = semantic_key(path.name, chat_id, app_id).removeprefix("sha256:")
+        return path.expanduser().with_name(f".lark-invite-{key}.pending")
+
+    local = reservation(binding_path)
+    shared = reservation(target_path) if target_path else local
+    with exclusive_file_lock(shared, operation="lark_goal_invitation"):
+        return _ensure_membership_locked(
+            reservations=(shared, local) if shared != local else (local,),
+            runner=runner, cli_bin=cli_bin, bot_profile=bot_profile, chat_id=chat_id, app_id=app_id,
         )
-    return (
-        BotChatMembershipResult.ALREADY_VERIFIED
-        if already_member
-        else BotChatMembershipResult.ADDED_VERIFIED
+
+
+def _ensure_membership_locked(
+    *, reservations: tuple[Path, ...], runner: CommandRunner, cli_bin: str,
+    bot_profile: str | None, chat_id: str, app_id: str,
+) -> BotChatMembershipResult:
+    def release() -> None:
+        for path in reservations:
+            path.unlink(missing_ok=True)
+
+    present = _listed_bot(
+        runner=runner, cli_bin=cli_bin, profile=bot_profile,
+        chat_id=chat_id, app_id=app_id, before_invite=True, require_access=True,
     )
+    if present is None:
+        return BotChatMembershipResult.ALREADY_UNVERIFIED
+    if not present:
+        # Even a complete list can lag dispatch. Never use another project's
+        # pending invitation as proof of access or a reason to send again.
+        if any(path.exists() for path in reservations):
+            return BotChatMembershipResult.ALREADY_UNVERIFIED
+        for path in reservations:
+            path.touch(mode=0o600, exist_ok=False)
+        invitation = _invite_bot(runner=runner, cli_bin=cli_bin, chat_id=chat_id, app_id=app_id)
+        response = json_payload(invitation)
+        if command_not_started(invitation):
+            release()
+            return BotChatMembershipResult.ADD_FAILED
+        data = response.get("data", response)
+        if (
+            not response or not isinstance(data, Mapping)
+            or response.get("identity", "user") != "user"
+            or any(command_failed(invitation, record) for record in (response, data))
+            or any(value != chat_id for value in chat_response_ids(response))
+            or data.get("invalid_id_list") or data.get("not_existed_id_list") or data.get("pending_approval_id_list")
+        ):
+            return BotChatMembershipResult.ADD_UNKNOWN
+        if _listed_bot(
+            runner=runner, cli_bin=cli_bin, profile=bot_profile, chat_id=chat_id,
+            app_id=app_id, require_access=True,
+        ) is not True:
+            return BotChatMembershipResult.ADDED_UNVERIFIED
+    release()
+    return BotChatMembershipResult.ALREADY_VERIFIED if present else BotChatMembershipResult.ADDED_VERIFIED
 
 
 def message_readback_verified(
@@ -417,6 +501,7 @@ def message_readback_verified(
     expected_text: str,
     expected_chat_id: str | None = None,
     expected_goal_id: str | None = None,
+    allow_missing_chat_id: bool = False,
 ) -> bool:
     result = call(
         runner,
@@ -436,54 +521,22 @@ def message_readback_verified(
             ],
         ),
     )
-    payload = json_payload(result)
-    if expected_goal_id is not None:
-        # Topic roots and the earlier Goal control messages use different exact
-        # line markers. Verify the marker in this message, never in a sibling
-        # record returned by a batched provider response.
-        markers = {f"Goal ID: {expected_goal_id}", f"LoopX Goal: {expected_goal_id}"}
+    if result.get("returncode") != 0:
+        return False
+    try:
+        from .outbound import lark_goal_channel_readback_matches
 
-        def has_marker(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                return any(has_marker(item) for item in value.values())
-            if isinstance(value, list):
-                return any(has_marker(item) for item in value)
-            if not isinstance(value, str):
-                return False
-            if markers.intersection(line.strip() for line in value.splitlines()):
-                return True
-            try:
-                decoded = json.loads(value)
-            except (ValueError, TypeError):
-                return False
-            return isinstance(decoded, (dict, list)) and has_marker(decoded)
-
-        def matching_record(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                if value.get("message_id") == message_id:
-                    return bool(
-                        not value.get("deleted")
-                        and (
-                            expected_chat_id is None
-                            or value.get("chat_id") == expected_chat_id
-                        )
-                        and has_marker(value.get("body") or value.get("content"))
-                    )
-                return any(matching_record(item) for item in value.values())
-            return isinstance(value, list) and any(
-                matching_record(item) for item in value
-            )
-
-        return result.get("returncode") == 0 and matching_record(payload)
-    return bool(
-        result.get("returncode") == 0
-        and contains_exact_field(payload, "message_id", message_id)
-        and payload_contains_text(payload, expected_text)
-        and (
-            expected_chat_id is None
-            or contains_exact_field(payload, "chat_id", expected_chat_id)
+        return lark_goal_channel_readback_matches(
+            payload=json_payload(result),
+            message_id=message_id,
+            expected_text=expected_text,
+            expected_chat_id=expected_chat_id,
+            expected_goal_id=expected_goal_id,
+            allow_missing_chat_id=allow_missing_chat_id,
         )
-    )
+    except (ImportError, OSError, RuntimeError, ValueError):
+        # A local verifier failure must still let the caller persist the send.
+        return False
 
 
 def pin_readback_verified(
@@ -494,26 +547,48 @@ def pin_readback_verified(
     identity: str,
     chat_id: str,
     message_id: str,
-) -> bool:
-    result = call(
-        runner,
-        lark_args(
-            cli_bin=cli_bin,
-            profile=profile,
-            tail=[
-                "im",
-                "pins",
-                "list",
-                "--chat-id",
-                chat_id,
-                "--as",
-                identity,
-                "--format",
-                "json",
-            ],
-        ),
-    )
-    return bool(
-        result.get("returncode") == 0
-        and contains_exact_field(json_payload(result), "message_id", message_id)
-    )
+) -> bool | None:
+    """Return False only for confirmed absence. Unknown must not trigger a pin."""
+    seen: set[str] = set()
+    token = ""
+    # Bound CLI calls on long or unstable lists. A partial miss is inconclusive.
+    for _ in range(4):
+        tail = [
+            "im", "pins", "list", "--chat-id", chat_id, "--as", identity,
+            "--format", "json", "--page-size", "50",
+        ]
+        if token:
+            tail.extend(["--page-token", token])
+        result = call(runner, lark_args(cli_bin=cli_bin, profile=profile, tail=tail))
+        if result.get("returncode") != 0:
+            return None
+        payload = json_payload(result)
+        data = payload.get("data", payload)
+        if not isinstance(data, Mapping):
+            return None
+        rows = data.get("items")
+        if not isinstance(rows, list):
+            return None
+        for record in (payload, data, *rows):
+            if not isinstance(record, Mapping) or record.get("ok", True) is not True:
+                return None
+            if record.get("code", 0) != 0 or record.get("chat_id", chat_id) != chat_id:
+                return None
+        found = False
+        for row in rows:
+            pin_id = row.get("message_id")
+            if not isinstance(pin_id, str) or not MESSAGE_ID_PATTERN.fullmatch(pin_id):
+                return None
+            if pin_id == message_id:
+                found = True
+        if found:
+            return True
+        more = data.get("has_more", False)
+        cursor = data.get("page_token")
+        if more is False:
+            return None if cursor else False
+        if more is not True or not isinstance(cursor, str) or not cursor.strip() or cursor in seen:
+            return None
+        seen.add(cursor)
+        token = cursor
+    return None

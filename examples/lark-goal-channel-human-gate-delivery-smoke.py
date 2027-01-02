@@ -57,8 +57,9 @@ def write_fake_lark_cli(root: Path) -> tuple[Path, Path]:
         "    state['sent_text'] = args[args.index('--text') + 1]\n"
         f"    payload = {{'ok': True, 'data': {{'message_id': {MESSAGE_ID!r}}}}}\n"
         "elif '+messages-mget' in args:\n"
+        "    content = json.dumps({'text': state['sent_text']})\n"
         f"    payload = {{'ok': True, 'data': {{'items': [{{'message_id': "
-        f"{MESSAGE_ID!r}, 'body': {{'content': state['sent_text']}}}}]}}}}\n"
+        f"{MESSAGE_ID!r}, 'body': {{'content': content}}}}]}}}}\n"
         "else:\n"
         "    raise SystemExit('unexpected fake lark command: ' + ' '.join(args))\n"
         "state_path.write_text(json.dumps(state))\n"
@@ -157,7 +158,9 @@ def run_loopx(
         raise AssertionError(
             f"{operation} failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
         )
-    return json.loads(completed.stdout)
+    result = json.loads(completed.stdout)
+    assert isinstance(result, dict), operation
+    return result
 
 
 def run_refresh(
@@ -304,7 +307,9 @@ def write_project(root: Path) -> tuple[Path, Path]:
         execute=True,
     )
     binding = read_goal_channel_binding(binding_path)
-    binding["bindings"][GOAL_ID]["identity"]["cli_bin"] = "lark-cli"
+    bindings = binding["bindings"]
+    assert isinstance(bindings, dict)
+    bindings[GOAL_ID]["identity"]["cli_bin"] = "lark-cli"
     write_goal_channel_binding(binding_path, binding)
     return registry_path, binding_path
 
@@ -328,6 +333,7 @@ def assert_gate_delivery(provider: str) -> None:
         send_count = sum(
             MESSAGE_SEND_COMMAND in args for args in first_fake_state["calls"]
         )
+        assert send_count == 1
         second_refresh = run_refresh(
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -351,6 +357,7 @@ def assert_gate_delivery(provider: str) -> None:
         third = third_refresh["goal_channel_gate_sync"]
         third_fake_state = json.loads(fake_state_path.read_text(encoding="utf-8"))
 
+        assert isinstance(first, dict) and isinstance(second, dict)
         assert first["status"] == "sent_verified", first
         assert first["external_write_performed"] is True, first
         assert first["readback_verified"] is True, first
@@ -370,16 +377,18 @@ def assert_gate_delivery(provider: str) -> None:
         assert "after reviewing the diff" in gate["text"], gate
         assert gate["status"] == "open" and gate["task_class"] == "user_gate", gate
         assert after["provider_revision"] != before["provider_revision"]
+        assert isinstance(third, dict)
         assert third["status"] == "sent_verified", third
+        assert third["readback_verified"] is True, third
         third_key = third["notification"]["idempotency_key"]
         assert third_key != first_key
         assert (
             sum(MESSAGE_SEND_COMMAND in args for args in third_fake_state["calls"])
             == send_count + 1
         )
-        receipts = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID][
-            "receipts"
-        ]
+        bindings = read_goal_channel_binding(binding_path)["bindings"]
+        assert isinstance(bindings, dict)
+        receipts = bindings[GOAL_ID]["receipts"]
         assert set(receipts) == {first_key, third_key}, receipts
         facts = json.loads((bin_dir / "model-facts.json").read_text())
         assert len(facts) == 2, "Deduplication must precede paid synthesis"

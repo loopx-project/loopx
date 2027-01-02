@@ -168,7 +168,7 @@ def _seed_shared_chat_steward_and_worker(
         elif "chats" in args and "get" in args:
             payload = {"data": {"chat_id": CHAT_ID}}
         elif "+chat-members-list" in args:
-            payload = {"data": {"chats": [{"app_id": app_id}]}}
+            payload = {"data": {"bots": [{"app_id": app_id}]}}
         elif "+messages-send" in args:
             setup_state["topic_text"] = args[args.index("--text") + 1]
             payload = {
