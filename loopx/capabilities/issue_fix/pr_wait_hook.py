@@ -108,18 +108,22 @@ def turn_start_hook(*, registry_path: Path, runtime_root: Path, goal_id: str,
                         "external_read_count": None, "error_category": type(exc).__name__}
             count, written, status, error = None, None, "failed", "dependency_observation_failed"
         readback["state_written"] = written
+        readback["external_state_changed"] = bool(readback.get("wake_recommended_count"))
         readback["duration_ms"] = (time.monotonic_ns() - started) // 1_000_000
         readback["summary_lines"] = [
             f"PR dependency reads: {count}",
             f"PR observation duration_ms: {readback['duration_ms']}",
             f"PR dependency observation degraded: {readback.get('degraded')}",
             f"PR unavailable dependencies: {readback.get('unavailable_dependency_count')}",
+            f"PR external state changes: {readback.get('fingerprint_changed_count', 0)}",
             f"PR observation state_written: {written}",
         ]
         if readback.get("error_category"):
             readback["summary_lines"].append(f"PR observation error: {readback['error_category']}")
         for item in readback.get("results", []):
-            readback["summary_lines"].append(f"PR dependency {item['pr_ref']}: {item['state']}")
+            wake = item.get("wake_reason")
+            suffix = f" ({wake})" if item.get("wake_recommended") and wake else ""
+            readback["summary_lines"].append(f"PR dependency {item['pr_ref']}: {item['state']}{suffix}")
         plan = readback.get("plan")
         if isinstance(plan, dict):
             readback["summary_lines"].append(f"PR retry interval_seconds: {plan['poll_interval_seconds']}")
