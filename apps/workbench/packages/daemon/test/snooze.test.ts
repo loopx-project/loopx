@@ -111,3 +111,39 @@ test('auto-archive: a thread finished N days ago goes even when touched later; a
     assert.equal(archived, 1);
   } finally { await h.close(); }
 });
+
+test('auto-archive keeps future and overdue reminders until wake-up, including after downtime', async () => {
+  const h = await setup(); try {
+    const day = 24 * 3600_000;
+    const now = Date.now();
+    const reminder = new Date(now + 7 * day).toISOString();
+    const plain = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Old notes' });
+    await h.setGeneral({ startupPage: 'new-thread', autoArchiveDays: 1 });
+    await h.patch(h.thread.id, { snoozedUntil: reminder });
+
+    assert.equal(await h.manager.autoArchiveOldThreads(new Date(now + 2 * day)), 1);
+    assert.ok(h.store.getThread(plain.id)?.archivedAt);
+    assert.equal(h.store.getThread(h.thread.id)?.snoozedUntil, reminder);
+    // The first tick after downtime runs age-based archiving before processing due reminders.
+    const restart = new Date(now + 8 * day);
+    assert.equal(await h.manager.autoArchiveOldThreads(restart), 0);
+    const woken = await h.manager.wakeSnoozedThreads(restart);
+    assert.deepEqual(woken.map(t => t.id), [h.thread.id]);
+    const current = h.manager.threadView(h.thread.id);
+    assert.equal(current.archivedAt, null);
+    assert.equal(current.snoozedUntil, null);
+    assert.equal(current.unread, true);
+    assert.deepEqual(await h.manager.wakeSnoozedThreads(restart), []);
+  } finally { await h.close(); }
+});
+
+test('cancelling a snooze restores ordinary age-based archiving', async () => {
+  const h = await setup(); try {
+    const day = 24 * 3600_000;
+    await h.setGeneral({ startupPage: 'new-thread', autoArchiveDays: 1 });
+    await h.patch(h.thread.id, { snoozedUntil: new Date(Date.now() + 7 * day).toISOString() });
+    await h.patch(h.thread.id, { snoozedUntil: null });
+    assert.equal(await h.manager.autoArchiveOldThreads(new Date(Date.now() + 2 * day)), 1);
+    assert.ok(h.store.getThread(h.thread.id)?.archivedAt);
+  } finally { await h.close(); }
+});

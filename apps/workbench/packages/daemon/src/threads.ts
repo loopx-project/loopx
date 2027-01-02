@@ -2780,7 +2780,8 @@ export class ThreadManager {
       const current = this.getThread(id);
       if ('quietTurnId' in archiveIf) return this.canArchiveQuietTurn(current, archiveIf.quietTurnId);
       if (current.archivedAt) throw new HttpError(409, 'thread already archived');
-      if (current.status === 'running') return false;
+      // Age-based archiving runs before wake-up, so even an overdue snooze is still pending.
+      if (current.status === 'running' || current.snoozedUntil !== null) return false;
       return current.doneAt !== null
         || !this.store.enabledBoundSchedules(id).some(s => keepsThreadActive(s, archiveIf.sweepAt, this.adapters));
     };
