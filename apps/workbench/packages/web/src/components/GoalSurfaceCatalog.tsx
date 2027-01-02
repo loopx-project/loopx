@@ -16,7 +16,7 @@ import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
-  bind, historyTailState, isA2UIBinding, isMetricUnavailable, localizeSynthesizedText, measuredSamples, resolveBinding, safeSurfaceUrl,
+  bind, historyTailState, isA2UIBinding, isMetricUnavailable, localizeSynthesizedText, measuredSamples, resolveBinding, safeSurfaceUrl, safeVisualImageUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
   type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner,
@@ -41,6 +41,8 @@ export interface SurfaceContext {
   onOpenAcceptance?: () => void;
   /** Local preview only. The selected solution still comes from the document. */
   trialId?: string;
+  /** Optional daemon auth token used to fetch same-origin PNG visual artifacts cleanly. */
+  token?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
   writable: boolean;
   /** An action is running: every control waits for it. */
@@ -553,14 +555,58 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
   </section>;
 }
 
+/** Resolves a verified visual image URL, using Bearer auth when fetching protected same-origin PNG artifacts. */
+function useVisualImageSrc(url: string | null, token?: string): { src: string | null; failed: boolean } {
+  const needsAuthFetch = Boolean(url && url.startsWith('/api/') && token);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    if (!needsAuthFetch || !url || !token || typeof fetch !== 'function' || typeof URL.createObjectURL !== 'function') {
+      setBlobUrl(null);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    const controller = new AbortController();
+    fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
+      .then(res => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then(blob => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (active) {
+          setBlobUrl(null);
+          setFailed(true);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [needsAuthFetch, url, token]);
+
+  if (!url) return { src: null, failed: false };
+  if (needsAuthFetch) return { src: blobUrl, failed };
+  return { src: url, failed: false };
+}
+
 /** One side of a before/after: a frame with a label, its rows and its call to action. */
-function VisualPane({ side, title, tag, shade, rows, cta, image }: {
-  side: 'before' | 'after'; title: string; tag: string; shade: Tone; rows: string[][]; cta: string; image: string | null;
+function VisualPane({ side, title, tag, shade, rows, cta, image, token }: {
+  side: 'before' | 'after'; title: string; tag: string; shade: Tone; rows: string[][]; cta: string; image: string | null; token?: string;
 }) {
-  return <article className="gs-visual-pane" data-side={side} data-tone={shade}>
+  const { src, failed: fetchFailed } = useVisualImageSrc(image, token);
+  const [imgError, setImgError] = useState(false);
+  useEffect(() => { setImgError(false); }, [src]);
+  const showImg = Boolean(src && !fetchFailed && !imgError);
+  return <article className="gs-visual-pane" data-side={side} data-tone={shade} data-visual-mode={showImg ? 'image' : 'fallback'}>
     <header className="gs-row-head"><span className="gs-visual-tag">{tag}</span><p className="gs-row-title">{title}</p></header>
-    {image
-      ? <img className="gs-visual-image" src={image} alt="" loading="lazy" />
+    {showImg
+      ? <img className="gs-visual-image" src={src!} alt={title || tag || side} loading="lazy" onError={() => setImgError(true)} />
       : <div className="gs-visual-frame">
         {rows.map((cells, index) => <div className="gs-visual-row" key={index}>{cells.map((cell, at) => <span key={at}>{cell}</span>)}</div>)}
         {cta && <span className="gs-visual-cta">{cta}</span>}
@@ -568,22 +614,39 @@ function VisualPane({ side, title, tag, shade, rows, cta, image }: {
   </article>;
 }
 
-function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAfter>) {
+function VisualBeforeAfter({ component, resolve, ctx }: NodeProps<A2UIVisualBeforeAfter>) {
   const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.visual.title');
   const data = resolve(component.data);
   if (!isRecord(data)) return <section className="gs-card"><h3 className="gs-title">{title}</h3><Empty>{t('a2ui.visual.empty')}</Empty></section>;
   const rows = (value: unknown): string[][] => (Array.isArray(value) ? value.map(strings) : []);
-  // A picture comes from an address, never from a path on this origin that could be a page.
-  const image = (value: unknown): string | null => {
-    const url = safeSurfaceUrl(value);
-    return url && !url.startsWith('/') ? url : null;
-  };
+  const rawBefore = text(data.beforeImageUrl);
+  const rawAfter = text(data.afterImageUrl);
+  const beforeImg = safeVisualImageUrl(rawBefore);
+  const afterImg = safeVisualImageUrl(rawAfter);
+  const blockedUntrusted = (Boolean(rawBefore) && !beforeImg) || (Boolean(rawAfter) && !afterImg);
   const words = (value: unknown): string => text(value) ?? '';
-  return <section className="gs-card">
-    <h3 className="gs-title">{title}</h3>
+  const status = blockedUntrusted ? 'unavailable' : oneOf(data.status, ['captured', 'partial', 'failed', 'unavailable', 'readonly'] as const);
+  const degradedReason = blockedUntrusted
+    ? 'Untrusted or unsafe visual source blocked; showing sanitized metadata.'
+    : text(data.degradedReason);
+  const route = text(data.route);
+  const viewport = text(data.viewport);
+  const theme = oneOf(data.theme, ['light', 'dark'] as const);
+  const beforeRev = text(data.beforeRevision);
+  const afterRev = text(data.afterRevision);
+  const revSpan = beforeRev || afterRev ? `${beforeRev ?? 'base'} → ${afterRev ?? 'candidate'}` : null;
+  const provenance = joined([route, viewport, theme, revSpan]);
+  const statusTone: Tone = status === 'captured' ? 'positive' : status === 'failed' ? 'danger' : status === 'partial' || status === 'unavailable' ? 'warn' : 'info';
+  return <section className="gs-card" data-visual-status={status ?? undefined}>
+    <div className="gs-card-head">
+      <h3 className="gs-title">{title}</h3>
+      {status && <Chip tone={statusTone}>{status}</Chip>}
+      {provenance && <span className="gs-meta gs-visual-meta">{provenance}</span>}
+    </div>
+    {degradedReason && status !== 'captured' && <p className="gs-meta gs-visual-degraded" role="status">{degradedReason}</p>}
     <div className="gs-visual">
-      <VisualPane side="before" title={words(data.beforeTitle)} tag={words(data.beforeTag)} shade={toneOf(data.beforeTone)} rows={rows(data.beforeRows)} cta={words(data.beforeCta)} image={image(data.beforeImageUrl)} />
-      <VisualPane side="after" title={words(data.afterTitle)} tag={words(data.afterTag)} shade={toneOf(data.afterTone)} rows={rows(data.afterRows)} cta={words(data.afterCta)} image={image(data.afterImageUrl)} />
+      <VisualPane side="before" title={words(data.beforeTitle)} tag={words(data.beforeTag)} shade={toneOf(data.beforeTone)} rows={rows(data.beforeRows)} cta={words(data.beforeCta)} image={beforeImg} token={ctx.token} />
+      <VisualPane side="after" title={words(data.afterTitle)} tag={words(data.afterTag)} shade={toneOf(data.afterTone)} rows={rows(data.afterRows)} cta={words(data.afterCta)} image={afterImg} token={ctx.token} />
     </div>
   </section>;
 }

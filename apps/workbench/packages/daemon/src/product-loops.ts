@@ -33,14 +33,20 @@ import type { StoredEvent } from './events.js';
 import { turnOutcome } from './lifecycle.js';
 import { turnAnswer } from './coordination.js';
 import {
+  captureVisualArtifact,
   defaultTemplateMeta,
+  isPngBuffer,
+  isSafeArtifactFileName,
   runProbeForTemplate,
   type LoopSolutionOption,
   type LoopTemplate,
+  type ProbeCoreEvidence,
   type ProbeFinding,
   type ProbeOptions,
   type ProbeResult,
   type ProbeSourceStatus,
+  type VisualCaptureArtifact,
+  type VisualCaptureSpec,
 } from './product-loop-probes.js';
 import {
   ProactiveSandbox,
@@ -105,6 +111,22 @@ export interface LoopMetricState {
   history: LoopMetricPoint[];
 }
 
+export interface LoopScreenshotRecord {
+  label: string;
+  fileName?: string;
+  path: string;
+  stage?: 'before' | 'after';
+  at?: string;
+  route?: string;
+  viewport?: string;
+  theme?: 'light' | 'dark';
+  fixtureLabel?: string;
+  revision?: string;
+  capturedAt?: string;
+  status?: 'captured' | 'failed' | 'unavailable';
+  error?: string;
+}
+
 export interface LoopBuildState {
   sandboxKey: string;
   branch: string;
@@ -124,7 +146,7 @@ export interface LoopBuildState {
   prError?: string;
   patch?: string;
   diffTruncated?: boolean;
-  screenshots: Array<{ label: string; fileName?: string; path: string; stage?: 'before' | 'after'; at?: string }>;
+  screenshots: LoopScreenshotRecord[];
   error?: string;
 }
 
@@ -178,6 +200,8 @@ export interface LoopCycle {
   selectedSolutionId?: string | null;
   build?: LoopBuildState;
   reflection?: LoopReflectionState;
+  probeScreenshots?: LoopScreenshotRecord[];
+  coreEvidence?: ProbeCoreEvidence;
   visual?: GoalVisual;
   table?: GoalTable;
   dismissReason?: string;
@@ -306,6 +330,12 @@ export interface ProductLoopsDeps {
   sandbox?: ProactiveSandbox;
   probeRunner?: (loop: ProductLoopRecord, opts: ProbeOptions) => Promise<ProbeResult>;
   buildRunner?: (context: BuildRunnerContext) => Promise<BuildRunnerResult>;
+  visualCaptureRunner?: (
+    loop: ProductLoopRecord,
+    url: string,
+    artifactDir: string,
+    spec: VisualCaptureSpec,
+  ) => Promise<VisualCaptureArtifact>;
   prCommandRunner?: SandboxCommandRunner;
   /** Optional timeout for an agent build turn; null/0/omitted disables timeout. */
   buildTimeoutMs?: number | null;
@@ -335,7 +365,7 @@ const MAX_EVIDENCE = 40;
 export const MAX_SOLUTIONS_PER_CYCLE = 12;
 const MAX_JSON_SIGNAL_BYTES = 32_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
-const TEMPLATES = new Set<LoopTemplate>(['security', 'latency', 'accessibility', 'repo_health', 'custom']);
+const TEMPLATES = new Set<LoopTemplate>(['security', 'latency', 'accessibility', 'test_duration', 'repo_health', 'custom']);
 const MODES = new Set<LoopAutonomyMode>(['observe', 'propose', 'pr']);
 const HEALTH = new Set<LoopHealthState>(['optimizing', 'watching', 'degraded', 'paused', 'unknown']);
 const FRESHNESS = new Set<TelemetryFreshness>(['fresh', 'stale', 'unavailable']);
@@ -626,6 +656,12 @@ export class ProductLoopsService {
   private readonly sandbox: ProactiveSandbox;
   private readonly probeRunner: (loop: ProductLoopRecord, opts: ProbeOptions) => Promise<ProbeResult>;
   private readonly buildRunner?: (context: BuildRunnerContext) => Promise<BuildRunnerResult>;
+  private readonly visualCaptureRunner: (
+    loop: ProductLoopRecord,
+    url: string,
+    artifactDir: string,
+    spec: VisualCaptureSpec,
+  ) => Promise<VisualCaptureArtifact>;
   private readonly prCommandRunner?: SandboxCommandRunner;
   private readonly buildTimeoutMs: number | null;
   private readonly acting = new Set<string>();
@@ -643,6 +679,8 @@ export class ProductLoopsService {
     this.sandbox = deps.sandbox ?? new ProactiveSandbox();
     this.probeRunner = deps.probeRunner ?? ((loop, opts) => runProbeForTemplate(loop.template, loop.repoPath, opts));
     this.buildRunner = deps.buildRunner;
+    this.visualCaptureRunner = deps.visualCaptureRunner
+      ?? ((_loop, url, artifactDir, spec) => captureVisualArtifact(url, artifactDir, spec));
     this.prCommandRunner = deps.prCommandRunner;
     this.buildTimeoutMs = deps.buildTimeoutMs && deps.buildTimeoutMs > 0 ? deps.buildTimeoutMs : null;
     if (!this.store) mkdirSync(this.dataDir, { recursive: true });
@@ -791,6 +829,54 @@ export class ProductLoopsService {
     const cycle = this.findCycle(loop, cycleId);
     if (!cycle) throw new HttpError(404, `Cycle not found: ${cycleId}`);
     return cycle;
+  }
+
+  /**
+   * Reads a verified PNG visual artifact belonging strictly to `loopId`.
+   * Rejects path traversal, symlinks escaping the artifact directory, and non-PNG payloads.
+   */
+  readArtifact(loopId: string, fileName: string): { bytes: Buffer; size: number; mimeType: 'image/png'; fileName: string } {
+    const loop = this.getLoop(loopId);
+    if (!isSafeArtifactFileName(fileName)) {
+      throw new HttpError(400, 'Invalid artifact file name');
+    }
+    const dir = join(this.dataDir, 'product-loops', loop.id);
+    if (!existsSync(dir)) throw new HttpError(404, 'Artifact not found');
+    let dirReal: string;
+    let fileReal: string;
+    try {
+      dirReal = realpathSync(dir);
+      fileReal = realpathSync(join(dirReal, fileName));
+    } catch {
+      throw new HttpError(404, 'Artifact not found');
+    }
+    if (!fileReal.startsWith(`${dirReal}/`) && fileReal !== join(dirReal, fileName)) {
+      throw new HttpError(403, 'Artifact path escapes loop directory');
+    }
+    const stat = statSync(fileReal);
+    if (!stat.isFile() || stat.size === 0 || stat.size > 15 * 1024 * 1024) {
+      throw new HttpError(404, 'Artifact is empty or exceeds size limit');
+    }
+    const bytes = readFileSync(fileReal);
+    if (!isPngBuffer(bytes)) {
+      throw new HttpError(422, 'Artifact is not a valid PNG image');
+    }
+    return { bytes, size: bytes.length, mimeType: 'image/png', fileName };
+  }
+
+  private async headRevision(repoPath?: string): Promise<string | undefined> {
+    if (!repoPath || !existsSync(repoPath)) return undefined;
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--short=12', 'HEAD'], {
+        cwd: repoPath,
+        timeout: 5_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+      });
+      const sha = stdout.trim();
+      return /^[0-9a-f]{7,40}$/.test(sha) ? sha : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async resolveRepoPath(rawPath: unknown, allowMissing = false): Promise<string> {
@@ -1086,12 +1172,15 @@ export class ProductLoopsService {
     return this.withLock(loopId, async () => {
       const original = this.getLoop(loopId);
       if (original.cycle?.stage === 'building') throw new HttpError(409, 'A sandbox build is currently running for this loop');
+      const revision = await this.headRevision(original.repoPath);
       let result: ProbeResult;
       try {
         result = await this.probeRunner(clone(original), {
           targetUrl: original.targetUrl,
           artifactDir: join(this.dataDir, 'product-loops', original.id),
           screenshotTag: 'before',
+          testCommand: original.testCommand,
+          revision,
           skipExternalTools: options.skipExternalTools,
         });
         if (!isRecord(result)) throw new Error('probe returned no result');
@@ -1133,6 +1222,17 @@ export class ProductLoopsService {
         findings: Array.isArray(result.findings) ? result.findings.slice(0, MAX_EVIDENCE) : [],
         sources: Array.isArray(result.sources) ? result.sources.slice(0, 20) : [],
       };
+      if (result.coreEvidence) cycle.coreEvidence = result.coreEvidence;
+      if (Array.isArray(result.screenshots) && result.screenshots.length) {
+        cycle.probeScreenshots = result.screenshots.slice(0, 8).map(shot => ({
+          ...shot,
+          stage: shot.stage ?? 'before',
+          at: shot.capturedAt ?? timestamp,
+          revision: shot.revision ?? revision,
+        }));
+        const synthesizedVisual = buildCycleVisual(loop, cycle);
+        if (synthesizedVisual) cycle.visual = synthesizedVisual;
+      }
       const solutions = this.ensureSolutions(result);
       if (!['solving', 'building', 'pr_open'].includes(cycle.stage)) cycle.solutions = solutions;
       if (!['solving', 'building', 'pr_open'].includes(cycle.stage)) {
@@ -1502,6 +1602,37 @@ export class ProductLoopsService {
       const key = `${initial.id}-${cycleId}`;
       const sandbox = await this.sandbox.prepare(initial.repoPath, key);
       const startedAt = nowIso();
+      const beforeRevision = await this.headRevision(initial.repoPath);
+      const artifactDir = join(this.dataDir, 'product-loops', initial.id);
+      const existingBeforeShot = initialCycle.probeScreenshots?.find(s => (s.stage ?? 'before') === 'before' && s.status !== 'failed' && s.status !== 'unavailable' && s.fileName);
+      const autoScreenshots: LoopScreenshotRecord[] = existingBeforeShot ? [clone(existingBeforeShot)] : [];
+      if (!existingBeforeShot && initial.targetUrl) {
+        try {
+          const capturedBefore = await this.visualCaptureRunner(clone(initial), initial.targetUrl, artifactDir, {
+            stage: 'before',
+            viewport: '1280x800',
+            theme: 'light',
+            fixtureLabel: 'sandbox-baseline',
+            revision: beforeRevision,
+            readOnly: initial.autonomyMode === 'observe',
+          });
+          autoScreenshots.push({ ...capturedBefore, at: capturedBefore.capturedAt });
+        } catch (capErr) {
+          autoScreenshots.push({
+            stage: 'before',
+            label: 'Before 1280x800 light',
+            fileName: '',
+            path: '',
+            viewport: '1280x800',
+            theme: 'light',
+            revision: beforeRevision,
+            capturedAt: nowIso(),
+            at: nowIso(),
+            status: 'failed',
+            error: errMsg(capErr),
+          });
+        }
+      }
 
       const building = this.mutate(loopId, loop => {
         const cycle = this.currentCycle(loop, cycleId);
@@ -1632,12 +1763,60 @@ export class ProductLoopsService {
         return failBuild(error ?? 'Build failed');
       }
 
+      // Capture traceable After visual snapshot on the exact candidate revision (same route/viewport/theme).
+      const mergedScreenshots: LoopScreenshotRecord[] = [...autoScreenshots];
+      for (const shot of runnerResult.screenshots ?? []) {
+        mergedScreenshots.push({
+          ...shot,
+          stage: shot.stage ?? 'after',
+          revision: shot.revision ?? (shot.stage === 'before' ? beforeRevision : candidateSha.slice(0, 12)),
+          at: shot.at ?? shot.capturedAt ?? nowIso(),
+        });
+      }
+      const hasAfterShot = mergedScreenshots.some(shot => shot.stage === 'after');
+      if (!hasAfterShot && initial.targetUrl) {
+        const refShot = autoScreenshots.find(shot => shot.stage === 'before');
+        try {
+          const capturedAfter = await this.visualCaptureRunner(clone(initial), initial.targetUrl, artifactDir, {
+            stage: 'after',
+            route: refShot?.route,
+            viewport: refShot?.viewport ?? '1280x800',
+            theme: refShot?.theme ?? 'light',
+            fixtureLabel: refShot?.fixtureLabel ?? 'sandbox-baseline',
+            revision: candidateSha.slice(0, 12),
+            readOnly: initial.autonomyMode === 'observe',
+          });
+          mergedScreenshots.push({ ...capturedAfter, at: capturedAfter.capturedAt });
+        } catch (capErr) {
+          mergedScreenshots.push({
+            stage: 'after',
+            label: `After ${refShot?.viewport ?? '1280x800'} ${refShot?.theme ?? 'light'}`,
+            fileName: '',
+            path: '',
+            route: refShot?.route,
+            viewport: refShot?.viewport ?? '1280x800',
+            theme: refShot?.theme ?? 'light',
+            revision: candidateSha.slice(0, 12),
+            capturedAt: nowIso(),
+            at: nowIso(),
+            status: 'failed',
+            error: errMsg(capErr),
+          });
+        }
+      }
+
       // Successful build: PR publishing is best-effort and never merges. Missing gh/auth or a
       // failed push leaves a reviewable local branch instead of discarding verified work.
       const latest = this.getLoop(loopId);
       const cycle = this.currentCycle(latest, cycleId);
       const metricSummary = `${latest.metric.label}: ${latest.metric.currentValue ?? 'unavailable'}${latest.metric.unit}; target ${latest.metric.targetValue ?? 'unavailable'}${latest.metric.unit}; freshness ${latest.metric.freshness}`;
       const evidence = cycle.suggestion.findings.slice(0, 8).map(finding => `[${finding.severity}] ${finding.title} — ${finding.detail}`);
+      const prScreenshots = mergedScreenshots
+        .filter(shot => shot.status !== 'failed' && shot.status !== 'unavailable' && Boolean(shot.fileName || shot.path))
+        .map(shot => ({
+          label: [shot.label, shot.viewport, shot.theme, shot.revision ? `@${shot.revision}` : ''].filter(Boolean).join(' · ').slice(0, 115),
+          path: shot.fileName || shot.path,
+        }));
       let pr;
       try {
         pr = await this.sandbox.createPullRequest(initial.repoPath, key, {
@@ -1647,7 +1826,7 @@ export class ProductLoopsService {
           metricSummary,
           evidence,
           testReport: testReport || 'No test report was produced; review and verify before merging.',
-          screenshots: runnerResult.screenshots?.map(shot => ({ label: shot.label, path: shot.path })),
+          screenshots: prScreenshots.length ? prScreenshots : undefined,
           runner: this.prCommandRunner ? (cmd, args, cwd) => this.prCommandRunner!(cmd, args, cwd) : undefined,
         });
         if (!pr.url) await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
@@ -1669,7 +1848,7 @@ export class ProductLoopsService {
           target.build.testStatus = testStatus;
           target.build.threadId = runnerResult.threadId;
           target.build.agent = runnerResult.agent;
-          target.build.screenshots = runnerResult.screenshots ?? [];
+          target.build.screenshots = mergedScreenshots;
           target.build.prUrl = pr.url ?? undefined;
           target.build.prNumber = pr.number;
           target.build.prStatus = pr.url ? 'open' : 'local_branch';
@@ -1678,6 +1857,8 @@ export class ProductLoopsService {
           target.build.diffTruncated = diff?.truncated;
           target.build.error = undefined;
         }
+        const synthesizedVisual = buildCycleVisual(loop, target);
+        if (synthesizedVisual) target.visual = synthesizedVisual;
         loop.state = 'optimizing';
         loop.health = 'optimizing';
         loop.failureStreak = 0;
@@ -1964,7 +2145,7 @@ export class ProductLoopsService {
     const checklist = collectChecklist(loop, detail, this.surfaceStore.getChecklistState(goalId));
     const hypotheses = collectHypotheses(cycle, detail);
     const pr = prFromLoopOrDetail(cycle, detail);
-    const visual = visualFromCycleOrDetail(cycle, detail);
+    const visual = visualFromCycleOrDetail(loop, cycle, detail);
     const table = tableFromCycleOrDetail(cycle, detail);
     const memory: GoalMemory[] = (loop?.memory ?? []).map(entry => ({
       id: entry.id,
@@ -2306,11 +2487,156 @@ function coerceHypothesis(raw: Record<string, unknown>): GoalHypothesis | null {
   return { id: boundedString(raw.id, 160) ?? `hyp-${randomUUID().slice(0, 8)}`, status, title, note };
 }
 
+const STITCH_ARTIFACT_URL_RE = /^\/api\/loopx\/stitch-loops\/[A-Za-z0-9._-]{1,120}\/artifacts\/[A-Za-z0-9._-]{1,160}\.png$/;
+const VALID_VISUAL_STATUS = new Set(['captured', 'partial', 'failed', 'unavailable', 'readonly']);
+
+function safeVisualImageUrl(raw: unknown): string | undefined {
+  const value = boundedString(raw, 2000);
+  if (!value) return undefined;
+  if (value.startsWith('/')) {
+    return !value.includes('..') && STITCH_ARTIFACT_URL_RE.test(value) ? value : undefined;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) return undefined;
+    if (parsed.protocol === 'https:') return parsed.href;
+    if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')) {
+      return parsed.href;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function artifactImageUrl(loopId: string, shot: LoopScreenshotRecord | undefined): string | undefined {
+  if (!shot || shot.status === 'failed' || shot.status === 'unavailable') return undefined;
+  const candidateName = shot.fileName?.trim() || shot.path.split(/[\\/]/).filter(Boolean).at(-1) || '';
+  if (!isSafeArtifactFileName(candidateName)) return undefined;
+  if (shot.path && existsSync(shot.path)) {
+    try {
+      const buf = readFileSync(shot.path);
+      if (!isPngBuffer(buf)) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/artifacts/${encodeURIComponent(candidateName)}`;
+}
+
+function buildCycleVisual(loop: ProductLoopRecord, cycle: LoopCycle): GoalVisual | undefined {
+  const allShots: LoopScreenshotRecord[] = [
+    ...(cycle.probeScreenshots ?? []),
+    ...(cycle.build?.screenshots ?? []),
+  ];
+  if (!allShots.length) return undefined;
+  const beforeShot = [...allShots].reverse().find(s => (s.stage ?? 'before') === 'before');
+  const afterShot = [...allShots].reverse().find(s => s.stage === 'after');
+  const beforeImageUrl = artifactImageUrl(loop.id, beforeShot);
+  const afterImageUrl = artifactImageUrl(loop.id, afterShot);
+
+  const route = afterShot?.route ?? beforeShot?.route ?? (loop.targetUrl ? safeRouteFromUrl(loop.targetUrl) : undefined) ?? '/';
+  const viewport = afterShot?.viewport ?? beforeShot?.viewport ?? '1280x800';
+  const theme: 'light' | 'dark' = afterShot?.theme ?? beforeShot?.theme ?? 'light';
+  const fixtureLabel = afterShot?.fixtureLabel ?? beforeShot?.fixtureLabel;
+  const beforeRevision = beforeShot?.revision;
+  const afterRevision = afterShot?.revision;
+  const readonlyMode = loop.autonomyMode === 'observe' && !cycle.build;
+
+  let status: NonNullable<GoalVisual['status']>;
+  let degradedReason: string | undefined;
+  if (readonlyMode) {
+    status = 'readonly';
+    degradedReason = beforeImageUrl
+      ? 'Observe (read-only) mode: baseline captured; switch autonomy to propose/pr and run sandbox build to capture After.'
+      : beforeShot?.error
+        ? `Observe (read-only) mode: baseline capture unavailable (${beforeShot.error}); no sandbox writes performed.`
+        : 'Observe (read-only) mode: baseline capture unavailable; no sandbox writes performed.';
+  } else if (beforeImageUrl && afterImageUrl) {
+    status = 'captured';
+  } else if (beforeImageUrl || afterImageUrl) {
+    status = 'partial';
+    degradedReason = !afterImageUrl
+      ? (afterShot?.error ? `After capture unavailable: ${afterShot.error}` : 'After screenshot has not been captured yet.')
+      : (beforeShot?.error ? `Before capture unavailable: ${beforeShot.error}` : 'Before baseline screenshot is missing.');
+  } else if (beforeShot?.status === 'failed' || afterShot?.status === 'failed') {
+    status = 'failed';
+    degradedReason = afterShot?.error ?? beforeShot?.error ?? 'Visual capture failed in isolated sandbox.';
+  } else {
+    status = 'unavailable';
+    degradedReason = afterShot?.error ?? beforeShot?.error ?? 'Visual capture unavailable (headless Chromium or preview URL missing).';
+  }
+
+  const beforeRows: string[][] = [
+    ['Route', route],
+    ['Viewport / Theme', `${viewport} · ${theme}`],
+    ...(beforeRevision ? [['Revision', beforeRevision]] : []),
+    ...(fixtureLabel ? [['Fixture', fixtureLabel]] : []),
+    ['Status', beforeImageUrl ? 'Captured PNG' : beforeShot?.error ?? 'Missing baseline capture'],
+  ];
+  const afterRows: string[][] = [
+    ['Route', route],
+    ['Viewport / Theme', `${viewport} · ${theme}`],
+    ...(afterRevision ? [['Revision', afterRevision]] : []),
+    ...(fixtureLabel ? [['Fixture', fixtureLabel]] : []),
+    ['Status', afterImageUrl ? 'Captured PNG' : readonlyMode ? 'Read-only preview (no build yet)' : afterShot?.error ?? 'Pending / unavailable after capture'],
+  ];
+  const reproduceHint = `Capture route ${route} at ${viewport} (${theme}) on ${beforeRevision ?? 'base'} vs ${afterRevision ?? 'candidate'}`;
+
+  return {
+    beforeTitle: beforeShot?.label ?? `Before · ${route}`,
+    beforeTag: beforeRevision ? `Before @ ${beforeRevision}` : 'Before',
+    beforeTone: beforeImageUrl ? 'neutral' : 'warn',
+    beforeRows,
+    beforeCta: beforeImageUrl ? 'Verified baseline' : 'Baseline missing',
+    afterTitle: afterShot?.label ?? (readonlyMode ? `Read-only · ${route}` : `After · ${route}`),
+    afterTag: afterRevision ? `After @ ${afterRevision}` : readonlyMode ? 'Read-only' : 'After',
+    afterTone: afterImageUrl ? 'positive' : status === 'failed' ? 'danger' : 'warn',
+    afterRows,
+    afterCta: afterImageUrl ? 'Sandbox candidate' : readonlyMode ? 'Read-only mode' : 'Capture unavailable',
+    ...(beforeImageUrl ? { beforeImageUrl } : {}),
+    ...(afterImageUrl ? { afterImageUrl } : {}),
+    status,
+    ...(degradedReason ? { degradedReason } : {}),
+    route,
+    viewport,
+    theme,
+    ...(fixtureLabel ? { fixtureLabel } : {}),
+    ...(beforeRevision ? { beforeRevision } : {}),
+    ...(afterRevision ? { afterRevision } : {}),
+    ...(beforeShot?.capturedAt ?? beforeShot?.at ? { beforeCapturedAt: beforeShot?.capturedAt ?? beforeShot?.at } : {}),
+    ...(afterShot?.capturedAt ?? afterShot?.at ? { afterCapturedAt: afterShot?.capturedAt ?? afterShot?.at } : {}),
+    reproduceHint,
+  };
+}
+
+function safeRouteFromUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return parsed.pathname || '/';
+  } catch {
+    return '/';
+  }
+}
+
 function coerceVisual(raw: unknown): GoalVisual | undefined {
   if (!isRecord(raw)) return undefined;
   const beforeRows = coerceRows(raw.beforeRows);
   const afterRows = coerceRows(raw.afterRows);
   if (!beforeRows || !afterRows) return undefined;
+  const rawBefore = boundedString(raw.beforeImageUrl, 2000);
+  const rawAfter = boundedString(raw.afterImageUrl, 2000);
+  const beforeImageUrl = safeVisualImageUrl(rawBefore);
+  const afterImageUrl = safeVisualImageUrl(rawAfter);
+  const rejectedUntrusted = (Boolean(rawBefore) && !beforeImageUrl) || (Boolean(rawAfter) && !afterImageUrl);
+  const statusRaw = boundedString(raw.status, 40);
+  const status = rejectedUntrusted
+    ? 'unavailable'
+    : (statusRaw && VALID_VISUAL_STATUS.has(statusRaw) ? statusRaw as GoalVisual['status'] : undefined);
+  const degradedReason = rejectedUntrusted
+    ? 'Untrusted or unsafe image URL was blocked; showing sanitized metadata only.'
+    : boundedString(raw.degradedReason, 500);
+  const theme = raw.theme === 'dark' || raw.theme === 'light' ? raw.theme : undefined;
   return {
     beforeTitle: boundedString(raw.beforeTitle, 200) ?? 'Before',
     beforeTag: boundedString(raw.beforeTag, 80) ?? 'Current',
@@ -2322,8 +2648,19 @@ function coerceVisual(raw: unknown): GoalVisual | undefined {
     afterTone: boundedString(raw.afterTone, 80) ?? 'positive',
     afterRows,
     afterCta: boundedString(raw.afterCta, 200) ?? '',
-    ...(boundedString(raw.beforeImageUrl, 2000) ? { beforeImageUrl: boundedString(raw.beforeImageUrl, 2000) } : {}),
-    ...(boundedString(raw.afterImageUrl, 2000) ? { afterImageUrl: boundedString(raw.afterImageUrl, 2000) } : {}),
+    ...(beforeImageUrl ? { beforeImageUrl } : {}),
+    ...(afterImageUrl ? { afterImageUrl } : {}),
+    ...(status ? { status } : {}),
+    ...(degradedReason ? { degradedReason } : {}),
+    ...(boundedString(raw.route, 200) ? { route: boundedString(raw.route, 200) } : {}),
+    ...(boundedString(raw.viewport, 40) ? { viewport: boundedString(raw.viewport, 40) } : {}),
+    ...(theme ? { theme } : {}),
+    ...(boundedString(raw.fixtureLabel, 120) ? { fixtureLabel: boundedString(raw.fixtureLabel, 120) } : {}),
+    ...(boundedString(raw.beforeRevision, 80) ? { beforeRevision: boundedString(raw.beforeRevision, 80) } : {}),
+    ...(boundedString(raw.afterRevision, 80) ? { afterRevision: boundedString(raw.afterRevision, 80) } : {}),
+    ...(boundedString(raw.beforeCapturedAt, 80) ? { beforeCapturedAt: boundedString(raw.beforeCapturedAt, 80) } : {}),
+    ...(boundedString(raw.afterCapturedAt, 80) ? { afterCapturedAt: boundedString(raw.afterCapturedAt, 80) } : {}),
+    ...(boundedString(raw.reproduceHint, 400) ? { reproduceHint: boundedString(raw.reproduceHint, 400) } : {}),
   };
 }
 
@@ -2333,8 +2670,12 @@ function coerceRows(raw: unknown): [string, string][] | null {
     .filter((row): row is [string, string] => row !== null);
 }
 
-function visualFromCycleOrDetail(cycle: LoopCycle | null, detail: ReturnType<typeof normalizeGoalDetail>): GoalVisual | undefined {
-  return coerceVisual(cycle?.visual) ?? detail.visual;
+function visualFromCycleOrDetail(
+  loop: ProductLoopRecord | null,
+  cycle: LoopCycle | null,
+  detail: ReturnType<typeof normalizeGoalDetail>,
+): GoalVisual | undefined {
+  return coerceVisual(cycle?.visual) ?? (loop && cycle ? buildCycleVisual(loop, cycle) : undefined) ?? detail.visual;
 }
 
 function coercePr(raw: unknown): GoalPr | undefined {

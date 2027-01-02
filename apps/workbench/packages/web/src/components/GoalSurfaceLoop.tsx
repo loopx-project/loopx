@@ -21,6 +21,7 @@ const TEMPLATE_KEYS: Record<StitchLoopTemplate, MessageKey> = {
   security: 'a2ui.loop.template.security',
   latency: 'a2ui.loop.template.latency',
   accessibility: 'a2ui.loop.template.accessibility',
+  test_duration: 'a2ui.loop.template.test_duration',
   repo_health: 'a2ui.loop.template.repo_health',
   custom: 'a2ui.loop.template.custom',
 };
