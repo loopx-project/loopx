@@ -33,10 +33,8 @@ export class CoordinationCommandReceipt<S extends string> {
   readonly contract: CommandReceiptContract<S>;
   constructor(contract: CommandReceiptContract<S>) { this.contract = contract; }
 
-  private project(receipt: AuthorityStoreReceiptResult, phase: ReceiptPhase): Result<S> | null {
-    if (receipt.status === "missing") return null;
+  private project(receipt: Extract<AuthorityStoreReceiptResult, {status: "found"}>, phase: ReceiptPhase): Result<S> {
     const {result_schema, identity, decode, failure} = this.contract;
-    if (receipt.status !== "found") return {schema_version: result_schema, ...receipt, changed: false};
     const original = receipt.receipts[0];
     if (receipt.receipts.length !== 1 || !original ||
         Object.entries(identity).some(([key, value]) => original[key] !== value)) {
@@ -59,7 +57,11 @@ export class CoordinationCommandReceipt<S extends string> {
   }
 
   async read(store: AuthorityStore): Promise<Result<S> | null> {
-    return this.project(await store.readReceipt(this.contract.identity.operation_id), "replayed");
+    const {identity, result_schema} = this.contract;
+    const receipt = await store.readReceipt(identity.operation_id);
+    if (receipt.status === "missing") return null;
+    if (receipt.status === "found") return this.project(receipt, "replayed");
+    return {schema_version: result_schema, ...receipt, changed: false};
   }
 
   /** Call after the initial historical lookup and command-specific source gates.
@@ -92,22 +94,21 @@ export class CoordinationCommandReceipt<S extends string> {
         reason: "durable receipt read did not complete"};
     }
     if (receipt.status === "found") {
-      return this.project(receipt, committed.status === "applied" ? "applied" : "recovered")!;
+      return this.project(receipt, committed.status === "applied" ? "applied" : "recovered");
     }
     if (receipt.status === "missing" && committed.status === "applied") {
       return failure("coordination_commit_readback_mismatch", "applied command lacks its durable receipt");
     }
-    if (committed.status === "ambiguous" ||
-        (committed.status === "applied" && receipt.status !== "missing")) {
-      return {schema_version: result_schema, status: "ambiguous", changed: false,
-        reason_code: "coordination_receipt_recovery_required",
-        reason: "commit may be durable; recover its receipt using the same operation id",
-        commit_status: committed.status, receipt_status: receipt.status,
-        recovery: {operation_id: identity.operation_id, retry_with_same_operation_id: true},
-        ...(receipt.status === "missing" ? {} : {readback_reason_code: receipt.reason_code})};
-    }
     // A conclusive rejection is not erased by a later diagnostic read failure.
-    return {schema_version: result_schema, ...committed, changed: false};
+    if (committed.status === "failed" || committed.status === "conflict") {
+      return {schema_version: result_schema, ...committed, changed: false};
+    }
+    return {schema_version: result_schema, status: "ambiguous", changed: false,
+      reason_code: "coordination_receipt_recovery_required",
+      reason: "commit may be durable; recover its receipt using the same operation id",
+      commit_status: committed.status, receipt_status: receipt.status,
+      recovery: {operation_id: identity.operation_id, retry_with_same_operation_id: true},
+      ...(receipt.status === "missing" ? {} : {readback_reason_code: receipt.reason_code})};
   }
 }
 
