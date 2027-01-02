@@ -97,11 +97,12 @@ export function registerLeasedMonitorConformance(provider: string, factory: Auth
     // re-run a poll or require a new execution's proof.
     const retired = (current.head.todos as JsonObject[]).map(todo => todo.todo_id === fixture.target
       ? {...todo, archive_state: "archive", status: "done", done: true} : todo);
-    await store.commitAuthority({operation_id: "retire", expected_provider_revision: current.provider_revision,
+    const retirement = await store.commitAuthority({operation_id: "retire", expected_provider_revision: current.provider_revision,
       events: [], receipts: [], next_projection: {...current.head, todos: retired,
         todo_read_model: coordinationTodoReadModel(retired, (current.head.todo_read_model as JsonObject).schema_version),
         leases: (current.head.leases as JsonObject[]).map(lease => lease.todo_id === fixture.target
           ? {...lease, status: "released"} : lease)}});
+    assert.equal(retirement.status, "applied");
     const retiredHead = await store.loadAuthority();
     const replay = await executeCoordinationMonitorPoll(contender, {...request, now: new Date("2099-01-01T00:00:00Z")});
     assert.equal(replay.status, "replayed");
@@ -123,12 +124,14 @@ export function registerLeasedMonitorConformance(provider: string, factory: Auth
           return copy;
         },
       };
-      const refused = await executeCoordinationMonitorPoll(damaged, {...request, receipt_only: true});
-      assert.equal(refused.status, "failed", JSON.stringify(fault));
-      assert.equal(refused.reason_code, "invalid_coordination_command_receipt");
-      assert.equal(refused.failure_kind, "protocol_failure");
-      assert.equal(refused.writeback, undefined);
-      assert.equal(refused.no_effect, undefined);
+      for (const retry of [request, {...request, receipt_only: true}]) {
+        const refused = await executeCoordinationMonitorPoll(damaged, retry);
+        assert.equal(refused.status, "failed", JSON.stringify(fault));
+        assert.equal(refused.reason_code, "invalid_coordination_command_receipt");
+        assert.equal(refused.failure_kind, "protocol_failure");
+        assert.equal(refused.writeback, undefined);
+        assert.equal(refused.no_effect, undefined);
+      }
     }
     assert.deepEqual(await store.readReceipt(request.operation_id), receipt);
     assert.deepEqual(await store.loadAuthority(), retiredHead);
