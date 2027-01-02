@@ -53,9 +53,11 @@ interface SkillRow {
 const PLACE_KEY = '\u0000';
 const SKILL_REMARK_PLUGINS = [remarkGfm, remarkLatexMath, preserveNonHtmlTags];
 
-function bytes(n: number): string {
+/** Rounded before picking the unit, so a carry never leaves "1024 KB". */
+export function skillSizeLabel(n: number): string {
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  const kb = Math.max(1, Math.round(n / 1024));
+  if (kb < 1024) return `${kb} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
@@ -261,7 +263,7 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
                 <span className="skills-meta">
                   {row.places[0].entry.readOnly && row.places[0].entry.fileCount === 0
                     ? [t('skills.readOnly'), row.places[0].entry.source ?? row.places[0].entry.scope].filter(Boolean).join(' · ')
-                    : `${t('skills.files', row.places[0].entry.fileCount)} · ${bytes(row.places[0].entry.sizeBytes)}`}
+                    : `${t('skills.files', row.places[0].entry.fileCount)} · ${skillSizeLabel(row.places[0].entry.sizeBytes)}`}
                 </span>
               </span>
               {single && row.places[0] && (
@@ -365,7 +367,7 @@ function SkillPreview({ row, column, clientFor, onClose, onError }: { row: Skill
           <p className="skill-dialog-meta">
             {place.entry.locations[0].readOnly && place.entry.fileCount === 0
               ? [column.label, place.entry.locations[0].path, t('skills.readOnly')].filter(Boolean).join(' · ')
-              : `${column.label} · ${place.entry.locations[0].path} · ${t('skills.files', place.entry.fileCount)} · ${bytes(place.entry.sizeBytes)} · ${t('quota.updatedAt', when(place.entry.locations[0].mtime))}`}
+              : `${column.label} · ${place.entry.locations[0].path} · ${t('skills.files', place.entry.fileCount)} · ${skillSizeLabel(place.entry.sizeBytes)} · ${t('quota.updatedAt', when(place.entry.locations[0].mtime))}`}
           </p>
         )}
         <div className="skill-dialog-body">
@@ -545,7 +547,7 @@ function SkillSync({
                 <span className="skill-source-text">
                   <span className="skill-source-machine">{s.machine.label}</span>
                   <span className="skill-source-path" title={s.place.path}>
-                    {s.place.path} · {bytes(s.place.sizeBytes)} · {when(s.place.mtime)}
+                    {s.place.path} · {skillSizeLabel(s.place.sizeBytes)} · {when(s.place.mtime)}
                   </span>
                 </span>
               </label>
