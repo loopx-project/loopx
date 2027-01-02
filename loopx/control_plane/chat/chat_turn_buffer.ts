@@ -33,6 +33,11 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
   const { first_event_at, delta_count } = progress;
   const starting = Object.hasOwn(progress, "upstream_turn_id");
   const initial = progress.initial_start === true;
+  const binding: JsonObject = starting ? { upstream_turn_id: progress.upstream_turn_id } : {};
+  if (Object.hasOwn(progress, "_managed_subscription_slot")) {
+    if (!starting) throwChatValueError("invalid managed subscription start observation");
+    binding._managed_subscription_slot = progress._managed_subscription_slot;
+  }
   if ((Object.hasOwn(progress, "initial_start") && typeof progress.initial_start !== "boolean") ||
       (initial && (!starting || !progress.upstream_turn_id))) {
     throwChatValueError("invalid initial Turn binding");
@@ -51,7 +56,7 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
       ...target, turn_id, expected_statuses: ["starting", "running"],
       changes: {
         last_activity_at, delta_count, ...(first_event_at ? { first_event_at } : {}),
-        ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
+        ...(starting ? { status: "running", ...binding } : {}),
       },
     }, timeoutMs, initial);
     if (turn) {
@@ -59,7 +64,7 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
     } else if (starting && progress.upstream_turn_id) {
       // Stop won the race. Bind only its interrupt target, never revive the Turn.
       await updateTurn({ ...target, turn_id, expected_statuses: ["interrupting"],
-        changes: { upstream_turn_id: progress.upstream_turn_id } }, timeoutMs, initial);
+        changes: binding }, timeoutMs, initial);
     }
     return { deferred: false };
   } catch (error) {

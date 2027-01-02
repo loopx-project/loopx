@@ -205,7 +205,7 @@ class _TurnEventBuffer:
         now = time.monotonic()
         if not force and now - self.last_checkpoint_at < self.metadata_checkpoint_interval_sec:
             return
-        progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
+        progress = self.progress if start is None else {**self.progress, **start}
         initial = bool(start and start.get("upstream_turn_id") and self._initial_start)
         if start is not None:
             self._initial_start = False
@@ -233,7 +233,7 @@ class _TurnEventBuffer:
         self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
-    def emit(self, kind: str, payload: dict[str, Any]) -> None:
+    def emit(self, kind: str, payload: dict[str, Any], *, start_observation: dict[str, str] | None = None) -> None:
         with self.lock:
             if self.closed:
                 return
@@ -244,8 +244,11 @@ class _TurnEventBuffer:
                 self.progress["delta_count"] = int(self.progress.get("delta_count") or 0) + 1
             self.metadata_dirty = True
             self.store.append_event(self.session_id, self.turn_id, kind=kind, payload=payload, buffered=True)
-            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"},
-                                    start=payload if kind == "turn.started" else None)
+            # Keep private dispatch evidence out of the event and later progress snapshots.
+            start = None
+            if kind == "turn.started":
+                start = {"upstream_turn_id": payload.get("upstream_turn_id"), **(start_observation or {})}
+            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"}, start=start)
 
     def close(self, *, completing: bool = False) -> dict[str, object]:
         with self.lock:
@@ -1140,6 +1143,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             nonlocal turn_context_usage
+            observation = {}
+            if (kind == "turn.started" and payload.get("upstream_turn_id")
+                    and current_turn.get("origin") == "native_loopx" and isinstance(adapter, CodexAppServerAdapter)):
+                from ..capabilities.native_chat.managed_subscription import started_slot
+                observation = started_slot(adapter.session, session.get("managed_subscription"), payload["upstream_turn_id"])
             if kind == "agent.model_config":
                 self.store.update_session(session_id, agent_model_id=payload.get("model_id"),
                     **({"agent_reasoning_effort": payload["agent_reasoning_effort"]} if "agent_reasoning_effort" in payload else {}))
@@ -1150,7 +1158,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # No event after cancellation. Stop still needs the native target.
                 if kind == "turn.started" and payload.get("upstream_turn_id"):
                     self.store.update_turn(session_id, turn_id, expected_statuses={"interrupting"},
-                                           upstream_turn_id=payload["upstream_turn_id"])
+                                           upstream_turn_id=payload["upstream_turn_id"], **observation)
                 return
             if kind == "context_usage.updated":
                 from .context_usage import coerce_context_usage
@@ -1170,7 +1178,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     # answer. Missing facts still cannot authorize recovery.
                     logging.getLogger(__name__).warning("Native completion capture unavailable: %s", type(exc).__name__)
                 return
-            event_buffer.emit(kind, payload)
+            event_buffer.emit(kind, payload, start_observation=observation)
             if kind == "turn.started" and payload.get("upstream_turn_id"):
                 event_buffer.steering_wakeup.set()
             if kind == "native_goal.status":
