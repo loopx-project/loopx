@@ -25,7 +25,10 @@ from .quiet_turn_store import (
     atomic_write_json as _atomic_write_json,
     init_turn_prefetch_sqlite_db as _init_sqlite_db,
     now_iso as _now_iso,
+    read_regular_json_file as _read_regular_json_file,
     sha256_text as _sha256_text,
+    validate_regular_json_write_path as _validate_regular_json_write_path,
+    validate_regular_sqlite_path as _validate_regular_sqlite_path,
 )
 
 EPOCH_PREFETCH_SCHEMA_VERSION = "loopx_epoch_prefetch_state_v0"
@@ -255,7 +258,9 @@ def _read_sqlite_record(
     command_sha256: str,
     source_sha256: str,
 ) -> dict[str, object] | None:
-    if not sqlite_path.exists():
+    if not _validate_regular_sqlite_path(
+        sqlite_path, label="epoch_prefetch SQLite store", allow_missing=False,
+    ):
         return None
     with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
         _init_sqlite_db(connection)
@@ -267,11 +272,13 @@ def _read_sqlite_record(
             """,
             (scope_key, context_epoch, command_sha256, source_sha256),
         ).fetchone()
-    if row is None or not isinstance(row[0], str):
+    if row is None:
         return None
+    if not isinstance(row[0], str):
+        raise ValueError("Corrupt SQLite epoch_prefetch record payload")
     record = _normalize_json_object(json.loads(row[0]))
     if record is None or record.get("receipt_sha256") != row[1]:
-        return None
+        raise ValueError("Corrupt SQLite epoch_prefetch receipt digest")
     return record
 
 
@@ -284,6 +291,9 @@ def _write_sqlite_record(
     source_sha256: str,
     record: Mapping[str, object],
 ) -> None:
+    _validate_regular_sqlite_path(
+        sqlite_path, label="epoch_prefetch SQLite store", allow_missing=True,
+    )
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_sha256 = str(record.get("receipt_sha256") or "")
     operator = str(record.get("operator") or "KeepRaw")
@@ -336,14 +346,12 @@ def _read_file_record(
     command_sha256: str,
     source_sha256: str,
 ) -> dict[str, object] | None:
-    if not file_path.is_file():
+    raw = _read_regular_json_file(file_path, label="epoch_prefetch file mirror")
+    if raw is None:
         return None
-    try:
-        envelope = _normalize_json_object(json.loads(file_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return None
+    envelope = _normalize_json_object(raw)
     if envelope is None or envelope.get("schema_version") != EPOCH_PREFETCH_SCHEMA_VERSION:
-        return None
+        raise ValueError("Corrupt epoch_prefetch file envelope")
     identity = _normalize_json_object(envelope.get("identity"))
     record = _normalize_json_object(envelope.get("record"))
     if (
@@ -354,7 +362,7 @@ def _read_file_record(
         or identity.get("source_sha256") != source_sha256
         or record is None
     ):
-        return None
+        raise ValueError("Mismatched epoch_prefetch file mirror identity")
     return record
 
 
@@ -423,20 +431,28 @@ def lookup_or_heal_epoch_prefetch_record(
         command_sha256=command_sha256,
         source_sha256=source_sha256,
     )
-    file_record = _read_file_record(
-        file_path,
-        scope_key=scope_key,
-        context_epoch=context_epoch,
-        command_sha256=command_sha256,
-        source_sha256=source_sha256,
-    )
-    sqlite_record = _read_sqlite_record(
-        sqlite_path,
-        scope_key=scope_key,
-        context_epoch=context_epoch,
-        command_sha256=command_sha256,
-        source_sha256=source_sha256,
-    )
+    try:
+        file_record = _read_file_record(
+            file_path,
+            scope_key=scope_key,
+            context_epoch=context_epoch,
+            command_sha256=command_sha256,
+            source_sha256=source_sha256,
+        )
+        sqlite_record = _read_sqlite_record(
+            sqlite_path,
+            scope_key=scope_key,
+            context_epoch=context_epoch,
+            command_sha256=command_sha256,
+            source_sha256=source_sha256,
+        )
+    except (OSError, ValueError, sqlite3.Error):
+        return EpochPrefetchLookupResult(
+            record=None,
+            conflict=True,
+            healed_file=False,
+            healed_sqlite=False,
+        )
     observed = [rec for rec in (inline_record, file_record, sqlite_record) if rec is not None]
     if not observed:
         return EpochPrefetchLookupResult(
@@ -491,6 +507,10 @@ def persist_epoch_prefetch_record(
     record: Mapping[str, object],
 ) -> None:
     """Persist one Stage-then-Swap receipt in both SQLite and File mirrors."""
+    _validate_regular_json_write_path(file_path, label="epoch_prefetch file mirror")
+    _validate_regular_sqlite_path(
+        sqlite_path, label="epoch_prefetch SQLite store", allow_missing=True,
+    )
     _write_sqlite_record(
         sqlite_path,
         scope_key=scope_key,
