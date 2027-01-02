@@ -218,10 +218,14 @@ export interface GoalSurfaceGoal {
   recommendedAction?: string | null;
   todoProgress?: string | null;
 }
+export type GoalSurfaceEvidenceLevel = 'verified' | 'observed' | 'community' | 'teardown';
+export type GoalSurfaceEvidenceCategory = 'metric' | 'community' | 'oss_teardown' | 'doc_registry' | 'acceptance';
 export interface GoalSurfaceEvidence {
   id?: string;
   source: string;
   severity: 'high' | 'medium' | 'low';
+  evidenceLevel?: GoalSurfaceEvidenceLevel;
+  category?: GoalSurfaceEvidenceCategory;
   title: string;
   detail: string;
   observedAt?: string | null;
@@ -720,7 +724,10 @@ const metricShape = recordShape({
     observedAt: optional(stringShape) })),
 });
 const evidenceShape = list(recordShape({ id: optional(stringShape), source: stringShape,
-  severity: oneOf('high', 'medium', 'low'), title: stringShape, detail: stringShape, observedAt: optionalText, url: optionalText }));
+  severity: oneOf('high', 'medium', 'low'),
+  evidenceLevel: optional(oneOf('verified', 'observed', 'community', 'teardown')),
+  category: optional(oneOf('metric', 'community', 'oss_teardown', 'doc_registry', 'acceptance')),
+  title: stringShape, detail: stringShape, observedAt: optionalText, url: optionalText }));
 const solutionsShape = list(recordShape({ id: stringShape, title: stringShape, summary: stringShape,
   risk: oneOf('low', 'medium', 'high'), scope: stringShape, recommended: optional(boolShape),
   tradeoffs: list(stringShape), visualPreviewPath: optionalText }));

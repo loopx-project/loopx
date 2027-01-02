@@ -61,6 +61,8 @@ export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number]
 export type TelemetryFreshness = 'fresh' | 'stale' | 'unavailable';
 export type MetricDirection = 'higher_is_better' | 'lower_is_better';
 export type EvidenceSeverity = 'high' | 'medium' | 'low';
+export type EvidenceLevel = 'verified' | 'observed' | 'community' | 'teardown';
+export type EvidenceCategory = 'metric' | 'community' | 'oss_teardown' | 'doc_registry' | 'acceptance';
 export type SolutionRisk = 'low' | 'medium' | 'high';
 export type ReflectionVerdictKind = 'improved' | 'neutral' | 'regressed' | 'inconclusive';
 
@@ -116,6 +118,8 @@ export interface GoalEvidence {
   id?: string;
   source: string;
   severity: EvidenceSeverity;
+  evidenceLevel?: EvidenceLevel;
+  category?: EvidenceCategory;
   title: string;
   detail: string;
   observedAt?: string;
@@ -323,6 +327,8 @@ function validRichLiteral(type: string, value: unknown): boolean {
     case 'EvidenceList':
       return arrayOf(value, item => stringFields(item, ['source', 'severity', 'title', 'detail'])
         && ['high', 'medium', 'low'].includes(item.severity as string)
+        && (item.evidenceLevel === undefined || ['verified', 'observed', 'community', 'teardown'].includes(item.evidenceLevel as string))
+        && (item.category === undefined || ['metric', 'community', 'oss_teardown', 'doc_registry', 'acceptance'].includes(item.category as string))
         && optionalString(item, 'id', false) && optionalString(item, 'observedAt') && optionalString(item, 'url'));
     case 'SolutionCompare':
       return arrayOf(value, item => stringFields(item, ['id', 'title', 'summary', 'risk', 'scope'])
