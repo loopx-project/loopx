@@ -254,7 +254,7 @@ export function describeCron(f: CronFields): string {
   if (daily && f.minutes.length === 60 && f.hours.length === 24) return '每分钟';
   if (daily && f.hours.length === 24 && f.minutes.length > 1) {
     const step = f.minutes[1] - f.minutes[0];
-    if (f.minutes[0] === 0 && f.minutes.every((m, i) => i === 0 || m - f.minutes[i - 1] === step) && 60 % step === 0) {
+    if (f.minutes[0] === 0 && f.minutes.every((m, i) => i === 0 || m - f.minutes[i - 1] === step) && f.minutes.length * step === 60) {
       return `每 ${step} 分钟`;
     }
     return `每小时 ${f.minutes.map((m) => `${m}`).join('、')} 分`;
