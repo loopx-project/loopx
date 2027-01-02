@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from loopx_codex_provider_routing.native import NativeAccounts, atomic
+from loopx_codex_provider_routing.native import NativeAccounts, atomic, policy
 
 
 def test_steward_and_chat_observe_only_the_existing_matching_native_owner(tmp_path):
@@ -93,6 +93,43 @@ def test_codex_primary_steward_route_switches_to_antigravity_fallback_when_exhau
         fallback_capacity=fallback,
         model="gpt-6.2-sol",
     )["endpoint"] == "antigravity"
+    # A recently sampled slot crosses its reset between two read-only
+    # route probes. Wait for a new observation before changing endpoints.
+    state["accounts"][0].update(observed_at=now, reset_at=now + 1)
+    atomic(owner.path, state)
+    before = owner.path.read_bytes()
+
+    def route():
+        return owner.steward_route(
+            codex_home=home, primary="codex", pool=["codex", "antigravity"], current="codex",
+            primary_capacity=None, fallback_capacity=fallback,
+        )["endpoint"]
+
+    assert route() == "antigravity"
+    now += 1
+    assert route() is None
+    assert owner.path.read_bytes() == before
+    # Persist a real policy projection. Both windows are exhausted, but
+    # the first reset invalidates the proof before the account can recover.
+    decision = policy({
+        "now": now, "active": "slot-a", "policy": {**state["policy"], "cooldown_seconds": 300},
+        "login_matches": True, "recovery_required": False, "last_switch_at": None,
+        "observations": [{"slot": "slot-a", "status": "ok", "observed_at": now, "usage": {
+            "rate_limit": {"primary_window": {"used_percent": 100, "reset_at": now + 4},
+                           "secondary_window": {"used_percent": 100, "reset_at": now + 20}},
+            "credits": {"has_credits": False},
+        }}],
+    })
+    state["accounts"][0] = decision["accounts"][0]
+    assert state["accounts"][0]["reset_at"] == now + 20
+    atomic(owner.path, state)
+    before = owner.path.read_bytes()
+    now += 3
+    assert route() == "antigravity"
+    now += 1
+    assert route() is None
+    assert owner.path.read_bytes() == before
+
     state.update(action="ready", accounts=[
         {"slot": "slot-a", "availability": "available", "observed_at": now},
         state["accounts"][1],

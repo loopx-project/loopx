@@ -13,6 +13,7 @@ export type Account = {
   availability: Availability;
   observed_at: number;
   reset_at: number | null;
+  first_reset_at?: number;
   primary_used: number | null;
   secondary_used: number | null;
   credits_available: boolean | null;
@@ -22,6 +23,15 @@ export type ApiRole = "disabled" | "fallback" | "primary";
 export type Policy = { enabled: boolean; slots: string[]; cooldown_seconds: number;
   restart_clients?: boolean; force_quit_clients?: boolean; api_fallback?: boolean;
   steward_api_role?: ApiRole; managed_subscription_failover?: boolean };
+
+// Recovery may need both windows to reset. The first reset already
+// invalidates a cached block. Older dual-window rows lack that evidence.
+function exhaustionDeadline(a: Account): number {
+  if (a.availability !== "exhausted" || !number(a.reset_at)) return 0;
+  if (a.primary_used !== 100 || a.secondary_used !== 100) return a.reset_at;
+  const first = a.first_reset_at;
+  return number(first) && first <= a.reset_at ? first : 0;
+}
 
 function remainingFirst(allowed: string[], active: string, accounts: Account[]) {
   const index = allowed.indexOf(active);
@@ -65,8 +75,7 @@ export function conversationSubscriptions({native, now, preferred}: {
       && !(native.action === "quota_unknown" && active?.availability === "unknown")) return {slots: []};
   const available = fresh.filter(a => a.availability === "available").map(a => a.slot);
   const fallback = preferred && native.policy.managed_subscription_failover === true
-    && fresh.some(a => a.slot === preferred && a.availability === "exhausted"
-      && number(a.reset_at) && a.reset_at > now)
+    && fresh.some(a => a.slot === preferred && exhaustionDeadline(a) > now)
     ? remainingFirst(fresh.map(a => a.slot), preferred, fresh) : undefined;
   return fallback ? {slots: available, fallback} : {slots: available};
 }
@@ -118,10 +127,14 @@ export function stewardRoute(input: {
   const native = input.native;
   const role = apiRole(native.policy, "steward");
   const codexApiPrimary = modelRoute({consumer: "steward", native, api_ready: input.api_ready === true}).api && role === "primary";
-  const current = Array.isArray(native.accounts)
-    ? native.accounts.find((a: any) => a.slot === native.active_slot) : null;
-  const fresh = current && Number.isFinite(current.observed_at)
-    && current.observed_at <= input.now && input.now - current.observed_at <= 120;
+  const observation = (slot: unknown): Account | undefined => {
+    if (typeof slot !== "string" || !slot || !Array.isArray(native.accounts)) return undefined;
+    const rows = native.accounts.filter((a: Account) => a?.slot === slot);
+    const row = rows[0];
+    return rows.length === 1 && number(row.observed_at) && row.observed_at <= input.now ? row : undefined;
+  };
+  const current = observation(native.active_slot);
+  const fresh = current && input.now - current.observed_at <= 120;
   // API connection/model-list checks do not prove generation allowance. An
   // already active, explicitly authorized API route remains the native owner's
   // selection; its pre-output key failover retains that owner's own guards.
@@ -148,16 +161,14 @@ export function stewardRoute(input: {
 
   if (codexUsable) return {endpoint: "codex", blocked_primary: input.blocked_primary ?? null};
   const slots: unknown[] = Array.isArray(native.policy?.slots) ? native.policy.slots : [];
-  const accountsBySlot = new Map(
-    Array.isArray(native.accounts) ? native.accounts.map((a: any) => [a?.slot, a]) : [],
-  );
   const allSlotsExhausted = slots.length > 0 && native.policy?.enabled === true
     && native.login_matches === true && native.recovery_required === false
     && slots.every(slot => {
-      const a = accountsBySlot.get(slot);
-      return a && (a.availability === "exhausted" || a.availability === "plan_ineligible")
-        && ((Number.isFinite(a.observed_at) && a.observed_at <= input.now && input.now - a.observed_at <= 120)
-            || (Number.isFinite(a.reset_at) && a.reset_at > input.now));
+      const a = observation(slot);
+      // A measured block lasts only until its reset. A plan downgrade
+      // instead requires a recent plan observation, regardless of resets.
+      if (a?.availability === "exhausted") return exhaustionDeadline(a) > input.now;
+      return a?.availability === "plan_ineligible" && input.now - a.observed_at <= 120;
     });
   const apiFallback = role === "fallback" || native.policy?.api_fallback === true;
   if (!allSlotsExhausted || (apiFallback && input.api_ready === true)) return no;
@@ -243,10 +254,12 @@ export function account(observation: Observation, now: number): Account {
   if (values.some(v => v.used === null || (v.used === 100 && (v.reset === null || v.reset <= now)))) return result;
   const blocked = values.filter(v => v.used === 100);
   if (blocked.length) {
-    result.reset_at = Math.max(...blocked.map(v => v.reset!));
-        //  This observer never buys credits or invokes a paid reset.
+    const resets = blocked.map(v => v.reset!);
+    result.reset_at = Math.max(...resets);
+    // This observer never buys credits or invokes a paid reset.
     result.availability = result.credits_available === true ? "available"
       : result.credits_available === false ? "exhausted" : "unknown";
+    if (result.availability === "exhausted" && resets.length > 1) result.first_reset_at = Math.min(...resets);
   } else if (values.length && limits.allowed !== false && limits.limit_reached !== true) {
     result.availability = "available";
   }
@@ -267,11 +280,16 @@ export function decide(input: {
         ? a.slot === input.active || input.policy.slots.includes(a.slot)
         : a.slot === input.active || a.slot === target)
       : [];
+    // The host rechecks this exclusive deadline before changing the login.
+    const deadlines = proofAccounts.map(a => {
+      const expiry = a.observed_at + 120;
+      return a.availability === "exhausted" ? Math.min(expiry, exhaustionDeadline(a)) : expiry;
+    });
     return { action, target, retry_at, accounts,
       restart_clients: action === "switch" && input.policy.restart_clients === true,
       force_quit_clients: action === "switch" && input.policy.restart_clients === true
         && input.policy.force_quit_clients === true,
-      valid_until: proofAccounts.length ? Math.min(...proofAccounts.map(a => a.observed_at + 120)) : null };
+      valid_until: deadlines.length ? Math.min(...deadlines) : null };
   };
   if (input.recovery_required) return output("recovery_required");
   if (!input.login_matches || !input.active) return output("selection_changed");

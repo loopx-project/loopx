@@ -669,6 +669,23 @@ responses retain their existing plan sources. Review and other product
 buckets cannot establish Codex availability.
 Missing/invalid/future-dated or older-than-two-minute samples stay unknown. A
 past reset invalidates an old exhausted sample; it does not grant new allowance.
+An automatic handoff expires at the earlier of its observation deadline
+and the first reset that invalidates a required exhaustion reading. The
+steward can retain a measured block until its reset, even across observer
+intervals. At reset it waits for new evidence. A plan restriction requires
+a current plan observation and cannot be extended by a quota reset time.
+When both windows are exhausted, `reset_at` keeps the later recovery time.
+The earlier `first_reset_at` ends the evidence for handoff, steward fallback
+and borrowing by a saved conversation. A stored dual-exhaustion row without
+that earlier time needs a new observation before it can justify fallback.
+
+自动切换的依据在观测时限到达或任一必要的耗尽记录失效时过期，以较早者为准。
+管家可在两次观测之间沿用尚未重置的耗尽记录。重置后须重新观测，套餐限制也须
+有近期的套餐记录，不能用额度重置时间延长有效期。
+两个窗口都耗尽时，`reset_at` 保留较晚的恢复时间。较早的 `first_reset_at`
+决定自动切换、管家回退和已保存会话借用其他订阅的依据何时失效。旧记录若
+显示双窗口都耗尽却缺少首次重置时间，须重新观测才能据此回退。
+
 100% subscription use with positive credits stays available; absent credit facts
 remain unknown. Login errors, generic 429, query failure and measured exhaustion
 are distinct. The observer never buys credits or uses reset coupons.

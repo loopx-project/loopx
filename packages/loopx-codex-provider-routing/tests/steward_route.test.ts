@@ -88,3 +88,25 @@ test("codex primary fails over to antigravity only when all codex slots are exha
     },
   }).endpoint, "codex");
 });
+
+test("only a still-blocked Codex pool can redirect the steward", () => {
+  const fallback_capacity = {...capacity, quota_exhausted: false, normal_completion: true, remaining_fraction: 0.8};
+  const spent = {slot: "subscription-b", observed_at: now - 10, availability: "exhausted", reset_at: now + 1};
+  const route = (...accounts: object[]) => stewardRoute({
+    ...input, primary: "codex", current: "codex", primary_capacity: null, fallback_capacity,
+    native: {...input.native, action: "all_unavailable", active_slot: spent.slot, accounts},
+  }).endpoint;
+  assert.equal(route(spent), "antigravity");
+  for (const reset_at of [now, now - 1, null, undefined, "later", Infinity]) {
+    assert.equal(route({...spent, reset_at}), null, String(reset_at));
+  }
+  for (const observed_at of [now + 1, undefined, NaN]) {
+    assert.equal(route({...spent, observed_at}), null, String(observed_at));
+  }
+  const free = {...spent, availability: "plan_ineligible", reset_at: null};
+  assert.equal(route({...free, observed_at: now - 120}), "antigravity");
+  assert.equal(route({...free, observed_at: now - 121, reset_at: now + 60}), null);
+  const available = {...spent, availability: "available", reset_at: null};
+  assert.equal(route(available, spent), null);
+  assert.equal(route(spent, available), null);
+});

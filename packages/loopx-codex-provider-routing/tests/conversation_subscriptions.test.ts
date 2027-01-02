@@ -79,3 +79,20 @@ test("desktop contention does not suspend verified saved conversations", () => {
     assert.deepEqual(route(), {slots: []});
   }
 });
+
+test("a saved conversation cannot borrow on a partially reset or ambiguous two-window block", () => {
+  const preferred = "primary";
+  const spent = {...account(preferred), observed_at: now, availability: "exhausted",
+    primary_used: 100, secondary_used: 100, reset_at: now + 20};
+  const route = (time: number, row: object) => conversationSubscriptions({now: time, preferred, native: {
+    ...native, policy: {...native.policy, managed_subscription_failover: true},
+    accounts: [row, {...account("shared"), observed_at: now, primary_used: 10}],
+  }});
+  const measured = {...spent, first_reset_at: now + 4};
+  assert.equal(route(now + 3, measured).fallback, "shared");
+  assert.deepEqual(route(now + 4, measured), {slots: ["shared"]});
+  assert.equal(route(now, spent).fallback, undefined);
+  for (const first_reset_at of [null, "204", NaN, now + 21]) {
+    assert.equal(route(now, {...spent, first_reset_at}).fallback, undefined);
+  }
+});

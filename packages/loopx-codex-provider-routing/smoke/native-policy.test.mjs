@@ -196,3 +196,46 @@ test("downgraded free plans are plan_ineligible and never trap rotation or outra
   assert.equal(decide(input({ policy: trimmedPolicy, active: "c",
     observations: [sample("c", 0, { plan_type: "pro" }), paidExhausted, paidNearFull] })).target, "d");
 });
+
+test("automatic handoff evidence expires at the first relevant quota reset", () => {
+  const spent = (slot, reset_at) => sample(slot, 100, {
+    rate_limit: {primary_window: {used_percent: 100, reset_at}},
+  });
+  const result = decide(input({observations: [spent("a", now + 8), sample("b")]}));
+  assert.equal(result.target, "b");
+  assert.equal(result.valid_until, now + 8);
+  // A reset on an unrelated slot does not invalidate this pair's proof.
+  assert.equal(decide(input({observations: [spent("a", now + 8), sample("b"), spent("c", now + 1)]})).valid_until,
+    now + 8);
+  const api = {slot: "openai-api", ready: true};
+  const policy = {...input({}).policy, api_fallback: true};
+  const observations = [spent("a", now + 20), spent("b", now + 4), spent("c", now + 10)];
+  const fallback = decide(input({policy, api, observations}));
+  assert.equal(fallback.target, api.slot);
+  assert.equal(fallback.valid_until, now + 4);
+  assert.equal(decide(input({policy, api, observations, now: now + 4})).target, null);
+});
+
+test("the first exhausted window invalidates a handoff even when recovery must wait longer", () => {
+  const api = {slot: "openai-api", ready: true};
+  const policy = {...input({}).policy, slots: ["a", "b"], api_fallback: true};
+  for (const earlyUsed of [100, 35]) {
+    const early = {used_percent: earlyUsed, reset_at: now + 4};
+    const late = {used_percent: 100, reset_at: now + 20};
+    for (const [primary_window, secondary_window] of [[early, late], [late, early]]) {
+      const spent = sample("a", 100, {rate_limit: {primary_window, secondary_window}});
+      const waiting = decide(input({observations: [spent]}));
+      assert.equal(waiting.accounts[0].reset_at, now + 20);
+      assert.equal(waiting.retry_at, now + 20);
+      for (const [peer, target] of [[sample("b"), "b"], [sample("b", 100), api.slot]]) {
+        const at = time => decide(input({policy, api, observations: [spent, peer], now: time}));
+        const deadline = earlyUsed === 100 ? now + 4 : now + 20;
+        assert.equal(at(now).target, target);
+        assert.equal(at(now).valid_until, deadline);
+        assert.equal(at(deadline - 1).target, target);
+        assert.equal(at(deadline).target, null);
+        assert.equal(at(deadline + 1).target, null);
+      }
+    }
+  }
+});
