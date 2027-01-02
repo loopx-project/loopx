@@ -681,10 +681,12 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     )
     expected = _source()
     monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
-    selection_fp = runner.shard_selection_fingerprint(
-        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
+    inputs = runner._shard_selection_inputs(
+        repo_root=tmp_path,
+        split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
         python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
     )
+    selection_fp = "sha256:" + digest({**inputs, "shards": 12})
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
         "exit_code": 0, "group": 1, "groups": 12, "operator_state_used": False,
@@ -1311,6 +1313,94 @@ def test_release_rejects_unfrozen_selection_before_reuse(
     assert not receipt.exists()
 
 
+def test_release_resume_tracks_ignored_workbench_build(tmp_path: Path) -> None:
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_build.py": """from pathlib import Path
+import pytest
+
+adapter = Path(__file__).parents[1] / "apps/workbench/packages/daemon/dist/adapters/oar.js"
+temporary = Path(__file__).parents[2] / "temporary-build"
+dist = adapter.parents[1]
+transient = temporary.exists()
+if transient:
+    temporary.rename(dist)
+
+def test_always():
+    pass
+
+@pytest.mark.skipif(not adapter.exists(), reason="Build the daemon first")
+def test_adapter():
+    pending = Path(__file__).parents[2] / "pending.js"
+    if pending.exists():
+        pending.replace(adapter)
+    assert adapter.read_bytes() == b"good"
+    restored = pending.with_name("restored.js")
+    if restored.exists():
+        restored.replace(adapter)
+    if transient:
+        dist.rename(temporary.with_name("retired-build"))
+""",
+    })
+    (repo / ".git/info/exclude").write_text("dist/\nnode_modules/\n")
+    adapter = repo / "apps/workbench/packages/daemon/dist/adapters/oar.js"
+    out = tmp_path / "results"
+
+    def run(passed: int, skipped: int, *, resumed: bool = False, failed: int = 0) -> None:
+        assert main([
+            "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+            "--no-pytest-split", "--no-keep-failed-namespaces",
+        ]) == failed
+        receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+        assert receipt["summary"] == dict(passed_count=passed, skipped_count=skipped, failed_count=failed)
+        shard, = json.loads((out / "pytest-shards-process-summary.json").read_bytes())["shards"]
+        assert shard["resumed"] is resumed
+
+    # An ignored build can exist only during collection and execution.
+    # Replaying that pass would hide the skip on an unbuilt checkout.
+    dist = adapter.parents[1]
+    dist.parent.mkdir(parents=True)
+    os.utime(dist.parent, (1, 1))  # Also distinguish the change on coarse clocks.
+    temporary = tmp_path / "temporary-build"
+    (temporary / "adapters").mkdir(parents=True)
+    (temporary / "adapters/oar.js").write_bytes(b"good")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert not dist.exists() and not (out / "receipt-pytest.json").exists()
+    run(1, 1)
+    adapter.parent.mkdir(parents=True)
+    adapter.write_bytes(b"good")
+    run(2, 0)
+    unrelated = repo / "node_modules/unrelated"
+    unrelated.mkdir(parents=True)
+    (unrelated / "note").write_bytes(b"unrelated")
+    run(2, 0, resumed=True)
+    adapter.unlink()
+    run(1, 1)
+    adapter.write_bytes(b"good")
+    run(2, 0)
+    # A concurrent rebuild fixes the adapter during pytest. The rejected
+    # attempt must not certify the broken build when it is restored.
+    adapter.write_bytes(b"oops")
+    (tmp_path / "pending.js").write_bytes(b"good")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert not (out / "receipt-pytest.json").exists()
+    assert adapter.read_bytes() == b"good"
+    adapter.write_bytes(b"oops")
+    run(1, 0, failed=1)
+
+    # The old bytes can also return before the final fingerprint is taken.
+    (tmp_path / "pending.js").write_bytes(b"good")
+    (tmp_path / "restored.js").write_bytes(b"oops")
+    with pytest.raises(RuntimeError, match="changed during qualification"):
+        run(2, 0)
+    assert adapter.read_bytes() == b"oops"
+    assert not (out / "receipt-pytest.json").exists()
+    run(1, 0, failed=1)
+
+
 def test_release_resume_requires_the_same_python_and_tool_order(tmp_path: Path) -> None:
     import shutil
 
@@ -1536,7 +1626,10 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 def test_release_resume_preserves_partition_when_throttling_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import patch
+
     from scripts import qualify_release_commit as runner
+    from scripts import qualify_release_verify_tree as verify_tree
 
     monkeypatch.setattr(runner, "default_pytest_parallelism", lambda: 4)
     repo = _clean_release_repo(tmp_path, {
@@ -1562,6 +1655,13 @@ def test_release_resume_preserves_partition_when_throttling_workers(
     first.write_text("{")
     assert run("--max-workers", "1") == [False, True]
     assert run() == [True, True]
+    # An explicit single group leaves the older second group in place.
+    # When the first selection is stale, compare both layouts against one
+    # observation and check the toolchain again after the workers finish.
+    assert run("--shards", "1", "--pytest-arg=-v") == [False]
+    with patch.object(verify_tree, "release_toolchain", wraps=verify_tree.release_toolchain) as scans:
+        assert run("--max-workers", "1") == [False, True]
+        assert scans.call_count == 2
     assert run("--shards", "1") == [False]
     assert run("--max-workers", "2", "--no-resume") == [False, False]
     _git(repo, "commit", "--allow-empty", "-m", "freeze again")

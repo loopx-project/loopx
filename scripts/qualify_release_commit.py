@@ -470,36 +470,70 @@ def _split_inputs(
     return "least_duration", durations_path.read_bytes()
 
 
-def shard_selection_fingerprint(
+def _workbench_pytest_inputs(repo_root: Path) -> str:
+    """Include ignored build outputs and prerequisites used by Workbench CLI tests."""
+    from loopx.cli_commands.workbench_build import digest
+
+    app = repo_root / "apps/workbench"
+    oar = repo_root / "node_modules/@botiverse/oar"
+    inputs = (
+        app / "packages/daemon/dist",
+        app / "packages/web/dist",
+        app / "node_modules/.bin/tsc",
+        oar / "package.json",
+        oar / "dist",
+    )
+    # A clean Git tree can have no build, a daemon-only build, or a full build.
+    # npm launchers can be links. Bind their contents as well as availability.
+    present = []
+    missing = {}
+    for path in inputs:
+        if path.exists():
+            present.append(path.resolve(strict=True))
+            continue
+        # A build can appear during pytest and disappear before verification
+        # or restart. Track the directory entry without hashing its siblings.
+        try:
+            parent = path.parent.stat()
+        except FileNotFoundError:
+            continue
+        missing[path.relative_to(repo_root).as_posix()] = (
+            parent.st_dev, parent.st_ino, parent.st_mtime_ns, parent.st_ctime_ns,
+        )
+    return _canonical_sha256({
+        "present": digest(repo_root, present, include_file_identity=True),
+        "missing": missing,
+    })
+
+
+def _shard_selection_inputs(
     *,
+    repo_root: Path,
     python_bin: Path,
     tool_path: str,
-    shards: int,
     split_algorithm: str | None,
     seed: bytes | None,
     extra_pytest_args: Sequence[str],
-) -> str:
-    """Bind resume to the worker command, search path and frozen partition inputs."""
+) -> dict[str, Any]:
+    """Observe worker inputs shared by every candidate partition count."""
     from scripts.qualify_release_verify_tree import release_toolchain
 
-    return _canonical_sha256(
-        {
-            # Keep the launch path: different virtualenvs can symlink the same interpreter.
-            "python": str(python_bin),
-            "toolchain": release_toolchain(tool_path, [
-                Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
-            ]),
-            "path": tool_path,
-            "shards": shards,
-            "split_algorithm": split_algorithm,
-            "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
-            "extra_pytest_args": list(extra_pytest_args),
-            # Invalidate shards run before the current isolation rules.
-            "collection_hook": "pytest_itemcollected",
-            "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
-            "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
-        }
-    )
+    return {
+        # Keep the launch path: different virtualenvs can symlink the same interpreter.
+        "python": str(python_bin),
+        "workbench": _workbench_pytest_inputs(repo_root),
+        "toolchain": release_toolchain(tool_path, [
+            Path(__file__), REPO_ROOT / "scripts/ci/release_pytest.py",
+        ]),
+        "path": tool_path,
+        "split_algorithm": split_algorithm,
+        "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
+        "extra_pytest_args": list(extra_pytest_args),
+        # Invalidate shards run before the current isolation rules.
+        "collection_hook": "pytest_itemcollected",
+        "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
+        "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
+    }
 
 
 class _JUnitReport(NamedTuple):
@@ -1301,21 +1335,25 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
 
-    def fingerprint(groups: int) -> str:
-        return shard_selection_fingerprint(
+    def selection_inputs() -> dict[str, Any]:
+        return _shard_selection_inputs(
+            repo_root=repo_root,
             python_bin=python_bin,
             tool_path=tool_path,
-            shards=groups,
             split_algorithm=split_algorithm,
             seed=seed,
             extra_pytest_args=args.pytest_arg,
         )
 
+    # Compare every cached layout against the same observation. Only the
+    # shard count varies. Recheck all inputs after workers finish.
+    inputs = selection_inputs()
+
+    def fingerprint(groups: int) -> str:
+        return _canonical_sha256({**inputs, "shards": groups})
+
     # A different venv can symlink this executable and load different packages.
     resume_shards = args.resume and python_bin == Path(sys.executable)
-    # Share toolchain scans for equal layouts only during selection. After
-    # the wave, fingerprint the chosen layout again to detect tool changes.
-    layouts: dict[int, str] = {}
     if resume_shards and args.shards is None:
         # A previous wave may have stopped before publishing its aggregate.
         # Use a matching worker only to size the grid. _run_shard still checks
@@ -1334,18 +1372,32 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 or type(row.get("exit_code")) is not int or row["exit_code"] != 0
             ):
                 continue
-            if previous not in layouts:
-                layouts[previous] = fingerprint(previous)
-            if row.get("selection_fingerprint") == layouts[previous]:
+            if row.get("selection_fingerprint") == fingerprint(previous):
                 shards, workers = previous, min(previous, workers)
                 break
-    selection_fp = layouts.get(shards) or fingerprint(shards)
+    selection_fp = fingerprint(shards)
     ancestors = _ancestor_shards(
         output_dir=output_dir, repo_root=repo_root, source=source, shards=shards,
         selection_fingerprint=selection_fp, python_bin=python_bin, tool_path=tool_path,
         runtime_stopper=stopper,
     ) if resume_shards else {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+
+    def verify_wave() -> None:
+        try:
+            if _require_clean_source(repo_root) != source:
+                raise RuntimeError("candidate source changed during qualification")
+            if selection_inputs() != inputs:
+                raise RuntimeError("release inputs changed during qualification")
+        except BaseException:
+            # A worker can have published a passing report for transient inputs.
+            # Keep diagnostics but revoke reuse before releasing the output lock.
+            for group in range(1, shards + 1):
+                (output_dir / f"pytest-shard-{group}-process-summary.json").unlink(missing_ok=True)
+            raise
+
+    with ExitStack() as checks, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        # Drain the pool first, including when one of the workers raised.
+        checks.callback(verify_wave)
         futures = {
             pool.submit(
                 _run_shard,
@@ -1373,12 +1425,6 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             if measured is not None:
                 measurements[receipt["group"]] = (receipt["resumed"], measured)
 
-    final_source = _require_clean_source(repo_root)
-    if final_source != source:
-        raise RuntimeError("candidate source changed during qualification")
-
-    if fingerprint(shards) != selection_fp:
-        raise RuntimeError("release tools changed during qualification")
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(
