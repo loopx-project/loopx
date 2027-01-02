@@ -106,11 +106,22 @@ export function CoreSummary({ turns }: { turns: GoalTurns }) {
   const { snapshot, readFailed } = turns;
   if (!snapshot || snapshot.legacy || readFailed) return null;
   const last = snapshot.turns.at(-1);
-  const { budgetRatio, tokensUsed, tokenBudget, stopConditions } = snapshot.budget;
-  if (!last && budgetRatio == null && tokensUsed == null && !stopConditions?.length) return null;
+  const { budgetRatio, tokensUsed, tokenBudget, stopConditions, autoTurnCount } = snapshot.budget;
+  const turnNumbersExact = snapshot.coverage?.truncated !== true || snapshot.coverage?.turnNumbersExact === true;
+  const autoCountExact = snapshot.coverage?.truncated !== true || snapshot.coverage?.autoCountExact === true;
+  const exactAutoTotal = autoCountExact && typeof autoTurnCount === 'number' && Number.isSafeInteger(autoTurnCount) && autoTurnCount > 0
+    ? autoTurnCount : null;
+  const turnLabel = last
+    ? 'loopx turn · ' + (turnNumbersExact
+      ? t('loopx.home.turn', last.turnNumber)
+      : t('loopx.home.recentTurns', snapshot.turns.length))
+    : exactAutoTotal != null
+      ? 'loopx turn · ' + t('loopx.home.turn', exactAutoTotal)
+      : null;
+  if (!turnLabel && budgetRatio == null && tokensUsed == null && !stopConditions?.length) return null;
   return <details className="gs-core">
     <summary><IconRefresh size={16} />
-      <span>{[last && 'loopx turn · ' + t('loopx.home.turn', last.turnNumber),
+      <span>{[turnLabel,
         budgetRatio != null && t('loopx.home.remaining', Math.max(0, Math.round((1 - budgetRatio) * 100))),
         budgetRatio == null && tokensUsed != null && t('turns.usage', formatNumber(tokensUsed)),
       ].filter(Boolean).join(' · ') || 'loopx quota'}</span>
@@ -238,6 +249,13 @@ function LongHorizonPulse({ goalId, token, detail, turns, latestProgress, latest
   const writableCadenceThreads = cadenceThreads.filter(thread => isWritableCadenceThread(thread, goalId));
   const cadenceThreadId = cadenceContext.threadId
     ?? (writableCadenceThreads.length === 1 ? writableCadenceThreads[0].id : undefined);
+  const pulseTurnLabel = pulse.last
+    ? pulse.turnNumbersExact
+      ? t('loopx.home.turn', pulse.last.turnNumber)
+      : t('loopx.home.recentTurns', pulse.windowTurnCount)
+    : pulse.autoCountExact && pulse.autoCount > 0
+      ? t('loopx.home.turn', pulse.autoCount)
+      : null;
   return <details className="gs-pulse" data-testid="goal-long-horizon-pulse"
     data-pulse-state={pulse.autoRunning ? 'running' : pulse.dueCount > 0 ? 'due' : 'quiet'}>
     <summary aria-label={full || t('loopx.pulse.label')}>
@@ -252,8 +270,8 @@ function LongHorizonPulse({ goalId, token, detail, turns, latestProgress, latest
       <IconChevron size={14} />
     </summary>
     <div className="gs-pulse-body">
-      {(pulse.last || budgetLeft != null || (pulse.tokensUsed != null && budgetLeft == null)) && <div className="gs-pulse-budget">
-        {pulse.last && <span>{t('loopx.home.turn', pulse.last.turnNumber)}</span>}
+      {(pulseTurnLabel || budgetLeft != null || (pulse.tokensUsed != null && budgetLeft == null)) && <div className="gs-pulse-budget">
+        {pulseTurnLabel && <span>{pulseTurnLabel}</span>}
         {budgetLeft != null && <span>{t('loopx.home.remaining', budgetLeft)}</span>}
         {budgetLeft == null && pulse.tokensUsed != null && <span>{t('turns.usage', formatNumber(pulse.tokensUsed))}</span>}
       </div>}

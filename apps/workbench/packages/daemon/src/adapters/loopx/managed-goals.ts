@@ -6,7 +6,7 @@ import type { StewardDispatchService } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
 import { managedReceiver, type LoopxBinding, type LoopxBindings } from './binding.js';
 import { managedDirectoryPath } from './managed-sessions.js';
-import { mergeTurns, workbenchGate, workbenchTurn, actionGate, coreTurns, rows,
+import { mergeTurns, workbenchGate, workbenchTurn, actionGate, exactOmittedAutoTurns, projectCoreTurns, rows,
   type GoalInlineTurnsCoverage, type Row } from './inline-turns.js';
 import type { LoopxCli } from './status.js';
 
@@ -134,6 +134,8 @@ export class ManagedGoals {
     }).slice(0, this.maxSessions).map(({ session }) => session);
     const snapshots: Row[] = [];
     let receiptsTruncated = false;
+    let receiptMissing = false;
+    let outOfWindowRecovered = false;
     for (const session of sessions) {
       const page = async (query: URLSearchParams) => {
         query.set('turn_receipts', '1');
@@ -159,8 +161,10 @@ export class ManagedGoals {
         }
         for (const turn of [...missing].slice(0, this.maxTurns)) {
           const detail = await page(new URLSearchParams({ turn_id: turn, message_limit: '24' }));
+          const detailMessages = rows(detail.messages).filter(m => m.turn_id === turn);
+          if (detailMessages.length > 0) outOfWindowRecovered = true;
           snapshot.terminal_turns.push(...rows(detail.terminal_turns).filter(t => t.turn_id === turn));
-          snapshot.messages.unshift(...rows(detail.messages).filter(m => m.turn_id === turn));
+          snapshot.messages.unshift(...detailMessages);
         }
       }
       const completed = rows(snapshot.messages).filter(m => m.origin === 'native_loopx' && m.role === 'user'
@@ -176,6 +180,7 @@ export class ManagedGoals {
       });
       // Missing archived receipts reduce coverage. Keep the original question
       // for a live decision, but never synthesize an idle result from silence.
+      if (seen.size < selected.size) receiptMissing = true;
       if (seen.size < completed.length) {
         receiptsTruncated = true;
         const pending = new Set(proposals.filter(p => p.context?.session_id === session.session_id && actionGate(p, goalId))
@@ -184,9 +189,11 @@ export class ManagedGoals {
       }
       snapshots.push(snapshot);
     }
-    const auto = coreTurns(parent ? { ...goal, latest_runs: [] } : goal, attention, snapshots, proposals);
-    return { goal, attention, quotaRow, receiver, auto, sessionsInspected: sessions.length, sessionsTotal,
-      truncated: sessionsTotal > sessions.length || receiptsTruncated };
+    const projection = projectCoreTurns(parent ? { ...goal, latest_runs: [] } : goal, attention, snapshots, proposals);
+    const sessionsComplete = sessionsTotal <= sessions.length;
+    const omittedAutoTurns = exactOmittedAutoTurns(snapshots, projection, sessionsComplete);
+    return { goal, attention, quotaRow, receiver, auto: projection.turns, sessionsInspected: sessions.length, sessionsTotal,
+      truncated: !sessionsComplete || receiptsTruncated, omittedAutoTurns, receiptMissing, outOfWindowRecovered };
   }
 
   private async decideProposal(goalId: string, id: string, decision: 'approve' | 'defer',
@@ -223,7 +230,8 @@ export class ManagedGoals {
     opts: { parentThreadId: string | null; effectiveLimit: number }) {
     const parentId = opts.parentThreadId;
     const parent = parentId ? this.parent(goalId, parentId, manager) : undefined;
-    const { goal, attention, quotaRow, receiver, auto, sessionsInspected, sessionsTotal, truncated } = await this.inline(goalId, parent);
+    const { goal, attention, quotaRow, receiver, auto, sessionsInspected, sessionsTotal, truncated,
+      omittedAutoTurns, receiptMissing, outOfWindowRecovered } = await this.inline(goalId, parent);
     if (parentId && this.parent(goalId, parentId, manager) !== parent) throw invalid();
     const dispatch = this.dispatch;
     const only = parentId ? undefined : this.bindings.only(goalId);
@@ -237,14 +245,30 @@ export class ManagedGoals {
       permission: binding.permission,
       availablePermissions: binding.managedLaunch || binding.handoff ? [] : manager.availableGoalPermissions(threadId),
     } : undefined;
-    const merged = mergeTurns(goal, attention, quotaRow, auto, co);
+    const autoCountExact = !truncated || omittedAutoTurns !== null;
+    const earliestAutoMs = auto.reduce<number | null>((min, item) => {
+      const ms = Date.parse(item.startedAt);
+      return Number.isFinite(ms) && (min === null || ms < min) ? ms : min;
+    }, null);
+    const coAfterOmitted = co.length === 0
+      || (earliestAutoMs !== null && co.every(item => Number.isFinite(Date.parse(item.startedAt)) && Date.parse(item.startedAt) >= earliestAutoMs));
+    const turnNumbersExact = !truncated
+      || (omittedAutoTurns !== null && !receiptMissing && !outOfWindowRecovered
+        && (omittedAutoTurns === 0 || (sessionsInspected <= 1 && coAfterOmitted)));
+    const merged = mergeTurns(goal, attention, quotaRow, auto, co, {
+      autoTurnOffset: omittedAutoTurns ?? 0,
+      turnNumberOffset: turnNumbersExact && omittedAutoTurns !== null ? omittedAutoTurns : 0,
+    });
     // Keep pending decisions reachable without exceeding the requested window.
     const selected = new Set(merged.turns.filter(item => item.gate).slice(-opts.effectiveLimit));
     for (let i = merged.turns.length - 1; i >= 0 && selected.size < opts.effectiveLimit; i--) selected.add(merged.turns[i]);
     const turns = merged.turns.filter(item => selected.has(item));
     const turnTruncated = turns.length < merged.turns.length;
+    const finalTruncated = truncated || turnTruncated;
     const coverage: GoalInlineTurnsCoverage = { scope: opts.parentThreadId ? 'conversation' : 'goal', bounded: true,
-      sessionsInspected, sessionsTotal, turnsReturned: turns.length, truncated: truncated || turnTruncated };
+      sessionsInspected, sessionsTotal, turnsReturned: turns.length, truncated: finalTruncated,
+      ...(finalTruncated && autoCountExact ? { autoCountExact: true } : {}),
+      ...(finalTruncated && turnNumbersExact ? { turnNumbersExact: true } : {}) };
     return { ok: true, goalId, parentThreadId: parentId, permissions, ...merged, turns,
       coverage };
   }

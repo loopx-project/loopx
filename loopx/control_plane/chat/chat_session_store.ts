@@ -1768,6 +1768,34 @@ export async function sessionSnapshot(params: JsonObject): Promise<JsonObject> {
   for (const row of history.rows) {
     copySourceNumbersForTree(row, history.numbers, numbers);
   }
+  let snapshotNativeTurnTotal: number | null = null;
+  if (strictMessages || history.digestHex !== null) {
+    const nativeIds = new Set<string>();
+    for (const row of history.rows) {
+      if (
+        row.role === "user" &&
+        row.origin === "native_loopx" &&
+        (row.session_id === undefined || row.session_id === null || row.session_id === sessionId) &&
+        typeof row.turn_id === "string" &&
+        row.turn_id.trim()
+      ) {
+        nativeIds.add(row.turn_id);
+      }
+    }
+    const activeVal = activeParsed?.value;
+    if (
+      activeTurnId &&
+      !nativeIds.has(activeTurnId) &&
+      activeVal &&
+      activeVal.session_id === sessionId &&
+      activeVal.turn_id === activeTurnId &&
+      (activeVal.origin === "native_loopx" ||
+        (isRecord(activeVal.loopx_request) && activeVal.loopx_request.operation === "native_turn"))
+    ) {
+      nativeIds.add(activeTurnId);
+    }
+    snapshotNativeTurnTotal = nativeIds.size;
+  }
   const out: JsonObject = {
     ok: true,
     schema_version: CHAT_STORE_SCHEMA_VERSION,
@@ -1775,6 +1803,7 @@ export async function sessionSnapshot(params: JsonObject): Promise<JsonObject> {
     messages: history.rows,
     active_turn: pubActive,
     ...(history.digestHex !== null ? { journal_sha256: history.digestHex } : {}),
+    ...(snapshotNativeTurnTotal !== null ? { snapshot_native_turn_total: snapshotNativeTurnTotal } : {}),
   };
   return {
     ...out,
