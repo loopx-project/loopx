@@ -206,6 +206,34 @@ def test_failed_skipped_and_semantically_invalid_checks_do_not_qualify() -> None
     }
 
 
+@pytest.mark.parametrize(("failed", "skipped"), [(1, 0), (0, 1), (0, 0)])
+def test_failed_pytest_with_no_passes_retains_qualification_evidence(failed: int, skipped: int) -> None:
+    manifest = _manifest()
+    check = manifest["qualifications"]["pytest"]
+    check["status"] = "failed"
+    check["summary"] = {"passed_count": 0, "failed_count": failed, "skipped_count": skipped}
+    check["result_digest"] = "sha256:" + digest(check["summary"])
+
+    receipt = build_exact_release_commit_qualification(manifest, observed_source=_source())
+
+    assert receipt["ready_for_release"] is False
+    assert receipt["decision"] == "hold_failed_qualification"
+    assert receipt["qualification_failures"] == ["pytest_failed"]
+    assert receipt["qualifications"]["pytest"] == check
+
+
+@pytest.mark.parametrize(
+    ("status", "passed"), [("passed", 0), ("skipped", 0), ("failed", -1), ("failed", False)]
+)
+def test_invalid_pytest_pass_count_is_rejected(status: str, passed: int) -> None:
+    manifest = _manifest()
+    check = manifest["qualifications"]["pytest"]
+    check["status"] = status
+    check["summary"]["passed_count"] = passed
+    with pytest.raises(ValueError, match="pytest.passed_count"):
+        build_exact_release_commit_qualification(manifest, observed_source=_source())
+
+
 def test_manifest_rejects_unknown_or_noncompact_evidence() -> None:
     unknown = _manifest()
     unknown["qualifications"]["ad_hoc_smoke"] = _check("pytest")
