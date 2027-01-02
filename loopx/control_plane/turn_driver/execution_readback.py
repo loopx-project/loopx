@@ -172,6 +172,11 @@ def execution_payload(
             else {}
         ),
         **(
+            {"stop_writeback": dict(journal["stop_writeback"])}
+            if isinstance(journal.get("stop_writeback"), Mapping)
+            else {}
+        ),
+        **(
             {"post_settlement": journal["post_settlement"]}
             if isinstance(journal.get("post_settlement"), Mapping)
             else {}
