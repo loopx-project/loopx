@@ -308,6 +308,10 @@ function storedDecision(value: unknown, goal: string, agentId: string | null): S
 type RunWindowMembership = Partial<Record<SpendWindow, boolean>>;
 
 type VisibleRunUsageEntry = Partial<Record<SpendUnit, number>> & {
+  agent_id?: string;
+  // A separate owner claim can reject settlement, never attribute a legacy sample.
+  writeback_agent_id?: string;
+  owner_conflict?: boolean;
   windows?: RunWindowMembership;
 };
 
@@ -321,6 +325,9 @@ function visibleRunUsage(value: unknown): VisibleRunUsage {
     const runId = text(key, "run_id");
     const entry = requireJsonObject(raw, "visible run usage");
     const amounts: VisibleRunUsageEntry = {};
+    if (entry.owner_conflict != null) amounts.owner_conflict = requireBoolean(entry.owner_conflict, "owner_conflict");
+    if (entry.agent_id != null) amounts.agent_id = text(entry.agent_id, "run agent_id");
+    if (entry.writeback_agent_id != null) amounts.writeback_agent_id = text(entry.writeback_agent_id, "run writeback agent_id");
     if (entry.tokens != null) {
       amounts.tokens = nonNegativeSpend(entry.tokens, "tokens", "run token usage");
     }
@@ -339,6 +346,13 @@ function visibleRunUsage(value: unknown): VisibleRunUsage {
     out[runId] = amounts;
   }
   return out;
+}
+
+// Goal reservations cover the entire Goal. Older host rows carry only a run ID.
+function matchesRunOwner(r: Reservation, entry: VisibleRunUsageEntry | undefined): boolean {
+  return !entry?.owner_conflict
+    && (r.agent_id === null || entry?.agent_id === undefined || entry.agent_id === r.agent_id)
+    && (r.agent_id === null || entry?.writeback_agent_id === undefined || entry.writeback_agent_id === r.agent_id);
 }
 
 function measuredAmount(usage: VisibleRunUsage, runId: string | null,
@@ -361,6 +375,7 @@ function settlementCovered(r: Reservation, usage: VisibleRunUsage,
   observations: SpendObservations, rules: Rule[]): boolean {
   if (r.actual == null) return false;
   if (r.actual === 0) return true;
+  if (r.run_id !== null && !matchesRunOwner(r, usage[r.run_id])) return false;
   const measured = measuredAmount(usage, r.run_id, r.unit);
   if (measured === null || measured !== r.actual) return false;
   const windows = r.run_id === null ? {} : (usage[r.run_id].windows ?? {});
@@ -371,6 +386,8 @@ function settlementCovered(r: Reservation, usage: VisibleRunUsage,
   if (sameUnit.length === 0) return false;
   return sameUnit.every(rule => {
     if (windows[rule.window] === false) return true;
+    // A legacy run without an owner cannot replace a hold in an agent total.
+    if (rule.agent_id !== null && usage[r.run_id!]?.agent_id !== rule.agent_id) return false;
     // A rule this request did not measure is vouched for by the Goal
     // observation of the same unit: it sees every run in the Goal. A caller
     // that read before the row landed is fenced by settlement_revision, and
@@ -1183,6 +1200,9 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         const usage = visibleRunUsage(p.visible_run_usage);
         const settleObservations = observations(p.observations,
           applicableSpendRules(store.rules, s.agent_id));
+        if (!matchesRunOwner(reservation, usage[runId])) {
+          fail("settled run belongs to a different agent");
+        }
         const measured = measuredAmount(usage, runId, reservation.unit);
         if (measured !== null && measured !== actual) {
           fail("settled actual_amount does not match the run's measured usage");

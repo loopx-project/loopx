@@ -394,6 +394,68 @@ def test_each_rule_reads_its_own_scope_and_window(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(("owner", "bound_owner", "observed", "coverage", "reason"), [
+    ("agent-a", "agent-b", 0, "partial", "spend_measurement_incomplete"),
+    ("agent-b", "agent-a", 0, "partial", "spend_measurement_incomplete"),
+    ("agent-a", "agent-a", 60, "complete", "spend_ceiling_exceeded"),
+    ("agent-b", "agent-b", 0, "complete", "within_ceiling"),
+    ("agent-b", "agent-c", 0, "complete", "within_ceiling"),
+])
+def test_agent_admission_checks_both_owners_without_a_pending_reservation(
+    tmp_path: Path, owner: str, bound_owner: str, observed: int, coverage: str, reason: str,
+) -> None:
+    run = _run("measured", ago=timedelta(hours=1), agent_id=owner, usage=_usage(input_tokens=60))
+    run["settlement_identity"] = {"agent_id": bound_owner}
+    root = _runtime(tmp_path, [run])
+    _configure(tmp_path, root, [{"amount": 1000}, {"agent_id": "agent-a", "amount": 80}])
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 60, "coverage": "complete",
+    }
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--admit", "--request-id", "new-launch",
+        "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-new",
+    ])
+    assert rc == 0, payload
+    decision = payload["decision"]
+    assert decision["decision"] == ("admit" if reason == "within_ceiling" else "deny"), decision
+    assert decision["reason_code"] == reason
+    assert decision["coverage"] == coverage
+    assert decision["observed"] == observed
+    if decision["decision"] == "deny":
+        assert payload["outstanding_reserved"] == []
+
+
+@pytest.mark.parametrize(("stamp", "daily_coverage"), [
+    ("2026-06-14T11:59:59Z", "complete"),
+    ("2026-06-14T12:00:00Z", "partial"),
+    ("unknown", "partial"),
+])
+def test_conflicting_ownership_only_affects_windows_that_can_contain_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: str, daily_coverage: str,
+) -> None:
+    import loopx.control_plane.quota.spend_observation as spend_observation_module
+
+    now = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    monkeypatch.setattr(spend_observation_module, "now_utc", lambda: now)
+    conflict = _run("older", ago=timedelta(0), agent_id="agent-a",
+                    usage=_usage(input_tokens=60, cost_usd=0.6))
+    conflict["generated_at"] = stamp
+    conflict["settlement_identity"] = {"agent_id": "agent-b"}
+    known = _run("recent", ago=timedelta(hours=1), agent_id="agent-b",
+                 usage=_usage(input_tokens=5, cost_usd=0.1))
+    known["generated_at"] = (now - timedelta(hours=1)).isoformat()
+    root = _runtime(tmp_path, [conflict, known])
+    assert _observed_spend(root, GOAL_ID, "usd", "24h", agent_id="agent-b") == {
+        "unit": "usd", "observed": 0.1, "coverage": daily_coverage,
+    }
+    assert _observed_spend(root, GOAL_ID, "usd", "7d", agent_id="agent-b") == {
+        "unit": "usd", "observed": 0.1, "coverage": "partial",
+    }
+
+
 def test_preview_denies_on_the_goal_window_and_rewrites_nothing(tmp_path: Path) -> None:
     rows = [
         _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
@@ -764,9 +826,8 @@ def test_settled_run_outside_the_rule_window_releases_its_hold(tmp_path: Path) -
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
 
-def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
-    tmp_path: Path,
-) -> None:
+
+def _reserve_for_agent_a(tmp_path: Path) -> Path:
     rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=0))]
     root = _runtime(tmp_path, rows)
     _configure(tmp_path, root, [{"amount": 100}, {"agent_id": "agent-a", "amount": 80}])
@@ -779,7 +840,57 @@ def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
     ])
     assert rc == 0, admitted
     assert admitted["decision"]["decision"] == "admit", admitted["decision"]
+    return root
 
+
+@pytest.mark.parametrize(("row", "allowed"), [
+    ({"agent_id": "agent-b"}, False),
+    ({"agent_id": "agent-b", "usage": _usage()}, False),
+    ({"agent_id": "agent-b", "usage": {"input_tokens": -1}}, False),
+    ({"settlement_identity": {"agent_id": "agent-b"}}, False),
+    ({"agent_id": "agent-a", "settlement_identity": {"agent_id": "agent-b"}}, False),
+    ({"agent_id": "agent-a", "settlement_identity": {"agent_id": "agent-b"},
+      "usage": _usage(input_tokens=60)}, False),
+    ({"agent_id": "agent-a"}, True),
+    ({"agent_id": "agent-a", "usage": _usage()}, True),
+    (None, True),
+])
+def test_zero_settlement_checks_run_ownership_before_usage_arrives(
+    tmp_path: Path, row: dict | None, allowed: bool,
+) -> None:
+    root = _reserve_for_agent_a(tmp_path)
+    if row is not None:
+        index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+        with index.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({**_run("run-agent", ago=timedelta(0)), **row}) + "\n")
+    store = next(root.glob("goals/*/scheduler-state/*/*/*.json"))
+    before = store.read_bytes()
+    rc, result = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--settle", "--request-id", "req-agent", "--run-id", "run-agent",
+        "--actual-amount", "0", "--terminal-evidence", "host run captured",
+    ])
+    if allowed:
+        assert rc == 0, result
+        assert result["reservation"]["usage_visible"] is True
+    else:
+        assert rc == 1, result
+        assert "different agent" in result["error"]
+        assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize(("owner", "bound_owner", "release"), [
+    ("agent-a", None, True),
+    (None, "agent-a", True),
+    (None, None, False),  # No agent aggregate can account for this row.
+    ("agent-b", None, False),
+    (None, "agent-b", False),
+    ("agent-a", "agent-b", False),
+])
+def test_goal_read_respects_agent_ownership_of_settled_usage(
+    tmp_path: Path, owner: str | None, bound_owner: str | None, release: bool,
+) -> None:
+    root = _reserve_for_agent_a(tmp_path)
     rc, settled = _cli(tmp_path, root, [
         "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
         "--settle", "--request-id", "req-agent", "--run-id", "run-agent",
@@ -788,25 +899,64 @@ def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
     assert rc == 0, settled
     assert settled["reservation"]["usage_visible"] is False
 
-    # The row lands after settlement. The Goal read measures the same 60 and
-    # its observation covers every run, so it releases the agent's hold even
-    # though this request never measured the agent rule itself.
+    # A Goal read sees every agent's spend. Only the matching run may replace
+    # the hold, even when another agent reports the same run ID and amount.
     index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    row = _run("run-agent", ago=timedelta(0), agent_id=owner, usage=_usage(input_tokens=60))
+    if bound_owner:
+        row["settlement_identity"] = {"agent_id": bound_owner, "turn_instance_id": row.pop("run_id")}
     with index.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(_run(
-            "run-agent", ago=timedelta(0), agent_id="agent-a",
-            usage=_usage(input_tokens=60))) + "\n")
+        handle.write(json.dumps(row) + "\n")
 
     rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
     assert rc == 0, preview
-    assert preview["decision"]["headroom_before"] == 40
+    assert preview["decision"]["observed"] == 60
+    assert preview["decision"]["headroom_before"] == (40 if release else 0)
 
     rc, follow_up = _cli(tmp_path, root, [
         "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-goal",
-        "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+        "--launch-bound-amount", "5", "--launch-bound-unit", "tokens",
         "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
     ])
     assert rc == 0, follow_up
-    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
-    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-goal"]
+    held = [r["request_id"] for r in readback["outstanding_reserved"]]
+    assert follow_up["decision"]["decision"] == ("admit" if release else "deny")
+    assert held == (["req-goal"] if release else ["req-agent"])
+    if release:
+        rc, agent = _cli(tmp_path, root, [
+            "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a", "--preview",
+            "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+            "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-3",
+        ])
+        assert rc == 0, agent
+        assert agent["decision"]["decision"] == "deny"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_run_usage_cannot_mix_agent_amounts_and_windows(tmp_path: Path, reverse: bool) -> None:
+    from loopx.control_plane.quota.spend_observation import _visible_run_usage
+
+    rows = [
+        _run("same", ago=timedelta(hours=1), agent_id="agent-a", usage=_usage(input_tokens=20)),
+        _run("same", ago=timedelta(days=2), agent_id="agent-b", usage=_usage(input_tokens=30)),
+    ]
+    root = _runtime(tmp_path, rows[::-1] if reverse else rows)
+    assert _visible_run_usage(root, GOAL_ID, {"same": {"tokens"}}) == {
+        "same": {"owner_conflict": True},
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_owner_only_row_preserves_measurement_or_marks_conflict(tmp_path: Path, reverse: bool) -> None:
+    for owner, expected in [
+        ("agent-a", {"agent_id": "agent-a", "tokens": 20}),
+        ("agent-b", {"owner_conflict": True}),
+        (None, {"writeback_agent_id": "agent-a", "tokens": 20}),
+    ]:
+        rows = [
+            _run("r", ago=timedelta(hours=1), agent_id=owner, usage=_usage(input_tokens=20)),
+            _run("r", ago=timedelta(0), agent_id="agent-a"),
+        ]
+        root = _runtime(tmp_path / (owner or "legacy"), rows[::-1] if reverse else rows)
+        assert _visible_run_usage(root, GOAL_ID, {"r": {"tokens"}}) == {"r": expected}
