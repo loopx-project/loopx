@@ -11,11 +11,16 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from examples.fixture_support import remove_install_fixture  # noqa: E402
+from loopx.canary.runner import smoke_runtime_fixture  # noqa: E402
+
 GOAL_ID = "fresh-clone-quickstart-smoke-goal"
 
 
@@ -45,8 +50,7 @@ def run_loopx(
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="loopx-fresh-clone-smoke-") as tmp:
-        root = Path(tmp)
+    with smoke_runtime_fixture(remove_tree=remove_install_fixture) as root:
         clone = root / "loopx"
         run(
             ["git", "clone", "--quiet", "--depth", "1", "--no-local", str(REPO_ROOT), str(clone)],

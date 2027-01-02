@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import errno
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable
@@ -151,3 +155,67 @@ def install_minimal_goal_registry_environment(
     os.environ["LOOPX_REGISTRY"] = str(registry_path)
     os.environ["LOOPX_RUNTIME_ROOT"] = str(runtime_root)
     return registry_path, runtime_root
+
+
+def remove_install_fixture(root: Path) -> None:
+    """Delete disjoint release subtrees after the fixture's runtimes have stopped."""
+    from loopx.extensions.process_runtime import remove_owned_tree
+
+    if sys.platform != "darwin" or not shutil.rmtree.avoids_symlink_attacks:
+        remove_owned_tree(root)
+        return
+
+    with ExitStack() as directories:
+        # Open each component under its parent descriptor. A link in the fixture
+        # stays for the final rmtree, which removes the link itself.
+        def open_directory(parent: int | None, *parts: str | Path) -> int | None:
+            for part in parts:
+                try:
+                    parent = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent,
+                    )
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise
+                    return None
+                directories.callback(os.close, parent)
+            return parent
+
+        def directory_names(parent: int) -> list[str]:
+            with os.scandir(parent) as entries:
+                return [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+        # Partition at the two dependency trees. Queue siblings (including
+        # source and docs) alongside packages, never a parent and its child.
+        subtrees: list[tuple[int, str]] = []
+
+        def partition(parent: int, path: tuple[str, ...]) -> None:
+            for name in directory_names(parent):
+                child = path + (name,)
+                if child not in branches and not (path in locations and name.startswith("@")):
+                    subtrees.append((parent, name))
+                    continue
+                directory = open_directory(parent, name)
+                if directory is not None:
+                    partition(directory, child)
+
+        locations = (("apps", "workbench", "node_modules"), ("loopx", "control_plane", "oar", "node_modules"))
+        branches = {path[:i] for path in locations for i in range(1, len(path) + 1)}
+        releases = open_directory(None, root, "home", ".local", "share", "loopx", "releases")
+        if releases is not None:
+            for release in directory_names(releases):
+                directory = open_directory(releases, release)
+                if directory is not None:
+                    partition(directory, ())
+
+        # The quickstart also owns a fresh checkout beside the installed tree.
+        clone = open_directory(None, root, "loopx")
+        if clone is not None:
+            subtrees.extend((clone, name) for name in directory_names(clone))
+
+        if subtrees:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                removals = [pool.submit(shutil.rmtree, name, dir_fd=parent) for parent, name in subtrees]
+                for removal in removals:
+                    removal.result()
+    remove_owned_tree(root)
