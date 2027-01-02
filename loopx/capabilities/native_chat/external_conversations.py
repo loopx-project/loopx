@@ -451,11 +451,6 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             },
         }
 
-    def quota_backlog_pending(self, row: dict[str, Any], *,
-                              source_controls: Callable[[], list[dict[str, Any]]] | None = None) -> bool:
-        """Retain quota and declared unfinished work without admitting recovery."""
-        return self.quota_backlog_observer(source_controls=source_controls)([row])[0]
-
     def context_recovery_observer(self) -> Callable[..., bool]:
         """Reuse scan-local hints; reread each request, Turn and binding."""
         reads = _RecoveryDiscoveryReads(self)
