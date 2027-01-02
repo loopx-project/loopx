@@ -551,3 +551,26 @@ def test_overhead_unrounded_boundary_and_subset_exceeds_total(
         edge_ledger.summarize(control_plane_tool_calls=12, total_tool_calls=10)
     with pytest.raises(ValueError, match="control_plane_context_tokens cannot exceed total_context_tokens"):
         edge_ledger.summarize(control_plane_context_tokens=1000, total_context_tokens=500)
+
+
+@pytest.mark.parametrize(("active", "total"), [(28_880.95, 30_401), (0.950114, 1.00012)])
+@pytest.mark.parametrize(("offset_us", "expected"), [(-1, True), (0, False), (1, False)])
+def test_wall_limit_after_reopen(
+    tmp_path: Path, active: float, total: float, offset_us: int, expected: bool
+) -> None:
+    path = tmp_path / "clock.jsonl"
+    ledger = ActiveClockLedger.open(path)
+    ledger.append_interval("active_compute", 0, active)
+    ledger.append_interval("control_plane", active, total + offset_us / 1_000_000)
+
+    overhead = ActiveClockLedger.open(path).summarize(
+        control_plane_tool_calls=1,
+        total_tool_calls=100,
+        control_plane_context_tokens=1,
+        total_context_tokens=100,
+    )["control_plane_overhead"]
+    # Both baselines are exactly 5%. A microsecond changes the verdict before display rounding.
+    if offset_us == 0:
+        assert overhead["wall_seconds"]["ratio"] == 0.05
+    assert overhead["wall_seconds"]["within_limit"] is expected
+    assert overhead["all_dimensions_within_limit"] is expected
