@@ -9,6 +9,7 @@ import re
 import subprocess
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,6 @@ from ...file_lock import (
 )
 from .event_collector import (
     _executable_prefix,
-    load_lark_event_collector_config,
     route_supports_turn_start_sync,
 )
 from .event_collector_runtime import (
@@ -36,7 +36,7 @@ from .event_inbox import (
     _event_attention_kind,
     _event_from_file,
     _load_processed,
-    load_lark_event_inbox_config,
+    ingest_lark_event_inbox,
 )
 from .goal_channel_contracts import LarkTopicEventDecisionReason
 from .goal_topic_routing import decide_lark_topic_route_event
@@ -56,7 +56,7 @@ from .inbox_reactions import (
     record_lark_inbox_turn_start_reads,
 )
 from .private_json import write_private_json_atomic
-from .routed_inbox import ingest_routed_lark_event_inbox, lark_inbox_config_kind
+from .routed_inbox import _load_inbox_source
 
 CURSOR_SCHEMA_VERSION = "lark_turn_start_sync_cursor_v0"
 DISPATCH_CURSOR_SCHEMA_VERSION = "lark_turn_start_dispatch_cursor_v0"
@@ -64,6 +64,7 @@ SYNC_SCHEMA_VERSION = "lark_turn_start_inbox_sync_v0"
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 SOURCE_FINGERPRINT_PATTERN = re.compile(r"^sha256:([0-9a-f]{24})$")
 TURN_START_REACTION_ATTEMPT_LIMIT = 3
+TURN_START_FETCH_MAX_WORKERS = 6
 DIRECT_INBOX_TURN_START_POLICY = {
     "enabled": True,
     "initial_lookback_seconds": 15 * 60,
@@ -120,18 +121,14 @@ def _turn_start_config(
 ) -> dict[str, Any]:
     """Normalize a collector or one-click direct Inbox into one sync topology."""
 
-    kind = lark_inbox_config_kind(project=project, config_path=config_path)
+    kind, loaded = _load_inbox_source(project, config_path)
     if kind == "collector":
-        collector_config: Mapping[str, Any] = load_lark_event_collector_config(
-            project=project,
-            config_path=config_path,
-        )
-        return dict(collector_config)
+        return dict(loaded)
 
     root = Path(project).expanduser().resolve()
     path = Path(config_path).expanduser()
     path = (path if path.is_absolute() else root / path).resolve()
-    inbox = load_lark_event_inbox_config(project=root, config_path=path)
+    inbox = loaded
     if not inbox["enabled"]:
         return {
             "schema_version": "lark_turn_start_direct_inbox_v0",
@@ -509,6 +506,26 @@ def _bounded_reaction_message_ids(
     return selected, len(message_ids) - len(selected)
 
 
+def _invoke_provider_command(
+    *,
+    runner: Runner,
+    argv: list[str],
+) -> tuple[subprocess.CompletedProcess[str] | None, BaseException | None]:
+    try:
+        return (
+            runner(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            ),
+            None,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, exc
+
+
 def _read_provider_events(
     *,
     runner: Runner,
@@ -517,18 +534,16 @@ def _read_provider_events(
     chat_id: str,
     command_prefix: list[str],
     profile: str,
+    prefetched_provider: tuple[subprocess.CompletedProcess[str] | None, BaseException | None] | None = None,
+    profile_app_id_cache: dict[str, str | None] | None = None,
 ) -> tuple[dict[str, Any] | None, tuple[list[dict[str, Any]], bool, str | None, int, int]]:
     """Read and canonicalize one provider page behind a compact failure contract."""
 
-    try:
-        provider = runner(
-            argv,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
+    if prefetched_provider is not None:
+        provider, fetch_exc = prefetched_provider
+    else:
+        provider, fetch_exc = _invoke_provider_command(runner=runner, argv=argv)
+    if fetch_exc is not None or provider is None:
         return (
             {
                 "ok": False,
@@ -554,15 +569,19 @@ def _read_provider_events(
     try:
         payload = json.loads(provider.stdout)
         messages, has_more, next_page_token = _provider_page(payload)
-        profile_app_id = (
-            _profile_app_id(
-                runner=runner,
-                command_prefix=command_prefix,
-                profile=profile,
-            )
-            if any(_sender_identity(message)[0] == "app" for message in messages)
-            else None
-        )
+        if any(_sender_identity(message)[0] == "app" for message in messages):
+            if profile_app_id_cache is not None and profile in profile_app_id_cache:
+                profile_app_id = profile_app_id_cache[profile]
+            else:
+                profile_app_id = _profile_app_id(
+                    runner=runner,
+                    command_prefix=command_prefix,
+                    profile=profile,
+                )
+                if profile_app_id_cache is not None:
+                    profile_app_id_cache[profile] = profile_app_id
+        else:
+            profile_app_id = None
         events, skipped_count, invalid_count, self_message_skipped_count = (
             _canonical_events(
                 messages,
@@ -611,6 +630,8 @@ def _route_receipt(
     reaction_budget: _ReactionAttemptBudget,
     historical_context_only: bool,
     emit_received_reactions: bool,
+    prefetched_page: tuple[dict[str, Any], list[str], tuple[subprocess.CompletedProcess[str] | None, BaseException | None]] | None = None,
+    profile_app_id_cache: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     route_key = str(route["route_key"])
     cursor_path = _cursor_path(
@@ -646,6 +667,15 @@ def _route_receipt(
                 page_size=page_size,
             )
             command_prefix = _executable_prefix(lark_cli_executable)
+            matched_prefetch = (
+                prefetched_page[2]
+                if (
+                    prefetched_page is not None
+                    and prefetched_page[0] == state
+                    and prefetched_page[1] == argv
+                )
+                else None
+            )
             failure, provider_page = _read_provider_events(
                 runner=runner,
                 argv=argv,
@@ -653,6 +683,8 @@ def _route_receipt(
                 chat_id=str(route["chat_id"]),
                 command_prefix=command_prefix,
                 profile=str(config["profile"]),
+                prefetched_provider=matched_prefetch,
+                profile_app_id_cache=profile_app_id_cache,
             )
             if failure is not None:
                 return failure
@@ -672,9 +704,9 @@ def _route_receipt(
                 ).is_file()
             ]
             if events:
-                ingest = ingest_routed_lark_event_inbox(
+                ingest = ingest_lark_event_inbox(
                     project=config["project"],
-                    config_path=config["config_path"],
+                    config_path=route["event_inbox_config_ref"],
                     events=[
                         {
                             **event,
@@ -872,6 +904,71 @@ def _dispatch_failure(
     }
 
 
+def _prefetch_route_pages(
+    *,
+    config: Mapping[str, Any],
+    route_items: Sequence[tuple[Mapping[str, Any], str]],
+    observed_at: datetime,
+    initial_lookback_seconds: int,
+    overlap_seconds: int,
+    page_size: int,
+    lark_cli_executable: str,
+    runner: Runner,
+    max_workers: int,
+) -> dict[str, tuple[dict[str, Any], list[str], tuple[subprocess.CompletedProcess[str] | None, BaseException | None]]]:
+    """Read-only bounded concurrent provider history fetch before locked settlement."""
+
+    if max_workers <= 1 or len(route_items) <= 1:
+        return {}
+    project_root = Path(config["project"])
+    command_prefix = _executable_prefix(lark_cli_executable)
+    profile = str(config["profile"])
+    snapshots: list[tuple[str, dict[str, Any], list[str]]] = []
+    for route, source_fingerprint in route_items:
+        route_key = str(route["route_key"])
+        cursor_path = _cursor_path(
+            project_root,
+            route_key=route_key,
+            source_fingerprint=source_fingerprint,
+        )
+        try:
+            existing = _load_cursor(
+                cursor_path,
+                route_key=route_key,
+                source_fingerprint=source_fingerprint,
+            )
+            state, _ = _window_state(
+                existing,
+                route_key=route_key,
+                source_fingerprint=source_fingerprint,
+                now=observed_at,
+                initial_lookback_seconds=initial_lookback_seconds,
+                overlap_seconds=overlap_seconds,
+            )
+        except (OSError, TypeError, ValueError):
+            continue
+        argv = _provider_argv(
+            command_prefix=command_prefix,
+            profile=profile,
+            chat_id=str(route["chat_id"]),
+            state=state,
+            page_size=page_size,
+        )
+        snapshots.append((route_key, state, argv))
+    if len(snapshots) <= 1:
+        return {}
+    worker_count = min(len(snapshots), max_workers)
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [
+            (route_key, state, argv, pool.submit(_invoke_provider_command, runner=runner, argv=argv))
+            for route_key, state, argv in snapshots
+        ]
+        return {
+            route_key: (state, argv, future.result())
+            for route_key, state, argv, future in futures
+        }
+
+
 def _dispatch_route_receipts(
     *,
     config: Mapping[str, Any],
@@ -881,6 +978,7 @@ def _dispatch_route_receipts(
     runner: Runner,
     historical_context_only: bool,
     emit_received_reactions: bool,
+    max_fetch_workers: int | None = None,
 ) -> list[dict[str, Any]]:
     source_fingerprint = _dispatch_source_fingerprint(config)
     cursor_path = _dispatch_cursor_path(
@@ -910,17 +1008,41 @@ def _dispatch_route_receipts(
                 eligible_routes,
                 last_route_key=(cursor or {}).get("last_route_key"),
             )
+            route_items = [
+                (
+                    route,
+                    _route_source_fingerprint(
+                        config=config,
+                        route=route,
+                    ),
+                )
+                for route in routes
+            ]
+            effective_fetch_workers = (
+                max(1, int(max_fetch_workers))
+                if max_fetch_workers is not None
+                else (TURN_START_FETCH_MAX_WORKERS if runner is subprocess.run else 1)
+            )
+            prefetched = _prefetch_route_pages(
+                config=config,
+                route_items=route_items,
+                observed_at=observed_at,
+                initial_lookback_seconds=int(policy["initial_lookback_seconds"]),
+                overlap_seconds=int(policy["overlap_seconds"]),
+                page_size=int(policy["page_size"]),
+                lark_cli_executable=lark_cli_executable,
+                runner=runner,
+                max_workers=effective_fetch_workers,
+            )
             reaction_budget = _ReactionAttemptBudget(
                 TURN_START_REACTION_ATTEMPT_LIMIT
             )
+            profile_app_id_cache: dict[str, str | None] = {}
             receipts = [
                 _route_receipt(
                     config=config,
                     route=route,
-                    source_fingerprint=_route_source_fingerprint(
-                        config=config,
-                        route=route,
-                    ),
+                    source_fingerprint=route_fingerprint,
                     now=observed_at,
                     initial_lookback_seconds=int(policy["initial_lookback_seconds"]),
                     overlap_seconds=int(policy["overlap_seconds"]),
@@ -930,8 +1052,10 @@ def _dispatch_route_receipts(
                     reaction_budget=reaction_budget,
                     historical_context_only=historical_context_only,
                     emit_received_reactions=emit_received_reactions,
+                    prefetched_page=prefetched.get(str(route["route_key"])),
+                    profile_app_id_cache=profile_app_id_cache,
                 )
-                for route in routes
+                for route, route_fingerprint in route_items
             ]
             last_route_key = reaction_budget.last_consuming_route_key
             if not last_route_key:
@@ -979,6 +1103,7 @@ def sync_lark_turn_start_inbox(
     now: datetime | None = None,
     historical_context_only: bool = False,
     emit_received_reactions: bool = True,
+    max_fetch_workers: int | None = None,
 ) -> dict[str, Any]:
     """Sync one bounded page per configured route and return a content-free receipt."""
 
@@ -1011,6 +1136,7 @@ def sync_lark_turn_start_inbox(
         runner=runner,
         historical_context_only=historical_context_only,
         emit_received_reactions=emit_received_reactions,
+        max_fetch_workers=max_fetch_workers,
     )
     failures = [receipt for receipt in receipts if receipt["ok"] is not True]
     # A realtime collector may have persisted a message before this hook sees
