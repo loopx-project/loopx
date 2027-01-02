@@ -434,6 +434,8 @@ export function registerLeaseAcquisitionConformance(provider: string, factory: A
       const replay = await acquire(contender, command);
       assert.equal(replay.status, "failed");
       assert.equal(replay.reason_code, "idempotency_key_reuse");
+      assert.match(String(replay.reason), /Turn binding/);
+      assert.match(String(replay.reason), /reconcile/i);
       assert.equal(replay.lease, undefined);
       assert.deepEqual(replay.original_receipt, first.original_receipt);
       assert.deepEqual(await loaded(store), before);
