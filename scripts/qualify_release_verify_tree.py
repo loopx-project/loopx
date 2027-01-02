@@ -48,9 +48,11 @@ def release_toolchain(tool_path: str, files: list[Path]) -> str:
     """Fingerprint the actual interpreter, installed distributions and external release tools."""
     tools = [sys.executable, *(shutil.which(name, path=tool_path) for name in ("node", "git", "uv"))]
     inputs = [Path(t) for t in tools if t] + files
+    # Separate name and version lookups can parse two different METADATA revisions.
+    packages = (dist.metadata for dist in metadata.distributions())
     return release_payload_digest({
         "python": sys.version, "platform": sys.platform,
-        "packages": sorted((d.name, d.version) for d in metadata.distributions()),
+        "packages": sorted((pkg["Name"], pkg["Version"]) for pkg in packages),
         "files": [(str(f), _file_digest(f)) for f in inputs],
     })
 

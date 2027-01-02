@@ -309,6 +309,39 @@ if fault == "move":
                 assert (logs.stat().st_mode | log.stat().st_mode) & 0o077 == 0
 
 
+def test_release_toolchain_observes_name_and_version_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import metadata
+    from scripts.qualify_release_verify_tree import release_toolchain
+
+    info = tmp_path / "sample.dist-info"
+    info.mkdir()
+    record = info / "METADATA"
+    record.write_text("Name: first\nVersion: 1\n", encoding="utf-8")
+    package = metadata.Distribution.at(info)
+    monkeypatch.setattr(metadata, "distributions", lambda: [package])
+
+    def fingerprint() -> str:
+        return release_toolchain(str(tmp_path), [])
+
+    before = fingerprint()
+    read = package.read_text
+
+    def replace_after_read(filename: str) -> str | None:
+        text = read(filename)
+        record.write_text("Name: second\nVersion: 2\n", encoding="utf-8")
+        return text
+
+    with monkeypatch.context() as change:
+        change.setattr(package, "read_text", replace_after_read)
+        assert fingerprint() == before
+    after = fingerprint()
+    record.write_text("Name: first\nVersion: 2\n", encoding="utf-8")
+    # Every new check must still observe both fields, including version-only changes.
+    assert len({before, after, fingerprint()}) == 3
+
+
 def test_verify_tree_pack_command_restores_sigint_only_under_sig_ign(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -319,7 +352,7 @@ def test_verify_tree_pack_command_restores_sigint_only_under_sig_ign(
     runner = tmp_path / "run_verify_tree_pack.py"
     output = tmp_path / "evidence.json"
 
-    monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_DFL)
+    monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_DFL)
     plain = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
     assert plain == [
         sys.executable, str(runner), "--core-repo", str(core), "--pack", "loopx-core-deep",
@@ -327,7 +360,7 @@ def test_verify_tree_pack_command_restores_sigint_only_under_sig_ign(
     ]
 
     if os.name == "posix":
-        monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_IGN)
+        monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
         wrapped = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
         assert wrapped[:2] == [sys.executable, "-c"]
         assert "SIG_DFL" in wrapped[2]
