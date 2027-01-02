@@ -115,7 +115,9 @@ export function GoalDecisionPage({
   );
 
   const isGate = activeTodo ? isUserGateTask(activeTodo.taskClass) : false;
-  const [nativeChoice, setNativeChoice] = useState<CoreNativeChoice>(isGate ? 'approve' : 'complete');
+  const [nativeChoice, setNativeChoice] = useState<CoreNativeChoice | null>(
+    () => (hasOptions && isGate ? null : isGate ? 'approve' : 'complete'),
+  );
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,16 +139,19 @@ export function GoalDecisionPage({
     const prevId = prevActiveTodoIdRef.current;
     prevActiveTodoIdRef.current = nextId;
     if (prevId !== null && prevId !== nextId) {
-      setNativeChoice(isGate ? 'approve' : 'complete');
+      setNativeChoice(hasOptions && isGate ? null : isGate ? 'approve' : 'complete');
       return;
     }
     setNativeChoice(current => {
+      if (hasOptions && isGate) {
+        return current === 'approve' || current === 'reject' || current === 'cancel' ? current : null;
+      }
       const validForKind = isGate
         ? current === 'approve' || current === 'reject' || current === 'cancel'
         : current === 'complete' || current === 'defer';
       return validForKind ? current : (isGate ? 'approve' : 'complete');
     });
-  }, [activeTodo?.id, isGate]);
+  }, [activeTodo?.id, isGate, hasOptions]);
 
   const canWriteCore = writable && Boolean(activeTodo);
 
@@ -225,11 +230,24 @@ export function GoalDecisionPage({
       if (!selectedOption) return;
       if (canWriteCore && activeTodo) {
         const noteText = formatOptionChoiceNote(selectedOption, note);
+        if (isGate) {
+          if (nativeChoice !== 'approve' && nativeChoice !== 'reject' && nativeChoice !== 'cancel') return;
+          void submitCoreTodo(
+            activeTodo,
+            {
+              kind: 'resolve',
+              decision: nativeChoice,
+              noteText,
+              summary: `${nativeChoice} ${activeTodo.id} (${selectedOption.id})`,
+            },
+            t(`a2ui.decision.recorded.${nativeChoice}`),
+          );
+          return;
+        }
         void submitCoreTodo(
           activeTodo,
           {
-            kind: isGate ? 'resolve' : 'complete',
-            ...(isGate ? { decision: 'approve' as const } : {}),
+            kind: 'complete',
             noteText,
             summary: `Select ${selectedOption.id} for ${activeTodo.id}`,
           },
@@ -244,7 +262,7 @@ export function GoalDecisionPage({
       return;
     }
 
-    if (canWriteCore && activeTodo) {
+    if (canWriteCore && activeTodo && nativeChoice) {
       const trimmedNote = note.trim() || undefined;
       if (nativeChoice === 'approve' || nativeChoice === 'reject' || nativeChoice === 'cancel') {
         void submitCoreTodo(
@@ -284,14 +302,22 @@ export function GoalDecisionPage({
       { id: 'defer', label: t('loopx.tasks.action.defer'), summary: t('a2ui.decision.actionDeferHint') },
     ];
 
-  const primaryDisabled = busy || (hasOptions ? (!selectedOption || (!canWriteCore && !onDiscuss)) : !canWriteCore);
+  const gateChoiceReady = !isGate || nativeChoice === 'approve' || nativeChoice === 'reject' || nativeChoice === 'cancel';
+  const primaryDisabled = busy || (hasOptions
+    ? (!selectedOption || (canWriteCore ? !gateChoiceReady : !onDiscuss))
+    : (!canWriteCore || !nativeChoice));
+  const fallbackChoice: CoreNativeChoice = nativeChoice ?? (isGate ? 'approve' : 'complete');
   const primaryLabel = busy
     ? t('a2ui.action.working')
     : hasOptions
       ? canWriteCore
-        ? (selectedOption ? t('a2ui.decision.confirmOption', selectedOption.label) : t('a2ui.decision.chooseOne'))
+        ? (!selectedOption
+          ? t('a2ui.decision.chooseOne')
+          : isGate
+            ? (!gateChoiceReady ? t('a2ui.decision.actionLabel') : t(`a2ui.decision.confirm.${fallbackChoice}`))
+            : t('a2ui.decision.confirmOption', selectedOption.label))
         : (selectedOption ? t('a2ui.decision.sendOptionToChat', selectedOption.label) : t('a2ui.decision.chooseOne'))
-      : t(`a2ui.decision.confirm.${nativeChoice}`);
+      : t(`a2ui.decision.confirm.${fallbackChoice}`);
 
   return (
     <section className="gs-card gs-decision-page" data-testid="gs-decision-page" aria-label={item.title}>
@@ -417,7 +443,7 @@ export function GoalDecisionPage({
         </div>
       )}
 
-      {!hasOptions && activeTodo && writable && (
+      {activeTodo && writable && (!hasOptions || isGate) && (
         <div className="gs-decision-section">
           <p className="gs-label">{t('a2ui.decision.actionLabel')}</p>
           <div className="gs-solutions">

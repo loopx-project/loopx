@@ -2457,9 +2457,21 @@ test('InsightDeck decision opens in-place AUI GoalDecisionPage, resolves bound C
   const decisionPage = page.root.findByProps({ 'data-testid': 'gs-decision-page' });
   assert.ok(decisionPage);
 
-  // Option A (recommended) starts selected; switch to Option B and confirm -> writes Core gate.resolve!
+  // Option A (recommended) starts selected; switch to Option B. For a linked user_gate, option selection alone MUST NOT dispatch approve!
   const optB = page.root.findByProps({ 'data-testid': 'gs-decision-option-B' }).findByType('button');
   await act(async () => optB.props.onClick());
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, true);
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+    await settle();
+  });
+  assert.equal(mutationBodies.length, 0, 'option selection without explicit gate decision must send zero mutations');
+
+  // Explicitly choose native gate decision (approve) -> enables submit and writes Core gate.resolve!
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-native-approve' }).findByType('button').props.onClick();
+  });
+  assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, false);
   await act(async () => {
     page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
     await settle();
@@ -2877,5 +2889,147 @@ test('todoWritable=false and GoalDetails read-only/unbound entries hide Core tod
     assert.equal(wrapped.root.findAllByProps({ 'data-testid': 'gs-decision-native-approve' }).length, 0);
     assert.equal(wrapped.root.findAllByProps({ 'data-testid': 'gs-decision-submit' }).length, 0);
     await act(async () => wrapped.unmount());
+  }
+});
+
+test('GoalDecisionPage requires explicit approve/reject/cancel for option-bearing user_gates and preserves each chosen verdict through preview and apply', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  for (const [verdict, optionLabel] of [
+    ['reject', 'reject release'],
+    ['cancel', 'cancel release'],
+    ['approve', 'approve release'],
+  ] as const) {
+    const api = new Api('');
+    const layout = spec([
+      { id: 'root', type: 'Stack', children: ['deck'] },
+      {
+        id: 'deck',
+        type: 'InsightDeck',
+        title: '发布裁决',
+        items: [{
+          kind: 'decision',
+          title: '是否发布生产版本？',
+          actionLabel: '处理门禁',
+          todoId: 'todo_release_gate',
+          options: [
+            { id: 'A', label: 'hold baseline' },
+            { id: 'B', label: optionLabel },
+          ],
+        }],
+      },
+    ]);
+
+    let resolved = false;
+    testCtx.mock.method(api, 'listStitchLoops', async () => []);
+    testCtx.mock.method(api, 'getGoalDetail', async () => detail({
+      goalId: `g-gate-${verdict}`,
+      userTodos: {
+        open: resolved ? 0 : 1,
+        done: resolved ? 1 : 0,
+        total: 1,
+        complete: true,
+        items: [{ id: 'todo_release_gate', text: '生产发布门禁', status: resolved ? 'done' : 'open', role: 'user', priority: 'P0', taskClass: 'user_gate' }],
+      },
+    }));
+    testCtx.mock.method(api, 'getGoalSurface', async () => ({
+      ...stageEnvelope(`g-gate-${verdict}`, 'explore', layout),
+      revision: 1,
+      authoredBy: 'agent',
+    }));
+
+    const previews: Array<Record<string, unknown>> = [];
+    const applies: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/status.json')) {
+        return Response.json({
+          goal_filter: `g-gate-${verdict}`,
+          attention_queue: {
+            items: [{
+              goal_id: `g-gate-${verdict}`,
+              status: 'active_state_user_gate',
+              activation_state: 'active',
+              registered_agents: ['codex'],
+              user_todos: {
+                open_count: resolved ? 0 : 1,
+                done_count: resolved ? 1 : 0,
+                total_count: 1,
+                items: [{ todo_id: 'todo_release_gate', role: 'user', text: '生产发布门禁', status: resolved ? 'done' : 'open', task_class: 'user_gate' }],
+              },
+              agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/actions/preview')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        previews.push(body);
+        return Response.json({
+          ok: true,
+          proposal: {
+            proposal_id: `prop-${verdict}`,
+            status: 'previewed',
+            stale: false,
+            action_kind: body.action_kind,
+            normalized_parameters: body.normalized_parameters,
+          },
+        });
+      }
+      if (url.includes(`/api/actions/prop-${verdict}/apply`)) {
+        applies.push(url);
+        resolved = true;
+        return Response.json({
+          ok: true,
+          proposal: {
+            proposal_id: `prop-${verdict}`,
+            status: 'applied',
+            stale: false,
+            normalized_parameters: previews[0]?.normalized_parameters,
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const page = await render(React.createElement(GoalSurfaceRenderer, {
+      api, goalId: `g-gate-${verdict}`, token: 'tok', onClassic() {},
+    }));
+    await settle();
+    await act(async () => buttonSaying(page, '处理门禁').props.onClick());
+
+    // Selecting option B alone leaves all three native gate choices unselected and blocks submit.
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-option-B' }).findByType('button').props.onClick();
+    });
+    assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, true);
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+      await settle();
+    });
+    assert.equal(previews.length, 0);
+    assert.equal(applies.length, 0);
+
+    // Explicitly selecting approve / reject / cancel dispatches that exact gate decision with option B in note.
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': `gs-decision-native-${verdict}` }).findByType('button').props.onClick();
+    });
+    assert.equal(page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.disabled, false);
+    await act(async () => {
+      page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+      await settle();
+    });
+    assert.equal(previews.length, 1);
+    assert.equal(applies.length, 1);
+    assert.equal(previews[0]!.action_kind, 'gate.resolve');
+    const norm = previews[0]!.normalized_parameters as Record<string, unknown>;
+    assert.equal(norm.todo_id, 'todo_release_gate');
+    assert.equal(norm.decision, verdict);
+    assert.match(String(norm.note), new RegExp(`Selected option B: ${optionLabel}`));
+    await act(async () => page.unmount());
   }
 });
