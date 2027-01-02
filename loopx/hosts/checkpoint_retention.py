@@ -91,9 +91,11 @@ def _inventory(bank: Path) -> dict:
 
 def retention_policy_bytes(bank: Path, request_file: Path | None = None) -> bytes:
     """Read explicit/default bank configuration without creating preview state."""
+    from .hosts_regular_file_io import read_regular_bytes
+
     path = request_file or _physical(bank) / _STATE / "policy.json"
     if request_file is not None or path.exists() or path.is_symlink():
-        return _physical(path).read_bytes()
+        return read_regular_bytes(_physical(path))
     return b"null"  # The typed artifact owner supplies the default.
 
 
@@ -147,9 +149,11 @@ def _purge(trash: Path) -> None:
 
 
 def _recover_trash(bank: Path, state: Path) -> list[dict]:
+    from .hosts_regular_file_io import read_regular_json
+
     recovered = []
     for path in sorted((state / "receipts").glob("*.json")):
-        record = json.loads(_physical(path).read_bytes())
+        record = read_regular_json(_physical(path))
         point = record["point"]
         if (not _NAME.fullmatch(point["id"]) or not _SHA.fullmatch(point["sha256"]) or
                 path.name != point["id"] + "-" + point["sha256"] + ".json" or
@@ -219,9 +223,11 @@ def _rotate_locked(bank: Path, state: Path, policy: dict | None, expected_plan_s
             raise ValueError("Checkpoint bank policy moved before retention; review a fresh plan")
         deleted = []
         for point in plan["removed"]:
+            from .hosts_regular_file_io import read_regular_json
+
             source = _physical(bank / point["id"])
             # Stale/replaced roots cannot be renamed under a previous identity.
-            observed = json.loads(_physical(source / "checkpoint.json").read_bytes())
+            observed = read_regular_json(_physical(source / "checkpoint.json"))
             if observed["sha256"] != point["sha256"]:
                 raise ValueError("Checkpoint changed before quarantine")
             target = state / "trash" / (point["id"] + "-" + point["sha256"])

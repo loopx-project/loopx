@@ -204,8 +204,13 @@ def merge_antigravity_hooks_json(
     configs untouched (fail-closed ``skipped_user_owned_hooks_entry``), and keeps
     dry-run strictly read-only.
     """
+    from ..hosts_regular_file_io import read_regular_text
+
     try:
-        text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        try:
+            text = read_regular_text(config_path)
+        except FileNotFoundError:
+            text = ""
         raw_obj: object = json.loads(text) if text.strip() else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return "blocked_invalid_antigravity_hooks_json"

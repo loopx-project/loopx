@@ -59,10 +59,15 @@ def research_context(env: dict[str, str], *, deadline: float) -> dict:
     goal = validate_goal_id_path_segment(env["LOOPX_GOAL_ID"])
     paths = [explore_result_log_path(root, goal), root / "goals" / goal / "runs/index.jsonl"]
     before = {}
+    from .hosts_regular_file_io import read_regular_bytes
+
     for path in paths:
         if not path.is_absolute() or path.resolve() != path:
             raise ValueError("research evidence source must be a physical absolute path")
-        raw = path.read_bytes() if path.exists() else None
+        try:
+            raw: bytes | None = read_regular_bytes(path)
+        except FileNotFoundError:
+            raw = None
         # An incomplete append is not a complete research boundary. The source
         # owners validate event fields; the transport checks complete framing.
         if raw and not raw.endswith(b"\n"):
@@ -98,7 +103,11 @@ def research_context(env: dict[str, str], *, deadline: float) -> dict:
                for row in runs if row.get("agent_vision") or row.get("vision_checkpoint")]
     result = canonical_context(env, deadline=deadline)
     for path, raw in before.items():
-        if (path.read_bytes() if path.exists() else None) != raw:
+        try:
+            current_raw: bytes | None = read_regular_bytes(path)
+        except FileNotFoundError:
+            current_raw = None
+        if current_raw != raw:
             raise ValueError("research evidence source moved during the context read")
     return {**result, "research_evidence": {"explore_events": events, "vision_history": visions},
         "source_files": [{"path": str(path), "sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None}
@@ -143,15 +152,17 @@ def verify_restored_loopx_state(env: dict[str, str], unit: Path, metadata: dict,
     if any(env[key] != state[field] for key, field in
            (("LOOPX_GOAL_ID", "goal_id"), ("LOOPX_AGENT_ID", "agent_id"))):
         raise ValueError("full LoopX restore requires the captured Goal and Agent")
+    from .hosts_regular_file_io import read_regular_bytes
+
     registry = Path(env["LOOPX_REGISTRY"])
-    if registry.resolve(strict=True) != registry or hashlib.sha256(registry.read_bytes()).hexdigest() != state["registry_sha256"]:
+    if registry.resolve(strict=True) != registry or hashlib.sha256(read_regular_bytes(registry)).hexdigest() != state["registry_sha256"]:
         raise ValueError("restored LoopX registry differs from its sealed source")
     roots = [entry for entry in state["source_inventory"] if entry["key"] == "runtime_root"]
     if len(roots) != 1 or roots[0]["source_path"] != env["LOOPX_RUNTIME_ROOT"]:
         raise ValueError("restored LoopX runtime differs from its captured route")
     context = metadata["research_context"]
     path = unit / "components" / context["component_id"] / context["member_path"]
-    raw = path.read_bytes()
+    raw = read_regular_bytes(path)
     if hashlib.sha256(raw).hexdigest() != context["sha256"]:
         raise ValueError("restored LoopX canonical context digest differs")
     expected = json.loads(raw)
@@ -270,8 +281,14 @@ def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, 
         read_timeout()
         return session
 
+    from .hosts_regular_file_io import (
+        open_exclusive_regular_write,
+        read_regular_bytes,
+        read_regular_json,
+    )
+
     verify_artifact()
-    metadata = json.loads((unit / "checkpoint.json").read_bytes())["point_metadata"]
+    metadata = read_regular_json(unit / "checkpoint.json")["point_metadata"]
     if not all(isinstance(metadata.get(key), dict) for key in ("loopx_state", "native_session", "research_context")):
         raise ValueError("checkpoint lacks its canonical Todo or native session context participant")
     source = metadata["loopx_state"]
@@ -286,7 +303,7 @@ def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, 
     context_file = unit / "components" / component
     if member:
         context_file /= member
-    raw = context_file.read_bytes()
+    raw = read_regular_bytes(context_file)
     if hashlib.sha256(raw).hexdigest() != declared["sha256"]:
         raise ValueError("retained canonical context digest differs")
     carrier = json.loads(raw)
@@ -350,15 +367,15 @@ def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, 
     if target.is_symlink():
         raise ValueError("destination context artifact must not use a symlink")
     try:
-        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        with open_exclusive_regular_write(target, mode=0o600) as file:
             if file.write(raw) != len(raw):
                 raise OSError("destination context artifact write is incomplete")
             file.flush()
             os.fsync(file.fileno())
     except FileExistsError:
-        if target.read_bytes() != raw:
+        if read_regular_bytes(target) != raw:
             raise ValueError("destination context artifact already differs")
-    if target.read_bytes() != raw:
+    if read_regular_bytes(target) != raw:
         raise ValueError("destination context artifact readback differs")
     verify_artifact()
     # Keep old context-only request bytes stable for original receipt recovery
@@ -386,7 +403,7 @@ def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, 
     adopted = _handoff(env, {**common, "action": "adopt", "artifacts": [relative.as_posix()],
         "operation_id": operation_id + "-adopt", "expected_provider_revision": prepared["result"]["provider_revision"]})
     verify_artifact()
-    if target.read_bytes() != raw:
+    if read_regular_bytes(target) != raw:
         raise ValueError("adopted context artifact changed; inspect the original continuation receipt")
     read_timeout()
     result = settle_canonical_todo_projection(adopted, registry_path=Path(env["LOOPX_REGISTRY"]),
@@ -438,7 +455,9 @@ def _loopx_state_components(env, components, output_dir):
     for path in (project, runtime, registry):
         if not path.is_absolute() or path.resolve(strict=True) != path:
             raise ValueError("LoopX checkpoint routes must be normalized physical paths")
-    raw_registry = registry.read_bytes()
+    from .hosts_regular_file_io import read_regular_bytes
+
+    raw_registry = read_regular_bytes(registry)
     source = load_registry(registry)
     goals = source.get("goals", [])
     if (len(goals) != 1 or goals[0].get("id") != env["LOOPX_GOAL_ID"] or
@@ -476,7 +495,7 @@ def _loopx_state_components(env, components, output_dir):
                  "component_id": next(entry["id"] for entry in entries
                      if Path(target["source_path"]).is_relative_to(Path(entry["source_path"]))) }
                 for target in plan["included"]]
-    if registry.read_bytes() != raw_registry:
+    if read_regular_bytes(registry) != raw_registry:
         raise ValueError("LoopX registry moved during participant inventory")
     registry_component = next(entry for entry in entries if registry.is_relative_to(Path(entry["source_path"])))
     return entries, {"goal_id": env["LOOPX_GOAL_ID"], "agent_id": env["LOOPX_AGENT_ID"],
@@ -489,10 +508,12 @@ def _loopx_state_components(env, components, output_dir):
 
 def native_binding_participant(env, components, metadata):
     from loopx.control_plane.turn_driver.codex_agent_session import CodexAgentSession
-    registry_bytes = Path(env["LOOPX_REGISTRY"]).read_bytes()
+    from .hosts_regular_file_io import read_regular_bytes
+
+    registry_bytes = read_regular_bytes(Path(env["LOOPX_REGISTRY"]))
     source_wake = CodexAgentSession(env, context="resume",
         sandbox=env.get("LOOPX_CODEX_SANDBOX", "danger-full-access"), receipt={})
-    if Path(env["LOOPX_REGISTRY"]).read_bytes() != registry_bytes:
+    if read_regular_bytes(Path(env["LOOPX_REGISTRY"])) != registry_bytes:
         raise ValueError("checkpoint registry moved during session observation")
     if source_wake.session_id != metadata["session"].get("session_id"):
         raise ValueError("native checkpoint differs from the current source session binding")
@@ -522,7 +543,9 @@ def verify_native_binding_participant(env, source_wake, registry_bytes):
     from loopx.control_plane.turn_driver.codex_sessions import (
         codex_session_profile_digest, select_codex_cli_session,
     )
-    if Path(env["LOOPX_REGISTRY"]).read_bytes() != registry_bytes:
+    from .hosts_regular_file_io import read_regular_bytes
+
+    if read_regular_bytes(Path(env["LOOPX_REGISTRY"])) != registry_bytes:
         raise ValueError("checkpoint registry moved before sealing")
     binding = select_codex_cli_session(source_wake.root, lineage=source_wake.lineage, session_scope="agent")
     binary = shutil.which(env["CODEX_BIN"])
@@ -544,7 +567,9 @@ def research_participants(env, components, metadata, destination, evidence_path,
         research = research_context(env, deadline=deadline)
         evidence = evidence_path
         research_raw = _encoded(research)
-        with os.fdopen(os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        from .hosts_regular_file_io import open_exclusive_regular_write
+
+        with open_exclusive_regular_write(evidence, mode=0o600) as file:
             file.write(research_raw)
         parent = next((entry for entry in components if evidence.is_relative_to(Path(entry["source_path"]))), None)
         if parent is None:
