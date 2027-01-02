@@ -32,5 +32,21 @@
       "state_written": false,
       "quota_spent": false
     }
+  },
+  "settlement": {
+    "spend_rejected": {
+      "attempts": 2,
+      "publications": 1,
+      "debits": 1
+    },
+    "writeback_response_lost": {
+      "attempts": 1,
+      "publications": 1,
+      "debits": 1
+    },
+    "saved_candidate": {
+      "publications": 1,
+      "debits": 1
+    }
   }
 }
