@@ -93,6 +93,7 @@ EFFECT_RUNTIME_STARTUP_ERROR_SCHEMA_VERSION = "loopx_effect_runtime_startup_erro
 EFFECT_RUNTIME_RESTART_SCHEMA_VERSION = "loopx_effect_runtime_restart_v0"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_LOCAL_SNAPSHOT_BYTES = 64 * 1024 * 1024
+_SnapshotMode: TypeAlias = bool | Literal["if_needed"]
 # Shared packaged transport eligibility; business authority stays with each method.
 LOCAL_SNAPSHOT_METHODS = frozenset(json.loads(
     Path(__file__).with_name("effect_runtime_snapshot_methods.json").read_text(encoding="utf-8"),
@@ -843,7 +844,7 @@ def _request_with_info(
     params: Mapping[str, object],
     response_timeout: float | None = None,
     timeout: float,
-    large_local_snapshot: bool = False,
+    large_local_snapshot: _SnapshotMode = False,
     pipe: EffectRuntimeStdio | None = None,
 ) -> dict[str, object]:
     request: dict[str, object] = {
@@ -851,7 +852,6 @@ def _request_with_info(
         "token": info["token"],
         "request_id": request_id,
         "method": method,
-        "params": dict(params),
     }
     if pipe is None and tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection):
         request["keep_alive"] = True
@@ -859,7 +859,13 @@ def _request_with_info(
     label = method if type(method) is str and (method in LOCAL_SNAPSHOT_METHODS or method in LOCAL_CONTROL_READS) else "other_rpc"
     with turn_cost(label, snapshot=large_local_snapshot), ExitStack() as stack:
         response_sink: Path | None = None
-        if large_local_snapshot:
+        # Encode params once for either transport. Count the full UTF-8 envelope,
+        # including the newline and (for explicit snapshots) the reply path.
+        params_bytes = _encode_rpc_json(dict(params))
+        prefix = _encode_rpc_json(request)[:-1] + b',"params":'
+        suffix = b'}\n'
+        prefix_budget = MAX_REQUEST_BYTES - len(params_bytes) - len(suffix)
+        if large_local_snapshot is True or (large_local_snapshot == "if_needed" and len(prefix) > prefix_budget):
             if method not in LOCAL_SNAPSHOT_METHODS:
                 raise EffectRuntimeRejected("local snapshot transport is unavailable for this method",
                                             diagnostic_code="invalid_request")
@@ -875,20 +881,21 @@ def _request_with_info(
                 response_sink = directory / "response.json"
                 _prepare_private_snapshot_file(response_sink)
                 request["response_sink"] = str(response_sink)
-        encoded = _encode_rpc_json(request) + b"\n"
-        if response_sink is not None and len(encoded) > MAX_REQUEST_BYTES:
-            params_bytes = _encode_rpc_json(dict(params))
+                prefix = _encode_rpc_json(request)[:-1] + b',"params":'
+        if response_sink is not None and len(prefix) > prefix_budget:
             if len(params_bytes) > MAX_LOCAL_SNAPSHOT_BYTES:
                 raise EffectRuntimeRejected("TypeScript Effect runtime local snapshot is oversized",
                                             diagnostic_code="request_too_large")
             params_path = response_sink.with_name("params.json")
             _prepare_private_snapshot_file(params_path, params_bytes)
-            request.pop("params")
             request["params_ref"] = {
                 "schema_version": "loopx_effect_runtime_snapshot_v0", "path": str(params_path),
                 "byte_count": len(params_bytes), "sha256": hashlib.sha256(params_bytes).hexdigest(),
             }
             encoded = _encode_rpc_json(request) + b"\n"
+        else:
+            encoded = b"".join((prefix, params_bytes, suffix))
+        del params_bytes  # Do not retain a second payload while waiting for the reply.
         if len(encoded) > MAX_REQUEST_BYTES:
             raise EffectRuntimeRejected(
                 "TypeScript Effect runtime request is oversized", diagnostic_code="request_too_large",
@@ -1727,7 +1734,7 @@ def _request_stdio_runtime(
     params: Mapping[str, object],
     response_timeout: float | None = None,
     timeout: float,
-    large_local_snapshot: bool,
+    large_local_snapshot: _SnapshotMode,
 ) -> dict[str, object]:
     global _stdio_runtime
     with _stdio_runtime_access(timeout):
@@ -1785,7 +1792,7 @@ def effect_runtime_request(
     *,
     timeout: float | None = None,
     retry_safe: bool = True,
-    large_local_snapshot: bool = False,
+    large_local_snapshot: _SnapshotMode = False,
 ) -> dict[str, object]:
     """Call the managed TS runtime, retrying only idempotent typed effects."""
     response_timeout = None
@@ -1889,7 +1896,7 @@ def effect_runtime_result(
     *,
     timeout: float | None = None,
     retry_safe: bool = True,
-    large_local_snapshot: bool = False,
+    large_local_snapshot: _SnapshotMode = False,
 ) -> Any:
     state = _REQUEST_RUNTIME_REVISION.get() if method == "todo.context.page" else None
 
@@ -1942,15 +1949,7 @@ def effect_runtime_result(
 
 
 def effect_runtime_projection_result(method: str, params: Mapping[str, object]) -> Any:
-    """Keep projections inline unless a size refusal requires a local snapshot."""
-    try:
-        return effect_runtime_result(method, params)
-    except EffectRuntimeRejected as error:
-        if error.diagnostic_code != "request_too_large":
-            raise
-        # Reuse the existing bounded transport after refusal, never replay an
-        # ambiguous response or truncate the projection's complete source.
-        return effect_runtime_result(method, params, large_local_snapshot=True)
+    return effect_runtime_result(method, params, large_local_snapshot="if_needed")
 
 
 def _serving_runtime_identity() -> dict[str, object] | None:
