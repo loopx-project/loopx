@@ -4,7 +4,7 @@ import type { ObservedHostSubagent, StewardTaskRecord, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
 import type { LoopxGoalDetail } from './goal-detail';
-import type { GoalTaskSession, Task } from './tasks';
+import type { GoalTaskSession, GoalTasks, Task } from './tasks';
 import type { ManagerDelegation } from './manager';
 import { redactRawPathsInText } from './scope-paths';
 import { hasLinkedReceiver } from './launch';
@@ -41,6 +41,8 @@ export interface DispatchedAgentEntry {
   requestId: string | null;
   stale?: boolean;
   /** Core task rows carry their title and Todo state separately from agent identity. */
+  taskOwner?: string | null;
+  taskOwnerConflict?: boolean;
   taskTitle?: string | null;
   todoState?: Task['state'] | null;
   completedAt?: string | null;
@@ -51,6 +53,9 @@ export interface DispatchedAgentEntry {
 }
 
 export interface CoreTaskDispatch {
+  goalId: string;
+  taskOwner: string | null;
+  taskOwnerConflict: boolean;
   todoId: string;
   title: string;
   agentId: string;
@@ -319,6 +324,44 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
 
 type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
 
+/** A claim is a link to work, never a running session or an accepted outcome. */
+export function memberAssignments(tasks: GoalTasks, sessions: readonly DispatchedAgentEntry[] = []) {
+  const covered = new Set<string>();
+  const activeOwners = new Set<string>();
+  for (const row of sessions) {
+    if (row.target.kind !== 'task' || row.target.goalId !== tasks.goalId) continue;
+    covered.add(row.target.todoId);
+    // A previous session does not represent the new owner's current work.
+    if (!row.stale && !row.taskOwnerConflict && row.taskOwner && row.todoState
+      && (row.live || row.state === 'delivered' || row.state === 'paused')) {
+      activeOwners.add(row.taskOwner);
+    }
+  }
+  const members = new Set(tasks.registeredAgents);
+  const byOwner = new Map<string, Task>();
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const task of [...tasks.agent.tasks, ...tasks.user.tasks]) {
+    if (seen.has(task.id)) ambiguous.add(task.id);
+    seen.add(task.id);
+  }
+  const order = { open: 0, blocked: 1, deferred: 2, done: 3 };
+  const compare = (a: Task, b: Task) => order[a.state] - order[b.state]
+    || (a.priority ?? 'Z').localeCompare(b.priority ?? 'Z')
+    || (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0);
+  for (const task of tasks.agent.tasks) {
+    if (task.role !== 'agent' || !task.owner || !members.has(task.owner) || task.archived || task.supersededBy
+      || task.taskClass !== 'advancement_task' || task.state === 'done' || task.status !== task.state
+      || covered.has(task.id) || activeOwners.has(task.owner) || ambiguous.has(task.id) || !safe(task.title)) continue;
+    const previous = byOwner.get(task.owner);
+    if (!previous || compare(task, previous) < 0) byOwner.set(task.owner, task);
+  }
+  return Array.from(byOwner.values()).sort(compare).map(task => ({
+    id: task.id, owner: task.owner!, title: safe(task.title)!, state: task.state,
+    reason: task.state === 'blocked' ? safe(task.blockedReason) : null,
+  }));
+}
+
 /**
  * Join Core's exact task channels to the scoped Todo rows. A session without an
  * active Turn is never described as running: open work is `delivered` (waiting for
@@ -347,6 +390,9 @@ export function buildCoreTaskDispatches(
               : 'delivered';
     const result = task?.state === 'done' ? task.evidence || task.note : null;
     return {
+      goalId: session.goalId,
+      taskOwner: task?.owner ?? null,
+      taskOwnerConflict: Boolean(task?.owner && session.agentId && task.owner !== session.agentId),
       todoId: session.todoId,
       title: task?.title ?? session.todoId,
       agentId: task?.owner ?? session.agentId ?? 'Agent',
@@ -450,8 +496,11 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
     }
   }
   for (const task of taskDispatches) {
+    if (task.goalId !== goalId) continue;
     entries.push({
-      ...entry('core_task', task.todoId, task.agentId, task.state),
+      ...entry('core_task', JSON.stringify([task.todoId, task.sessionId]), task.agentId, task.state),
+      taskOwnerConflict: task.taskOwnerConflict,
+      taskOwner: task.taskOwner,
       taskTitle: task.title,
       todoState: task.todoState,
       completedAt: task.completedAt,

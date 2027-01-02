@@ -3191,6 +3191,7 @@ export const zh = {
   'loopx.dispatch.active': (n: number) => `协同执行 ${n}`,
   'loopx.dispatch.records': (n: number) => `协同记录 ${n}`,
   'loopx.dispatch.followUp': '待跟进',
+  'loopx.dispatch.assignments': '成员分工',
   'loopx.dispatch.taskProgress': '独立任务进展',
   'loopx.dispatch.runningCount': (n: number) => `进行中 ${n}`,
   'loopx.dispatch.waitingCount': (n: number) => `待跟进 ${n}`,

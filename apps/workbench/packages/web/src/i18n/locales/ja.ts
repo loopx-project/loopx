@@ -3189,6 +3189,7 @@ export const ja: Messages = {
   'loopx.dispatch.active': (n: number) => `稼働中 ${n} 件`,
   'loopx.dispatch.records': (n: number) => `協働履歴 ${n} 件`,
   'loopx.dispatch.followUp': 'フォロー待ち',
+  'loopx.dispatch.assignments': 'メンバーの担当',
   'loopx.dispatch.taskProgress': '独立タスクの進捗',
   'loopx.dispatch.runningCount': (n: number) => `実行中 ${n}`,
   'loopx.dispatch.waitingCount': (n: number) => `フォロー待ち ${n}`,
