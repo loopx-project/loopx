@@ -800,14 +800,20 @@ class ChatRequestHandler(
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
             payload = self._render_history(session_id, session, selection, bindings, managed_open=managed_open is not None)
+            snapshot_native_total = payload.pop("snapshot_native_turn_total", None)
             if receipts:
                 if (session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
                         or any(session.get(k) != payload["session"].get(k) for k in
                                ("session_id", "goal_id", "goal_instance_id", "managed_agent_id", "session_mode"))):
                     raise ValueError("turn receipts require a managed conversation")
                 try:
-                    terminal_turns, native_turn_total = store.history_turns_with_total(
-                        session_id, payload["messages"], payload["session"].get("active_turn_id"))
+                    if type(snapshot_native_total) is int and snapshot_native_total >= 0:
+                        terminal_turns = store.history_turns(
+                            session_id, payload["messages"], payload["session"].get("active_turn_id"))
+                        native_turn_total: int | None = snapshot_native_total
+                    else:
+                        terminal_turns, native_turn_total = store.history_turns_with_total(
+                            session_id, payload["messages"], payload["session"].get("active_turn_id"))
                     payload["terminal_turns"] = terminal_turns
                     if native_turn_total is not None:
                         payload["native_turn_total"] = native_turn_total

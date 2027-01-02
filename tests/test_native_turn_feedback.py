@@ -547,8 +547,37 @@ def test_bounded_native_history_reports_exact_native_turn_total_and_fails_closed
     assert len(snapshot["terminal_turns"]) == 4
     assert snapshot["native_turn_total"] == 15
 
+    # Concurrent append_message racing right after _render_history (before terminal_turns read)
+    # must NOT inflate native_turn_total past the rendered snapshot's 15 turns.
+    original_history_turns = store.history_turns
+    injected_race = False
+
+    def racing_history_turns(s_id, msgs, active_id):
+        nonlocal injected_race
+        if not injected_race:
+            injected_race = True
+            store.append_message(s_id, turn_id="native-raced-99", role="user", text="raced", origin="native_loopx")
+        return original_history_turns(s_id, msgs, active_id)
+
+    store.history_turns = racing_history_turns
+    try:
+        raced_status, raced_snapshot = request(url)
+        assert raced_status == 200, raced_snapshot
+        assert injected_race is True
+        assert [m["turn_id"] for m in raced_snapshot["messages"] if m.get("origin") == "native_loopx" and m.get("role") == "user"] == [
+            "native-12", "native-13", "native-14", "native-15",
+        ]
+        assert raced_snapshot["native_turn_total"] == 15, "native_turn_total must match the rendered snapshot, not post-render appends"
+    finally:
+        store.history_turns = original_history_turns
+
+    # Subsequent fresh snapshot observes the newly appended 16th native turn consistently.
+    after_race_status, after_race_snapshot = request(url)
+    assert after_race_status == 200
+    assert after_race_snapshot["native_turn_total"] == 16
+
     # Active native turn not yet in messages.jsonl is unioned into native_turn_total.
-    active_tid = "native-active-16"
+    active_tid = "native-active-17"
     active_path = store._turn_path(sid, active_tid)
     active_path.write_text(json.dumps(dict(
         schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid, session_mode="managed_runtime", turn_id=active_tid,
@@ -556,7 +585,7 @@ def test_bounded_native_history_reports_exact_native_turn_total_and_fails_closed
     )))
     turns_with_active, total_with_active = store.history_turns_with_total(sid, [], active_tid)
     assert turns_with_active == []
-    assert total_with_active == 16
+    assert total_with_active == 17
 
     # Push all native_loopx messages completely out of the 80-message tail page.
     for push in range(45):
@@ -565,7 +594,7 @@ def test_bounded_native_history_reports_exact_native_turn_total_and_fails_closed
     status_zero_tail, snapshot_zero_tail = request(url)
     assert status_zero_tail == 200, snapshot_zero_tail
     assert snapshot_zero_tail["terminal_turns"] == []
-    assert snapshot_zero_tail["native_turn_total"] == 15
+    assert snapshot_zero_tail["native_turn_total"] == 16
 
     # Malformed journal fails closed (omits native_turn_total instead of returning partial count).
     msg_file = store._session_dir(sid) / "messages.jsonl"
