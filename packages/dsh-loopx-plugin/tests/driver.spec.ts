@@ -2382,6 +2382,47 @@ describe('same-session LoopX driver', () => {
     }
   })
 
+  it('surfaces a runnable user gate once per reset token, then backs off', async () => {
+    const hint = schedulerWaitHint()
+    const fixture = runnerFixture({ shouldRun: true, schedulerHint: () => hint })
+    const clock = schedulerClock()
+    const host = fakeAgent()
+    const driver = new LoopXContinuationDriver({ runner: fixture.runner, isLiveAgent: () => true, clock })
+    let seq = 0
+    const runAdmittedTurn = () => {
+      const admitted = host.nextTurn.shift() as UserMessage
+      host.setStatus('running')
+      driver.onInboxClaimed(host.agent, admitted)
+      publishEvent(driver, host, sessionEvent('user/message', admitted))
+      publishEvent(driver, host, turnEndEvent(seq += 1))
+      host.setStatus('idle')
+      driver.onAgentStatus(host.agent, 'idle')
+    }
+    try {
+      observeActivated(driver, host)
+      await waitFor(() => host.nextTurn.length === 1)
+      expect(fixture.heartbeatCalls).toBe(1)
+
+      runAdmittedTurn()
+      await waitFor(() => clock.timers.length === 1)
+      expect(clock.timers[0]?.delay).toBe(30 * 60_000)
+      expect(fixture.heartbeatCalls).toBe(1)
+      expect(host.nextTurn).toHaveLength(0)
+
+      clock.timers[0]?.callback()
+      await waitFor(() => clock.timers.length === 2)
+      expect(clock.timers[1]?.delay).toBe(60 * 60_000)
+      expect(fixture.heartbeatCalls).toBe(1)
+
+      hint.reset_policy.reset_token = 'changed-token'
+      clock.timers[1]?.callback()
+      await waitFor(() => host.nextTurn.length === 1)
+      expect(fixture.heartbeatCalls).toBe(2)
+    } finally {
+      await driver.dispose()
+    }
+  })
+
   it.each([45, 7_200])('bounds a detailed wait by recheck_after_seconds=%s', async seconds => {
     const hint = schedulerWaitHint()
     const fixture = runnerFixture({
