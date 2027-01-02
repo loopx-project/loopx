@@ -1616,5 +1616,4 @@ def test_original_worker_answers_interrupted_steward_question_once(tmp_path, lan
         assert artifact.read_text() == "Original result must not change"
         assert language_server["sent_count"] == 1
     finally:
-        runtime.close()
         fixture.close()

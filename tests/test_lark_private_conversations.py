@@ -296,7 +296,6 @@ def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_pat
             assert capture.read_bytes() == after  # Original worker reentry cannot dispatch twice.
         assert language_server["sent_count"] == 1  # The quota-failed Argon business is never sent again.
     finally:
-        runtime.close()
         fixture.close()
 
 
@@ -910,6 +909,7 @@ def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_
     finally:
         language_server["mode"] = "complete"
         fixture.close()
+    assert runtime.closed.is_set()
 
 
 def connect_group(fixture):
