@@ -76,6 +76,8 @@ def test_main_requires_project_route_even_for_approved_head(chat, admin):
     chat.proposal.update(target="LoopX-Project/LoopX#42", admin_bypass=admin)
     reply = chat.send(("自合并" if admin else "合并") + " LoopX-Project/LoopX#42，合完再升级")
     assert "merge-reviewed-pr.mjs" in reply and "尚未执行" in reply
+    assert "默认" in reply and "独立批准" in reply and "明确授权" in reply and "自合并" in reply
+    assert "仅允许项目专用常规合并" not in reply
     assert "/confirm" not in reply and "已合并" not in reply
     assert not chat.actions.store.list() and not chat.merges()
 
@@ -229,3 +231,30 @@ def test_reply_without_number_asks_only_for_missing_number(chat, unique):
     else:
         assert "请指定要合并的编号" in reply and not chat.calls
     assert not chat.merges()
+
+
+@pytest.mark.parametrize(("message", "parent"), [
+    ("合并 org/repo#42 和 org/repo#49", "org/repo#42"),
+    ("合并 #42 和 #49", "org/repo#42 和 org/repo#49"),
+    ("合并 #42 和 #49", None),
+    ("合并 #49", None),
+    ("合并PR49", "org/repo#42"),
+    ("合并 LoopX-Project/LoopX#42", None),
+    ("合并 #49，之后升级到 2.42.0", "org/repo#42 和 org/repo#49"),
+])
+def test_proposal_cannot_select_one_of_many_or_change_current_target(chat, message, parent):
+    reply = chat.send(message, parent=parent)
+    assert "尚未执行" in reply and "/confirm" not in reply and "已合并" not in reply
+    assert not chat.calls and not chat.actions.store.list()
+
+
+def test_numberless_reply_does_not_use_version_as_target(chat):
+    reply = chat.send("合并这个，之后升级至 2.42.0", parent="org/repo#42 和 org/repo#49")
+    assert "请指定要合并的编号" in reply and not chat.calls
+
+
+def test_direct_source_qualifies_number_without_a_reply(chat):
+    chat.proposal["target"] = "42"
+    reply = chat.send("常规合并 org/repo#42，之后升级到 2.49.0")
+    assert "https://github.com/org/repo/pull/42" in reply and "常规合并" in reply
+    assert "/confirm" in reply and not chat.merges()

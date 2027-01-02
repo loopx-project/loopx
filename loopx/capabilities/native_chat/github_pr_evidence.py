@@ -100,35 +100,51 @@ _QUALIFIED_PR = re.compile(
 )
 
 
-def _reply_repository(reply: Mapping[str, Any], number: str) -> str | None:
-    """Qualify a proposed PR from the source, without deriving an operation or grant."""
-    parent, source = reply.get("parent"), reply.get("source_text")
-    if not isinstance(source, str):
-        return None
+def _source_repository(
+    source: str, number: str, reply: Mapping[str, Any] | None, fallback: str | None,
+) -> str | None:
+    """Constrain a proposed target without deriving an operation or grant."""
+    if reply is not None:
+        # The journal message includes quoted text. Only its verified operator
+        # field can express the current choice.
+        current = reply.get("source_text")
+        if not isinstance(current, str):
+            return None
+        source = current
 
     def references(text: str) -> set[tuple[str, str]]:
         return {((url or slug).casefold(), n) for url, slug, n in _QUALIFIED_PR.findall(text)}
 
-    # Prefer the operator's qualified target. Count collisions before checking
-    # grants so an inaccessible namesake cannot silently redirect a merge.
     candidates = references(source)
+    numbers = {n for _, n in candidates}
+    numbers.update(re.findall(r"(?:#|\bPR)([1-9][0-9]*)(?![\w-])", source, re.ASCII | re.IGNORECASE))
+    if not numbers:
+        # Bare follow-up numbers may touch Chinese text. Version components,
+        # timestamps and hexadecimal fragments are not PR identifiers.
+        numbers.update(re.findall(r"(?<![\w.:/-])[1-9][0-9]*(?![\w:/-]|\.[0-9])", source, re.ASCII))
+    if len(numbers) > 1:
+        raise ValueError("当前消息包含多个编号，请指定要合并的编号。")
+    if numbers and number not in numbers:
+        raise ValueError("提议的 PR 编号与当前消息不符，请核对当前目标。")
     if not candidates:
+        if reply is None:
+            return fallback
+        parent = reply.get("parent")
         if (not isinstance(parent, Mapping) or parent.get("complete") is not True
                 or not isinstance(parent.get("content"), str)):
             return None
         candidates = references(parent["content"])
-        numbers = re.findall(r"(?<![0-9])[1-9][0-9]*(?![0-9])", source)
-        if numbers and number not in numbers:
-            raise ValueError("提议的 PR 编号与当前消息不符，请核对当前目标。")
         if not numbers and len({n for _, n in candidates}) > 1:
             raise ValueError("引用包含多个 PR，请指定要合并的编号。")
+    # Count collisions before grants so an inaccessible namesake cannot
+    # silently redirect the requested operation.
     matches = {repo for repo, n in candidates if n == number}
     return next(iter(matches)) if len(matches) == 1 else None
 
 
 def parse_github_pr_target(
     target: Any, *, default_repository: str | None = None,
-    reply: Mapping[str, Any] | None = None,
+    reply: Mapping[str, Any] | None = None, source_text: str = "",
 ) -> tuple[str, int]:
     """Resolve a proposed target. A model-supplied slug cannot repair missing reply evidence."""
     if not isinstance(target, str):
@@ -145,11 +161,9 @@ def parse_github_pr_target(
         raise ValueError(
             "protected merge target must be an explicit GitHub PR URL or <owner>/<repo>#<number>"
         )
-    if reply is not None:
-        resolved = _reply_repository(reply, number)
-        if qualified and resolved and resolved != qualified.group(1).casefold():
-            raise ValueError(f"提议的仓库与 PR #{number} 的来源不符，请核对仓库名。")
-        repository = resolved
+    repository = _source_repository(source_text, number, reply, repository)
+    if qualified and repository and repository.casefold() != qualified.group(1).casefold():
+        raise ValueError(f"提议的仓库与 PR #{number} 的来源不符，请核对仓库名。")
     if repository and _REPO_SLUG_RE.fullmatch(repository):
         return repository, int(number)
     raise ValueError(f"无法仅凭 PR #{number} 确定仓库，请补充仓库名 owner/repo。")

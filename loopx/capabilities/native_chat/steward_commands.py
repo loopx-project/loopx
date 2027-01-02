@@ -729,6 +729,7 @@ class ExternalStewardCommissionMixin:
             if protected is not None:
                 lines.append(steward_pr_merge.preview_reply_block(
                     self, request_ref=request_ref, context=context, reply_view=reply_view,
+                    source_text=str(row.get("message") or ""),
                     audience={key: context[key] for key in _AUDIENCE_KEYS},
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)
