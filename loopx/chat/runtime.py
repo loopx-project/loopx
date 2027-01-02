@@ -380,6 +380,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     def configure_session_model(self, session_id: str, *, model: str, effort: str | None = None,
                                 expected_agent_id: str | None = None,
+                                if_model_settings_revision: str | None = None,
                                 if_session_updated_at: str | None = None) -> dict[str, Any]:
         return configure_session_model(
             self,
@@ -387,6 +388,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             model=model,
             effort=effort,
             expected_agent_id=expected_agent_id,
+            if_model_settings_revision=if_model_settings_revision,
             if_session_updated_at=if_session_updated_at,
         )
 

@@ -136,13 +136,14 @@ class ChatModelSettingsRequestMixin:
                 "agent_reasoning_effort",
                 "expected_agent_id",
                 "if_session_updated_at",
+                "if_model_settings_revision",
             }
             if "agent_model_id" not in body or set(body) - allowed_keys:
                 raise ValueError(
                     "model settings require agent_model_id and optional "
-                    "agent_reasoning_effort, expected_agent_id, if_session_updated_at"
+                    "agent_reasoning_effort, expected_agent_id, if_session_updated_at, if_model_settings_revision"
                 )
-            for field in ("expected_agent_id", "if_session_updated_at"):
+            for field in ("expected_agent_id", "if_session_updated_at", "if_model_settings_revision"):
                 if field in body and (not isinstance(body[field], str) or not body[field].strip()):
                     raise ValueError(f"{field} must be a non-empty string")
             session = self.server.chat_store.load_session(session_id)
@@ -155,6 +156,7 @@ class ChatModelSettingsRequestMixin:
                 effort=body.get("agent_reasoning_effort"),
                 expected_agent_id=body.get("expected_agent_id"),
                 if_session_updated_at=body.get("if_session_updated_at"),
+                if_model_settings_revision=body.get("if_model_settings_revision"),
             )
         except KeyError:
             self._send_error("chat session was not found", status=404)

@@ -4121,7 +4121,7 @@ export const zh = {
   'loopx.original.stopRunning': '停止运行',
   'loopx.original.handoffWhileRunning': '本轮结束后可切换。',
   'loopx.original.modelDial': '模型与推理强度',
-  'loopx.original.dialRunning': '当前轮次运行中，完成后可调整。',
+  'loopx.original.dialRunning': '本轮保持不变，调整将在下一轮生效。',
   'loopx.original.dialPendingNextTurn': '将在下一轮生效',
   'loopx.original.dialReadOnlyHint': '当前会话不支持直接调整模型，可在新会话中选择。',
   'loopx.original.dialLoadFailed': '无法读取模型列表。',

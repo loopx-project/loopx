@@ -149,7 +149,7 @@ test('desktop renders Chat-style pill (name + gauge + chevron), narrow renders 3
   act(() => narrowUi.unmount());
 });
 
-test('effort card + < Choose model apply immediately with zero Apply button, zero cross-executor pills, zero permission box', async ctx => {
+test('running turn saves model and effort for next turn with zero Apply button, zero cross-executor pills, zero permission box', async ctx => {
   const calls: Array<{ url: string; method: string; body?: string }> = [];
   ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     calls.push({ url, method: init?.method ?? 'GET', body: typeof init?.body === 'string' ? init.body : undefined });
@@ -165,7 +165,7 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
           managed_agent_id: 'builder',
           channel_id: 'agent.builder',
           session_mode: 'managed_runtime',
-          status: 'ready',
+          status: 'busy', model_settings_revision: 'saved',
           agent_id: 'agy-cli',
           executor_endpoint_id: 'agy-cli',
           agent_model_id: 'gemini-4-neon',
@@ -180,11 +180,11 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
     throw new Error(`Unexpected fetch: ${url}`);
   });
 
-  let currentTarget = agySession;
+  let currentTarget: OriginalConversation = { ...agySession, modelSettingsRevision: 'initial' };
   const reads: OriginalConversation[] = [];
   const pendingEvents: boolean[] = [];
   const ui = create(React.createElement(ManagedModelPicker, {
-    target: currentTarget,
+    target: currentTarget, running: true,
     token: 'tok',
     onPending: active => pendingEvents.push(active),
     onRead: row => {
@@ -245,13 +245,13 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
     agent_model_id: 'gemini-4-helium',
     agent_reasoning_effort: 'medium',
     expected_agent_id: 'agy-cli',
-    if_session_updated_at: agySession.updatedAt,
+    if_model_settings_revision: 'initial',
   });
 
   // Update parent target with confirmed readback -> shows pending-next-turn notice.
   await act(async () => {
     ui.update(React.createElement(ManagedModelPicker, {
-      target: currentTarget,
+      target: currentTarget, running: true,
       token: 'tok',
       onPending: active => pendingEvents.push(active),
       onRead: row => { reads.push(row); currentTarget = row; },
@@ -273,14 +273,14 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
     agent_model_id: 'gemini-4-helium',
     agent_reasoning_effort: 'high',
     expected_agent_id: 'agy-cli',
-    if_session_updated_at: '2026-12-21T02:01:00Z',
+    if_model_settings_revision: 'saved',
   });
   assert.deepEqual(pendingEvents, [true, false, true, false]);
 
   // Switching to a model with no effort levels sends effort: null.
   await act(async () => {
     ui.update(React.createElement(ManagedModelPicker, {
-      target: currentTarget,
+      target: currentTarget, running: true,
       token: 'tok',
       onPending: active => pendingEvents.push(active),
       onRead: row => { reads.push(row); currentTarget = row; },
@@ -299,7 +299,7 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
     agent_model_id: 'gemini-no-effort',
     agent_reasoning_effort: null,
     expected_agent_id: 'agy-cli',
-    if_session_updated_at: '2026-12-21T02:01:00Z',
+    if_model_settings_revision: 'saved',
   });
 
   act(() => ui.unmount());
@@ -358,25 +358,12 @@ test('failed save rolls back optimistic selection, releases pending lease for re
   assert.deepEqual(pendingEvents, [true, false, true, false]);
 });
 
-test('running turn locks model switch without fetching catalog; unsupported Core shows read-only hint', async ctx => {
+test('unsupported Core keeps the dial read-only without fetching options', async ctx => {
   let fetches = 0;
   ctx.mock.method(globalThis, 'fetch', async () => {
     fetches += 1;
-    throw new Error('Should not fetch when running or unsupported');
+    throw new Error('Should not fetch when unsupported');
   });
-
-  const runningUi = create(React.createElement(ManagedModelPicker, {
-    target: agySession,
-    token: 'tok',
-    running: true,
-  }));
-  await act(async () => {
-    runningUi.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
-  });
-  assert.equal(fetches, 0);
-  assert.equal(runningUi.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.disabled, true);
-  assert.match(allText(runningUi.root.findByProps({ 'data-managed-dial-running': 'true' })), new RegExp(t('loopx.original.dialRunning')));
-
   const unsupportedUi = create(React.createElement(ManagedModelPicker, {
     target: { ...agySession, modelSettingsSupported: false },
     token: 'tok',
@@ -387,7 +374,7 @@ test('running turn locks model switch without fetching catalog; unsupported Core
   assert.equal(fetches, 0);
   assert.equal(unsupportedUi.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.disabled, true);
   assert.match(allText(unsupportedUi.root.findByProps({ 'data-managed-dial-readonly': 'true' })), new RegExp(t('loopx.original.dialReadOnlyHint')));
-  act(() => { runningUi.unmount(); unsupportedUi.unmount(); });
+  act(() => { unsupportedUi.unmount(); });
 });
 
 test('executor model catalog cache hits on reopen, forceRefresh bypasses, and failed fetch is never cached', async ctx => {
