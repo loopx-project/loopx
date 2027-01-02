@@ -7,6 +7,13 @@ from collections.abc import Mapping
 from .package_profiles import PACKAGE_QUALIFICATION_PROFILES
 
 
+LARK_PRIVATE_BACKLOG_CHECK = {
+    "command": "python3 examples/lark-private-backlog-smoke.py",
+    "tier": "default",
+    "reason": "Verify read-only health and stop isolation on repeated and reopened reads.",
+}
+
+
 WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
     # Keep the focused reviewer checks ahead of the broader workflow checks under bounded selection.
     {
@@ -42,6 +49,26 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
             },
         ],
     },
+    # Prefer a dedicated backlog change over a shared conversation match when
+    # only one slot remains. Shared paths keep reply coverage first.
+    {
+        "id": "lark-private-backlog",
+        "title": "Lark private quota backlog",
+        "quality_risk": "high",
+        "purpose": "Keep failed requests visible until a later stop from the same binding and source.",
+        "catalog_families": ["Evidence Lifecycle", "State And Boundary"],
+        "trigger_hints": (
+            "loopx/control_plane/collaboration/conversation_binding.ts",
+            "loopx/capabilities/native_chat/external_conversations.py",
+            "loopx/capabilities/native_chat/file_discovery_backlog.py",
+            "tests/control_plane_ts/conversation_binding.test.ts",
+            "tests/test_chat_conversation_bindings.py",
+            "tests/test_private_chat_backlog_projection.py",
+            "examples/lark-private-backlog-smoke.py",
+            "tests/canary/test_lark_private_backlog_selection.py",
+        ),
+        "checks": [LARK_PRIVATE_BACKLOG_CHECK],
+    },
     {
         "id": "lark-private-reply",
         "title": "Lark private quote and thread scope",
@@ -67,6 +94,17 @@ WORKFLOW_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
                 "reason": "Check compact replies, chronological bounds, forged quotes and foreign messages.",
             },
         ],
+    },
+    {
+        "id": "lark-private-conversation-backlog",
+        "title": "Lark backlog on shared private conversation paths",
+        "quality_risk": "high",
+        "purpose": "Check pending requests after the reply check on shared conversation changes.",
+        "trigger_hints": (
+            "loopx/extensions/lark/private_conversations.py",
+            "tests/test_lark_private_conversations.py",
+        ),
+        "checks": [LARK_PRIVATE_BACKLOG_CHECK],
     },
     {
         "id": "issue-fix-reviewer-routing",
