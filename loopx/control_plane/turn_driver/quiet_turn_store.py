@@ -12,12 +12,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 from typing import Any
 
-from ...file_lock import exclusive_file_lock
+from ...file_lock import exclusive_file_lock, write_json_atomic
 from ..quota.turn_envelope import compute_quiet_turn_state_digest, evaluate_quiet_turn
 from .journal_store import TURN_KEY_RE
 
@@ -34,21 +33,7 @@ def sha256_text(text: str) -> str:
 
 
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (
-        json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, indent=2)
-        + "\n"
-    ).encode("utf-8")
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json_atomic(path, payload, mode=0o600, indent=2, sort_keys=True)
 
 
 def init_turn_prefetch_sqlite_db(connection: sqlite3.Connection) -> None:
@@ -1136,13 +1121,14 @@ def commit_turn_quiet_state_after_success(
         goal_state_root=goal_state_root,
         effective_quiet=effective_quiet,
     )
-    commit_quiet_turn_state(
-        scope_key=target.scope_key,
-        file_path=target.file_path,
-        sqlite_path=target.sqlite_path,
-        state_digest=target.state_digest,
-        metadata=quiet_meta,
-    )
+    with exclusive_file_lock(target.file_path):
+        commit_quiet_turn_state(
+            scope_key=target.scope_key,
+            file_path=target.file_path,
+            sqlite_path=target.sqlite_path,
+            state_digest=target.state_digest,
+            metadata=quiet_meta,
+        )
 
 
 def resolve_codex_context_quiet_turn_hook(
@@ -1165,22 +1151,24 @@ def resolve_codex_context_quiet_turn_hook(
         state=state,
         qt_cfg=qt_cfg,
     )
-    quiet_meta = resolve_quiet_turn_metadata(
-        scope_key=f"codex_context:{goal_label}:{agent_label}",
-        file_path=root_dir / "quiet_turn_state.json",
-        sqlite_path=root_dir / "epoch_prefetch.sqlite",
-        enabled=True,
-        quiet_noop_allowed=quiet_cap,
-        must_attempt=must_attempt,
-        state_changed=qt_cfg.get("state_changed"),
-        current_state_digest=(
-            str(qt_cfg["current_state_digest"])
-            if isinstance(qt_cfg.get("current_state_digest"), str)
-            else str((recovery or {}).get("sha256") or "") or None
-        ),
-        work_contract=work_contract,
-        turn_envelope=turn_envelope,
-    )
+    quiet_file = root_dir / "quiet_turn_state.json"
+    with exclusive_file_lock(quiet_file):
+        quiet_meta = resolve_quiet_turn_metadata(
+            scope_key=f"codex_context:{goal_label}:{agent_label}",
+            file_path=quiet_file,
+            sqlite_path=root_dir / "epoch_prefetch.sqlite",
+            enabled=True,
+            quiet_noop_allowed=quiet_cap,
+            must_attempt=must_attempt,
+            state_changed=qt_cfg.get("state_changed"),
+            current_state_digest=(
+                str(qt_cfg["current_state_digest"])
+                if isinstance(qt_cfg.get("current_state_digest"), str)
+                else str((recovery or {}).get("sha256") or "") or None
+            ),
+            work_contract=work_contract,
+            turn_envelope=turn_envelope,
+        )
     if quiet_meta.get("skipped"):
         return {"hookSpecificOutput": {"hookEventName": hook_name, "quietTurn": quiet_meta}}
     return None
