@@ -8,6 +8,7 @@ _READ_CONTEXT = "read-only; no evidence, claim, lease, worker or quota writes"
 
 EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
     "id": "explore",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

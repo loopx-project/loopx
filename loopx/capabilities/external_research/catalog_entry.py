@@ -5,6 +5,7 @@ from typing import Any
 
 EXTERNAL_RESEARCH_CATALOG_ENTRY: dict[str, Any] = {
     "id": "external-evidence-research",
+    "requires_network": True,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

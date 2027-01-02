@@ -5,6 +5,7 @@ from typing import Any
 
 CHANGE_QUALITY_CATALOG_ENTRY: dict[str, Any] = {
     "id": "change-quality-qualification",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

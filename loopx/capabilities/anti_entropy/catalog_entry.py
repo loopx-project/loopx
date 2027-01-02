@@ -12,6 +12,7 @@ _README = "loopx/capabilities/anti_entropy/README.md"
 
 ANTI_ENTROPY_CATALOG_ENTRY: dict[str, Any] = {
     "id": ANTI_ENTROPY_CAPABILITY_ID,
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

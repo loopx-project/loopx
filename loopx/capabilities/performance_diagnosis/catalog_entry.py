@@ -2,6 +2,7 @@ from __future__ import annotations
 
 PERFORMANCE_DIAGNOSIS_CATALOG_ENTRY = {
     "id": "performance-diagnosis",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

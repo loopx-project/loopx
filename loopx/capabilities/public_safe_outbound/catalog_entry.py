@@ -5,6 +5,7 @@ from typing import Any
 
 PUBLIC_SAFE_OUTBOUND_CATALOG_ENTRY: dict[str, Any] = {
     "id": "public-safe-outbound",
+    "requires_network": False,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

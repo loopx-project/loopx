@@ -5,6 +5,7 @@ from typing import Any
 
 CONNECTOR_REGISTRY_CATALOG_ENTRY: dict[str, Any] = {
     "id": "connector-registry",
+    "requires_network": True,
     "origin": "builtin",
     "visibility": "public",
     "provider_id": "loopx-core",

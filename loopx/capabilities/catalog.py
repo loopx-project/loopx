@@ -547,3 +547,31 @@ def render_capability_detail_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- {boundary}")
     lines.extend(["", "## Next Real Step", "", str(record.get("next_real_step"))])
     return "\n".join(lines).rstrip() + "\n"
+
+
+def domain_pack_capability_observations(
+    registry: CapabilityRegistry | None = None,
+) -> list[dict[str, str | bool]]:
+    """Project authoritative CapabilityRegistry records for DomainPack qualification.
+
+    Returns compact, public-safe observations (without machine-private paths)
+    consumed by the TypeScript ``qualifyDomainPackExecution`` owner.
+    """
+    resolved = build_capability_registry() if registry is None else registry
+    observations: list[dict[str, str | bool]] = []
+    for record in resolved.records():
+        provider_state = record.get("provider_state")
+        ps = provider_state if isinstance(provider_state, Mapping) else {}
+        observation: dict[str, str | bool] = {
+            "capability_id": str(record["id"]),
+            "origin": str(record["origin"]),
+            "installed": bool(ps.get("installed", False)),
+            "enabled": bool(ps.get("enabled", False)),
+            "ready": bool(ps.get("ready", False)),
+        }
+        # Omission preserves unknown network requirements for the TypeScript owner.
+        requires_network = record.get("requires_network")
+        if isinstance(requires_network, bool):
+            observation["requires_network"] = requires_network
+        observations.append(observation)
+    return observations
