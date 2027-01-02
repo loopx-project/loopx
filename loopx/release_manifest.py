@@ -364,6 +364,26 @@ def _owned_runtime_files(installed: Distribution) -> dict[str, Path]:
     }
 
 
+def _matches_runtime_inventory(package_root: Path, files: dict[str, Path]) -> bool:
+    # Keep scan errors visible to the caller. Even ignored bytecode directories
+    # must be inspected for links before accepting the installed tree.
+    pending = [Path()]
+    actual: set[str] = set()
+    while pending:
+        directory = pending.pop()
+        with os.scandir(package_root / directory) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(directory / entry.name)
+                elif entry.is_file(follow_symlinks=False):
+                    relative = directory / entry.name
+                    if is_distribution_artifact(relative):
+                        actual.add("loopx/" + relative.as_posix())
+    return actual == files.keys()
+
+
 def _distribution_runtime_fingerprint() -> str | None:
     """Hash the actual imported, RECORD-owned wheel contents, not RECORD hashes.
 
@@ -388,15 +408,7 @@ def _distribution_runtime_fingerprint() -> str | None:
                 if not owned or files.keys() & owned.keys():
                     return None
                 files.update(owned)
-        entries = list(package_root.rglob("*"))
-        if any(path.is_symlink() for path in entries):
-            return None
-        actual = {
-            "loopx/" + path.relative_to(package_root).as_posix()
-            for path in entries
-            if path.is_file() and is_distribution_artifact(path.relative_to(package_root))
-        }
-        if actual != files.keys():
+        if not _matches_runtime_inventory(package_root, files):
             return None
         digest = hashlib.sha256()
         for name, path in sorted(files.items()):
