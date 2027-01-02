@@ -506,6 +506,10 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def previous_reply_turn(self, _sid):
             return None
 
+        def previous_reply_turns(self, _sid, *, errors_only, limit):
+            assert errors_only and limit == 1
+            return iter(())
+
         def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
@@ -1366,6 +1370,49 @@ def test_committed_retry_rechecks_quota_without_reopening_parent_journal(monkeyp
     save(base, failure)
     assert offer() is None and not checks
     assert reads == [base]
+
+
+def test_exhausted_retry_uses_only_its_own_recovered_debit():
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+    from loopx.control_plane.effect_program import SettlementIdentity
+
+    history = ManagedHistory()
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    base = "advancement." + "c" * 40
+    retry = base + ".precommit-retry"
+    key = "sha256:" + "a" * 64
+    identity = SettlementIdentity("g1", "worker", "todo_1", "managed-session." + retry)
+    turns = {}
+    for op, failure in (
+        (base, {"result_kind": "host_failure"}),
+        (retry, {"result_kind": "quota_spend_failed", "error_code": "index_digest_conflict",
+                 "resume_turn_key": key, "journal_observation": {"recovery_decision": {"resume_from": "quota_spend"}}}),
+    ):
+        client = "managed." + op
+        history.observe_attempt(client, None)
+        turns[client] = {
+            "session_id": "s1", "origin": "native_loopx", "loopx_execution": True,
+            "client_turn_id": client, "turn_id": op, "_automatic_continuation": True,
+            "status": "completed", "completed_at": "2020-01-01T00:00:00Z",
+            "loopx_request": {"actor": actor, "operation": "native_turn", "work_kind": "native_turn",
+                              "turn_instance_id": "managed-session." + op, "todo_id": "todo_1"},
+            "response": {"native_loopx": {"ok": False, "status": "failed", **failure}},
+        }
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, cid, **kw: turns.get(cid)
+    checks = []
+    for effect in (None, "other", identity.effect_id):
+        store.events_after.return_value = [] if not effect else [{
+            "kind": "native_loopx.result",
+            "payload": {"ok": True, "resume_turn_key": key, **_qualified_progress_execution(effect_id=effect)},
+        }]
+        assert continuation._next_advancement(
+            store, actor, base=base, todo_ids={"todo_1"}, index=history,
+            decision_for=lambda tid, op: checks.append((tid, op)),
+        ) is None
+        assert checks == ([("todo_1", "managed-session." + base + ".progress.1")] if effect == identity.effect_id else [])
 
 
 def test_later_automatic_progress_requires_fresh_quota_and_valid_receipts(monkeypatch):

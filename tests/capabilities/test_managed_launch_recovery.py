@@ -537,6 +537,7 @@ def test_failed_worker_needs_its_own_window(steward, tmp_path, monkeypatch, prov
         assert retry["status"] == "failed" and len(prompts) == 1
     assert continuation.advance_idle_session(service, actor) is None
     if gap == "quota":
+        monkeypatch.setattr(CodexAppServerAdapter, "quota_recovered", staticmethod(lambda **_: True))
         assert original["host_failure"]["kind"] == "quota_exhausted"
         assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "scheduled"
     else:

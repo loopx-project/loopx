@@ -144,6 +144,41 @@ def _retry_across_executors(
                for source, target, _ in _executor_handoffs(session))
 
 
+def session_quota_due_ms(
+    controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any], history: list[dict[str, Any]],
+) -> int | None:
+    """Count adjacent refusals across fresh work slots. Quota owns the delay and provider hints."""
+    if not history or not _is_quota_exhausted_native(completed_native_execution(history[0]) or {}):
+        return None
+    latest = history[0]
+    request = latest["loopx_request"]
+    if _retry_across_executors(controller.store, actor, request, None):
+        return None
+    thread = session.get("upstream_thread_id")
+    attempts = 0
+    for turn in history:
+        prior = turn["loopx_request"]
+        native = completed_native_execution(turn) or {}
+        if (not thread or turn.get("_managed_source_thread_id") != thread
+                or prior.get("actor") != actor or prior.get("host") != request.get("host")
+                or native.get("error_code") != "quota_exhausted" or native.get("replayed") is True):
+            break
+        attempts += 1
+    due = quota_cooldown_due_ms(latest, quota_attempt=max(1, attempts))
+    now = time.time_ns() // 1_000_000
+    if (due is not None and due <= now
+            and request.get("host") == "codex-app-server" and session.get("agent_id") == "codex"
+            and not session.get("managed_subscription")):
+        from .codex_adapter import CodexAppServerAdapter
+
+        # The scheduler already honors this deadline. No Turn, journal,
+        # thread resume or task input is needed to check a known refusal.
+        home = session.get("codex_home") or controller.codex_home
+        if not home or not CodexAppServerAdapter.quota_recovered(codex_bin=controller.codex_bin, codex_home=Path(home)):
+            return now + _quota_delay(None, 1) * 1000
+    return due
+
+
 def _selector_event(native: Mapping[str, Any]) -> bool:
     # Preserve the event boundary before projecting away provider prose. Core
     # decides whether a proposed ID ever became a binding.
@@ -191,6 +226,8 @@ def retry_candidate(
     recover: Recover | None, *, observe_client: Callable[[str], None] | None = None,
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
+    from .managed_progress import _failure as interrupted_progress
+
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") in {
         "model_auth_unavailable", "runtime_error", "execution_worker_exited",
@@ -288,9 +325,11 @@ def retry_candidate(
                      and existing.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES)
                     or (not operation.startswith("advancement.choice.")
                         and (existing_native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
-                             or _is_quota_exhausted_native(existing_native)))
+                             or _is_quota_exhausted_native(existing_native)
+                             or interrupted_progress(existing) is not None))
                 )):
-            # Let numbered .quota-retry.<N> recovery decide backoff/eligibility with Core journal proof.
+            # The retry slot is occupied. Let Core check its original settlement
+            # or delayed recovery before considering any further work.
             return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
@@ -1412,6 +1451,10 @@ def _journal_observation(
                 return None
             facts.update(planned_todo=selected.get("todo_id"), has_usage=journal.get("host_attempt_usage", {}) != {},
                          settlement_matches="settlement_result" in journal)
+        if execution.get("result_kind") == "host_failure":
+            ref = plan.get("goal_ref")
+            if isinstance(ref, Mapping):
+                facts["goal_instance_id"] = ref.get("goal_instance_id")
         if watch or review or bound_gap or execution.get("result_kind") in ("host_failure", "validation_failed"):
             facts.update(
                 host=journal["host"],
@@ -1662,11 +1705,10 @@ def choice_operation(revisions: Mapping[str, str]) -> str:
 
 
 def recent_automatic_turns(
-    store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], revisions: Mapping[str, str],
-    *, before_turn_id: str | None = None,
+    store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], *, before_turn_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Limit interrupted writeback recovery to adjacent automatic work."""
-    if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
+    if not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
     for turn in store.previous_reply_turns(actor["session_id"], before_turn_id=before_turn_id or None, limit=64):

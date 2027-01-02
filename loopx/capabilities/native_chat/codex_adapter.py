@@ -30,6 +30,7 @@ from ...chat.agent import (
 from ...chat.codex_goal import CodexGoalDriver
 from .managed_subscription import ModelSubscription
 from ...control_plane.agents.capability_probe import host_network_sandbox_disabled
+from ...hosts import codex_app_server as server
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
 )
@@ -187,15 +188,8 @@ class _HistoryController(Protocol):
 
 # Keep each native import bounded independently of the model's available context.
 HISTORY_RESTORE_BATCH_BYTES = 128 * 1024
-_READ_ONLY_ITEM_TYPES = frozenset({"reasoning", "webSearch", "imageView", "contextCompaction"})
 _CHECKPOINT_KEYS = frozenset({"thread_id", "provider", "affinity_sha256"})
 _PARKED_WORKING_KEYS = _CHECKPOINT_KEYS | {"prefix_count", "prefix_sha256", "review_turn_ids"}
-_TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "interrupted"})
-_TERMINAL_EFFECT_STATUSES = frozenset({"completed", "failed", "declined"})
-_WORK_EFFECT_TYPES = frozenset({"commandExecution", "fileChange", "mcpToolCall"})
-_INTERRUPTED_EFFECT_TYPES = _WORK_EFFECT_TYPES | {"dynamicToolCall"}
-_AGENT_PHASES_COMPLETED = frozenset({"commentary", "final_answer"})
-_AGENT_PHASES_INTERRUPTED = frozenset({"commentary"})
 _RETRYABLE_CODEX_ERROR_INFO = frozenset({
     "contextWindowExceeded", "serverOverloaded", "internalServerError", "other", "usageLimitExceeded",
 })
@@ -684,63 +678,6 @@ def _loopback_relay_transport_ready(runtime_root: Path, codex_home: Path, consum
         return False, now
 
 
-def _turn_inventory(session: CodexChatAgentSession, deadline: float) -> list[JsonDict]:
-    return list(session._control_items("thread/turns/list", {"sortDirection": "desc", "itemsView": "summary"}, deadline))
-
-
-def _turn_items(session: CodexChatAgentSession, turn_id: str, deadline: float) -> list[JsonDict]:
-    return list(session._control_items("thread/items/list", {"turnId": turn_id}, deadline))
-
-
-def _inventory_items_unchanged(session: CodexChatAgentSession, deadline: float,
-                               inventory: list[JsonDict], turn_id: str, items: list[JsonDict]) -> bool:
-    return _turn_inventory(session, deadline) == inventory and _turn_items(session, turn_id, deadline) == items
-
-
-def _read_terminal_inventory(session: CodexChatAgentSession, deadline: float, *, turn_id: str | None = None,
-                             required_status: str | None = None, known_turn_ids: set[str] | None = None,
-                             check_background: bool = False) -> tuple[list[JsonDict], JsonDict | None, list[str]] | None:
-    inventory = _turn_inventory(session, deadline)
-    if not inventory:
-        return None
-    ids, seen_ids, target = list[str](), set[str](), cast(JsonDict | None, None)
-    for row in inventory:
-        row_id, status = row.get("id"), row.get("status")
-        if not _is_nonempty_str(row_id) or row_id in seen_ids or status not in _TERMINAL_TURN_STATUSES:
-            return None
-        seen_ids.add(row_id)
-        ids.append(row_id)
-        if turn_id is not None and row_id == turn_id:
-            target = row
-    if turn_id is not None:
-        if target is None or (required_status is not None and target.get("status") != required_status):
-            return None
-        later = ids[: ids.index(turn_id)]
-        if known_turn_ids is not None and any(ref not in known_turn_ids for ref in later):
-            return None
-    else:
-        later = []
-    return None if check_background and session._background_terminals(deadline) else (inventory, target, later)
-
-
-def _classify_turn_items(items: Sequence[object], *, turn_id: str, allowed: set[str], routing: bool) -> str:
-    """Classify turn items as 'valid', 'empty', 'malformed', or 'contradicted'."""
-    if not items:
-        return "empty"
-    ids, users = set[str](), 0
-    for entry in items:
-        item = entry.get("item") if _is_dict(entry) else None
-        if (not _is_dict(entry) or entry.get("turnId") != turn_id or not _is_dict(item)
-                or not _is_nonempty_str(item_id := item.get("id")) or item_id in ids
-                or not _is_nonempty_str(item_type := item.get("type"))):
-            return "malformed"
-        ids.add(item_id)
-        if item_type not in allowed:
-            return "contradicted"
-        users += item_type == "userMessage"
-    return "empty" if users == 0 else "contradicted" if users != 1 or (not routing and len(items) != 1) else "valid"
-
-
 def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, include_contradiction: bool = False,
                             contradiction_detail: bool = False) -> JsonDict | None:
     """Observe a historical pre-execution failure without resuming it."""
@@ -757,16 +694,16 @@ def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, inc
         return {**base, "explicit_contradiction": True} if explicit_contradiction else None
 
     def terminal() -> JsonDict | None:
-        turns = _turn_inventory(session, deadline)
+        turns = server.turn_inventory(session, deadline)
         if not turns:
             return None
         ids, statuses = [row.get("id") for row in turns], [row.get("status") for row in turns]
         if any(not _is_nonempty_str(v) for v in ids) or len(set(ids)) != len(ids) or any(not _is_nonempty_str(s) for s in statuses):
             return None if contradiction_detail else contradicted()
         selected = next((row for row in turns if row.get("id") == turn_id), None)
-        if any(s not in _TERMINAL_TURN_STATUSES for s in statuses):
+        if any(s not in server.CODEX_TERMINAL_STATUSES for s in statuses):
             return contradicted(explicit_contradiction=True) if selected and selected.get("status") == "completed" else contradicted(
-                in_progress=True, target_in_progress=bool(selected and selected.get("status") not in _TERMINAL_TURN_STATUSES))
+                in_progress=True, target_in_progress=bool(selected and selected.get("status") not in server.CODEX_TERMINAL_STATUSES))
         if not selected:
             return None
         if selected.get("status") == "interrupted" and selected.get("error") is None and ids[0] == turn_id:
@@ -789,21 +726,21 @@ def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, inc
 
     try:
         proof = terminal()
-        if proof is None or proof.get("contradicted") is True or not (items := _turn_items(session, turn_id, deadline)):
+        if proof is None or proof.get("contradicted") is True or not (items := server.turn_items(session, turn_id, deadline)):
             return proof if proof is not None and proof.get("contradicted") is True else None
         routing = proof.get("pre_execution_routing_timeout") is True or proof.get("loopback_relay_auth_failure") is True
         allowed = {"userMessage", "contextCompaction"} if routing and proof["latest_routing_failure"] else {"userMessage"}
-        item_state = _classify_turn_items(items, turn_id=turn_id, allowed=allowed, routing=routing)
+        item_state = server.classify_turn_items(items, turn_id=turn_id, allowed=allowed, routing=routing)
         if item_state == "empty":
             return None
         if item_state != "valid":
             return (None if contradiction_detail else contradicted()) if item_state == "malformed" else contradicted(explicit_contradiction=True)
         if (recheck := terminal()) != proof:
             return (recheck if _is_dict(recheck) and recheck.get("contradicted") is True else None) if contradiction_detail else contradicted()
-        if proof.get("interrupted_before_execution") and (items2 := _turn_items(session, turn_id, deadline)) != items:
+        if proof.get("interrupted_before_execution") and (items2 := server.turn_items(session, turn_id, deadline)) != items:
             if not contradiction_detail:
                 return contradicted()
-            return contradicted(explicit_contradiction=True) if _classify_turn_items(items2, turn_id=turn_id, allowed=allowed, routing=routing) == "contradicted" else None
+            return contradicted(explicit_contradiction=True) if server.classify_turn_items(items2, turn_id=turn_id, allowed=allowed, routing=routing) == "contradicted" else None
         proof.pop("latest_routing_failure", None)
         return {"thread_id": session.thread_id, "turn_id": turn_id, "only_original_user_item": len(items) == 1,
                 **({"only_pre_execution_items": True} if routing else {}), **proof}
@@ -811,94 +748,19 @@ def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, inc
         return None
 
 
-def _settled_work_effect(item: JsonMap) -> bool:
-    """A recorded process exit can settle a command without making it succeed."""
-    if item.get("status") == "completed":
-        return True
-    code, started, ended = item.get("exitCode"), item.get("startedAtMs"), item.get("completedAtMs")
-    return (item.get("type") == "commandExecution" and item.get("status") == "failed"
-            and _is_int(code) and 0 < code < 128 and code not in {124, 125}
-            and _is_int(started) and _is_int(ended) and 0 < started <= ended
-            and isinstance(item.get("aggregatedOutput"), str))
-
-
-def _validate_turn_items(rows: list[JsonDict], *, turn_id: str, allowed_agent_phases: frozenset[str],
-                         effect_types: frozenset[str], require_settled_effects: bool,
-                         require_final_answer: bool, require_effects: bool = False) -> list[str] | None:
-    seen, finals, users, effects = set[str](), list[str](), 0, 0
-    for row in rows:
-        item = row.get("item") if _is_dict(row) else None
-        if (not _is_dict(row) or row.get("turnId") != turn_id or not _is_dict(item)
-                or not _is_nonempty_str(item_id := item.get("id")) or item_id in seen):
-            return None
-        seen.add(item_id)
-        kind = item.get("type")
-        if kind == "userMessage":
-            users += 1
-        elif kind == "agentMessage":
-            if (phase := item.get("phase")) not in allowed_agent_phases:
-                return None
-            if require_final_answer and phase == "final_answer":
-                if not isinstance(text := item.get("text"), str):
-                    return None
-                finals.append(text)
-        elif isinstance(kind, str) and kind in effect_types:
-            settled = _settled_work_effect(item) if require_settled_effects else item.get("status") in _TERMINAL_EFFECT_STATUSES
-            if not settled:
-                return None
-            effects += 1
-        elif kind not in _READ_ONLY_ITEM_TYPES:
-            return None
-    return finals if users == 1 and (not require_final_answer or len(finals) == 1) and (not require_effects or effects) else None
-
-
-def _read_validated_turn(
-    session: CodexChatAgentSession, deadline: float, turn_id: str, *, required_status: str,
-    allowed_agent_phases: frozenset[str], effect_types: frozenset[str], require_settled_effects: bool,
-    require_final_answer: bool, require_effects: bool = False,
-    known_turn_ids: set[str] | None = None, check_background: bool = False,
-) -> tuple[list[JsonDict], JsonDict | None, list[str], list[JsonDict], list[str]] | None:
-    checked = _read_terminal_inventory(session, deadline, turn_id=turn_id, required_status=required_status,
-                                       known_turn_ids=known_turn_ids, check_background=check_background)
-    if checked is None:
-        return None
-    inventory, target, later = checked
-    items = _turn_items(session, turn_id, deadline)
-    finals = _validate_turn_items(items, turn_id=turn_id, allowed_agent_phases=allowed_agent_phases,
-                                  effect_types=effect_types, require_settled_effects=require_settled_effects,
-                                  require_final_answer=require_final_answer, require_effects=require_effects)
-    return None if finals is None else (inventory, target, later, items, finals)
-
-
 def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str] | None = None) -> JsonDict | None:
     """Read stable settled work, including history correlated by its Core owner."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
-        validated = _read_validated_turn(
-            session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
-            effect_types=_WORK_EFFECT_TYPES, require_settled_effects=True, require_final_answer=True,
-            known_turn_ids=known_turn_ids or set(), check_background=True,
-        )
+        validated = server.completed_turn(session, turn_id, known_turn_ids=known_turn_ids or set(), settled=True)
         if validated is None:
             return None
-        inventory, _target, later, items, finals = validated
-        if not _inventory_items_unchanged(session, deadline, inventory, turn_id, items) or session._background_terminals(deadline):
-            return None
-        if (unfinished := parse_agent_response(finals[0], protected_paths=[session.work_dir]).get("unfinished_work")) is None:
-            return None
-        later_items: dict[str, list[JsonDict]] = {}
-        for value in later:
-            rows = _turn_items(session, value, deadline)
-            if _validate_turn_items(rows, turn_id=value, allowed_agent_phases=_AGENT_PHASES_COMPLETED,
-                                    effect_types=_WORK_EFFECT_TYPES, require_settled_effects=True, require_final_answer=False) is None:
-                return None
-            later_items[value] = rows
-        if any(_turn_items(session, value, deadline) != rows for value, rows in later_items.items()) or _turn_inventory(session, deadline) != inventory or session._background_terminals(deadline):
+        final, evidence = validated
+        if (unfinished := parse_agent_response(final, protected_paths=[session.work_dir]).get("unfinished_work")) is None:
             return None
         return {"thread_id": session.thread_id, "turn_id": turn_id, "completed_work": True,
                 "all_effects_settled": True, "unfinished_work": unfinished,
-                "native_inventory_sha256": _history_digest([inventory, items, later_items], compact=True)}
+                "native_inventory_sha256": _history_digest(evidence, compact=True)}
     except (CodexChatAgentError, OSError, TypeError, ValueError):
         return None
 
@@ -906,39 +768,31 @@ def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, kno
 def completed_result_review_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str], allow_untyped: bool = False) -> JsonDict | None:
     """Read a closed partial result, never certify its effects for execution."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
-        validated = _read_validated_turn(
-            session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
-            effect_types=_WORK_EFFECT_TYPES, require_settled_effects=False, require_final_answer=True, known_turn_ids=known_turn_ids,
-        )
+        validated = server.completed_turn(session, turn_id, known_turn_ids=known_turn_ids, settled=False)
         if validated is None:
             return None
-        inventory, target, _later, items, finals = validated
-        response = parse_agent_response(finals[0], protected_paths=[session.work_dir])
+        final, evidence = validated
+        response = parse_agent_response(final, protected_paths=[session.work_dir])
         work = response.get("unfinished_work")
-        if (work is None and not allow_untyped) or not _inventory_items_unchanged(session, deadline, inventory, turn_id, items):
+        if work is None and not allow_untyped:
             return None
         return {"thread_id": session.thread_id, "turn_id": turn_id, "read_only_review": True, "completed_result_review": True,
-                "unfinished_work": work, "visible_response": finals[0],
+                "unfinished_work": work, "visible_response": final,
                 **({"untyped_result_review": True, "response": response} if work is None else {}),
-                "native_inventory_sha256": _history_digest([target, items], compact=True)}
+                "native_inventory_sha256": _history_digest(evidence, compact=True)}
     except (CodexChatAgentError, OSError, TypeError, ValueError):
         return None
 
 
 def interrupted_result_readback(session: CodexChatAgentSession, turn_id: str) -> JsonDict | None:
     """Prove a stable interrupted inventory, not that its effects are safe to retry."""
-    deadline = time.monotonic() + (session.response_timeout_sec or 30.0)
     try:
-        validated = _read_validated_turn(
-            session, deadline, turn_id, required_status="interrupted", allowed_agent_phases=_AGENT_PHASES_INTERRUPTED,
-            effect_types=_INTERRUPTED_EFFECT_TYPES, require_settled_effects=False, require_final_answer=False, require_effects=True,
-        )
-        if validated is None or not _inventory_items_unchanged(session, deadline, validated[0], turn_id, validated[3]):
+        evidence = server.interrupted_turn(session, turn_id)
+        if evidence is None:
             return None
         return {"thread_id": session.thread_id, "turn_id": turn_id, "read_only_review": True, "no_final_answer": True,
-                "effects_observed": True, "native_inventory_sha256": _history_digest([validated[1], validated[3]], compact=True)}
+                "effects_observed": True, "native_inventory_sha256": _history_digest(evidence, compact=True)}
     except (CodexChatAgentError, OSError, TypeError, ValueError):
         return None
 
@@ -1015,8 +869,8 @@ class CodexAppServerAdapter:
             return False
         deadline = time.monotonic() + 5
         try:
-            checked = _read_terminal_inventory(self.session, deadline, check_background=True)
-            return checked is not None and _turn_inventory(self.session, deadline) == checked[0]
+            checked = server.read_terminal_inventory(self.session, deadline, check_background=True)
+            return checked is not None and server.turn_inventory(self.session, deadline) == checked[0]
         except (RuntimeError, ValueError, OSError):
             return False
 
@@ -1041,6 +895,24 @@ class CodexAppServerAdapter:
             yield native
         finally:
             native.close()
+
+    @staticmethod
+    def quota_recovered(*, codex_bin: str, codex_home: Path) -> bool:
+        """After a refusal only an affirmative meter read reopens a metered account."""
+        try:
+            with CodexAppServerAdapter._persisted_thread_observer(codex_bin=codex_bin, codex_home=codex_home) as native:
+                return server.quota_recovered(native)
+        except _ROUTING_ERRORS:
+            return False
+
+    @staticmethod
+    def confirmed_context_overflow(*, codex_bin: str, codex_home: Path, thread_id: str, turn_ids: list[str]) -> bool:
+        """Only a stable, terminal suffix of rejected inputs can retire a managed thread."""
+        if not thread_id or not turn_ids or not all(_is_nonempty_str(key) for key in turn_ids):
+            return False
+        with CodexAppServerAdapter._persisted_thread_observer(codex_bin=codex_bin, codex_home=codex_home) as native:
+            native.thread_id = thread_id
+            return server.confirmed_context_overflow(native, turn_ids)
 
     @staticmethod
     def failed_request_observation(*, codex_bin: str, codex_home: Path, thread_ids: list[str], turn_id: str,
@@ -1273,6 +1145,10 @@ class CodexAppServerAdapter:
         on_task_completed: Callable[[str, JsonMap | None], None] | None = None,
     ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
+        # Check the actual transport too, including ephemeral subscriptions.
+        # An unsupported meter on a healthy host is not evidence of exhaustion.
+        if self.session._managed_goal_read_default and not self.uses_oar_backend:
+            server.require_task_allowance(self.session)
         return self.session.send(message, attachments=attachments or None, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
                                  on_usage_observed=on_usage_observed,
@@ -1293,7 +1169,7 @@ class CodexAppServerAdapter:
                 error_code="unsupported_configuration",
                 gate=None,
             )
-        return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec or 5.0, 5.0))
+        return server.turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec or 5.0, 5.0))
 
     @staticmethod
     def persisted_steering_delivery_readback(*, codex_bin: str, codex_home: Path,

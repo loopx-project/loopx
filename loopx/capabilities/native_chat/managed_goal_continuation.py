@@ -40,8 +40,8 @@ from .managed_material_review_recovery import (
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution, stale_selection,
-    _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, worker_before_unstarted_retry,
+    _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, session_quota_due_ms, worker_before_unstarted_retry,
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
@@ -951,9 +951,7 @@ def advance_idle_session(
                 if (cadence.get("eligibility") or {}).get("eligible_now") is False:
                     return None
                 inventory = None
-        if guard.get("should_run") is not True:
-            if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
-                return material_review(guard)
+        if guard.get("should_run") is not True and action not in _IDLE_MATERIAL_REVIEW_ACTIONS:
             return None
         if action != "lark_inbox_reply_due" or not effective_reply_routes:
             break
@@ -970,6 +968,21 @@ def advance_idle_session(
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
         return _resume_ready_successor(service, actor, guard, cancelled, already_reopened=_after_reopen)
     drift_facts = _inbox_binding_drift_facts(guard)
+    # A review and a worker share the same native context and allowance.
+    from .managed_handoff import recover_context_overflow
+    history = recent_automatic_turns(service.store, session_row, actor)
+    if cancelled():
+        return None
+    if recover_context_overflow(service.controller, session_row, actor, history):
+        record_check(service.controller, session, "checking", **drift_facts)
+        return None
+    due = session_quota_due_ms(service.controller, session_row, actor, history)
+    if due is not None and due > time.time_ns() // 1_000_000:
+        record_check(service.controller, session, "scheduled", next_eligible_at_ms=due,
+                     reason="quota_exhausted", **drift_facts)
+        return None
+    if guard.get("should_run") is not True:
+        return material_review(guard)
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
@@ -1082,7 +1095,6 @@ def advance_idle_session(
     from .managed_progress import settle_displaced_progress
     from .managed_route import persisted_revisions
     revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
-    history = recent_automatic_turns(service.store, session_row, actor, revisions)
     index = managed_history(service.store, session, revisions)
     revisions = persisted_revisions(service.store, service.controller, actor, revisions, index=index)
     if len(rows) != len(revisions):
@@ -1091,23 +1103,6 @@ def advance_idle_session(
     if settle_displaced_progress(service, actor, revisions, history):
         record_check(service.controller, session, "checking", **drift_facts)
         return None
-    # Respect active subscription quota cooldowns for the current executor host
-    # unconditionally (not only when held_choice_ids is non-empty), while allowing
-    # immediate recovery after a recorded executor handoff to a different host.
-    if history:
-        latest_turn = history[0]
-        latest_req = latest_turn.get("loopx_request")
-        same_host_quota = not (
-            isinstance(latest_req, Mapping)
-            and _retry_across_executors(service.store, actor, latest_req, None)
-        )
-        latest_due = quota_cooldown_due_ms(latest_turn) if same_host_quota else None
-        if latest_due is not None and latest_due > time.time_ns() // 1_000_000:
-            record_check(
-                service.controller, session, "scheduled",
-                next_eligible_at_ms=latest_due, reason="quota_exhausted", **drift_facts,
-            )
-            return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection, unless superseded by an
     # explicit owner wake or newer owner input.
