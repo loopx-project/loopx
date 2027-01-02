@@ -166,10 +166,97 @@ def _attach_reconnected_receiver(
             controller.adapters[sid] = target
 
 
+def recover_context_overflow(
+    controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any], history: list[dict[str, Any]],
+) -> bool:
+    """Change only the native thread. Core must review the handoff before any new work."""
+    from .managed_retry import _journal_observation, completed_native_execution, replan_operation, task_stop_observation
+    from .steward_monitor_turns import ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+
+    thread = session.get("upstream_thread_id")
+    if (not history or not thread or session.get("agent_id") != "codex" or not session.get("agent_model_id")
+            or session.get("adapter_kind") != "codex_app_server" or session.get("active_turn_id")
+            or session.get("status") != "ready" or session.get("continue_goal") is not True):
+        return False
+    latest = completed_native_execution(history[0]) or {}
+    if latest.get("result_kind") != "host_failure":
+        return False
+    request = history[0]["loopx_request"]
+    # A legacy worker needs both original and retry. A review has a
+    # separate obligation and journal. Both need native overflow evidence.
+    legacy = latest.get("error_code") is None
+    todo = request.get("todo_id")
+    pair = legacy and bool(todo)
+    if pair:
+        previous = history[1]["loopx_request"].get("turn_instance_id") if len(history) > 1 else None
+        if not previous or request.get("turn_instance_id") != f"{previous}{ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX}":
+            return False
+    elif not legacy and latest.get("error_code") != "context_window_exceeded":
+        return False
+    # A fresh receiver that also overflows must not rotate again without work.
+    if not any(row.get("_managed_source_thread_id") == thread and row["loopx_request"].get("actor") == actor
+               and (prior := completed_native_execution(row)) and prior.get("status") == "committed"
+               and prior.get("result_kind") in {"validated_progress", "validated_completion"}
+               and prior.get("replayed") is False for row in history[1:]):
+        return False
+
+    from ...control_plane.turn_driver.loop_controller import ScheduledTurnCheck, overflow_handoff_eligible
+    from ...control_plane.turn_driver.session_recovery import executor_rotation_allowed
+    from .codex_adapter import CodexAppServerAdapter
+    from .managed_progress import same_managed_session
+
+    try:
+        turns = history[:2] if pair else history[:1]
+        for turn in turns:
+            run = completed_native_execution(turn) or {}
+            req = turn["loopx_request"]
+            if (not same_managed_session(turn, controller.store, session=session)
+                    or turn.get("_managed_source_thread_id") != thread or req.get("actor") != actor
+                    or req.get("work_kind") != "native_turn" or "registered_watch" in req
+                    or req.get("todo_id") != todo
+                    or run.get("error_code") != latest.get("error_code")):
+                return False
+            if todo:
+                proof = task_stop_observation(controller, session, actor, turn, run)
+            else:
+                proof = _journal_observation(controller, actor, turn, run, review=True)
+                if not proof or req["turn_instance_id"] != "managed-session." + replan_operation(proof["obligation"]):
+                    return False
+            if not proof or proof.get("goal_instance_id") != actor.get("goal_instance_id"):
+                return False
+            if not overflow_handoff_eligible(
+                ScheduledTurnCheck(run, stop_observation=proof), actor, todo, legacy=legacy,
+            ):
+                return False
+        root = _handoff_root(controller, actor["goal_id"])
+        if not executor_rotation_allowed(root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+                                         thread_id=thread, require_settled=True):
+            return False
+        if not CodexAppServerAdapter.confirmed_context_overflow(
+            codex_bin=controller.codex_bin, codex_home=Path(session["codex_home"]), thread_id=thread,
+            turn_ids=[turn["upstream_turn_id"] for turn in turns],
+        ):
+            return False
+        mode = session["managed_permission_mode"]
+        body = dict(goal_id=actor["goal_id"], goal_instance_id=session.get("goal_instance_id"),
+                    managed_agent_id=actor["agent_id"], if_session_updated_at=session["updated_at"],
+                    from_executor="codex", executor="codex", if_permission_mode=mode,
+                    confirm_unrestricted=mode == "unrestricted_explicit", agent_model_id=session["agent_model_id"],
+                    agent_reasoning_effort=session.get("agent_reasoning_effort"))
+        if session.get("managed_subscription"):
+            body["subscription_slot"] = session["managed_subscription"]["slot"]
+        handoff_managed_executor(controller, session_id=actor["session_id"], body=body,
+                                 objective=session.get("objective") or "", recovery_source=session)
+        return True
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 @guard_submission
 @guard_control
 def handoff_managed_executor(
     controller: Any, *, session_id: str, body: dict[str, Any], objective: str,
+    recovery_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preflight outside storage locks. Commit only if both identities still match."""
     fields = {"goal_id", "goal_instance_id", "managed_agent_id", "if_session_updated_at",
@@ -199,6 +286,17 @@ def handoff_managed_executor(
         source = store.load_session(session_id)
         if source is None:
             raise KeyError("chat session was not found")
+        if recovery_source is not None:
+            if recovery_source != source:
+                raise ManagedHandoffConflict("The overflowed conversation changed.")
+            # Background terminals belong to the live adapter, not the persisted reader.
+            with controller.lock:
+                current = controller.adapters.get(session_id)
+            if current is not None and (
+                not isinstance(current, _resolve("CodexAppServerAdapter"))
+                or current.upstream_thread_id != source["upstream_thread_id"] or not current.answer_review_replaceable()
+            ):
+                raise ManagedHandoffConflict("The overflowed executor is still busy.")
         checkout = _admit(controller, source, selection)
         commit = _resolve("managed_session_goal_commit")(store=store, registry_path=controller.registry_path, session_id=session_id)
         if permission_only:
@@ -235,9 +333,17 @@ def handoff_managed_executor(
                 return source
             if selection["executor"] == "codex":
                 binding["managed_permission_mode"] = selection["if_permission_mode"]
+            if recovery_source is not None:
+                # Pin the observed model for launch without turning inherited defaults into user choices.
+                for key in ("requested_agent_model_id", "requested_agent_reasoning_effort"):
+                    if source.get(key) is None:
+                        binding[key] = None
+                if any(source.get(k) != v for k, v in binding.items() if k != "upstream_thread_id"):
+                    raise ManagedHandoffConflict("Recovery must preserve the managed executor settings.")
             cutover = prepare_core_executor_cutover(
                 controller, source=source, receiver={**source, **binding},
                 from_executor=selection["from_executor"], to_executor=selection["executor"],
+                auto_rotation=recovery_source is not None, explicit_replan=recovery_source is not None,
             )
             with commit():
                 if checkout != _admit(controller, source, selection):
@@ -354,6 +460,7 @@ def _handoff_root(controller: Any, goal_id: str) -> Path:
 def prepare_core_executor_cutover(
     controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
     from_executor: str, to_executor: str, auto_rotation: bool = False, recover_empty: bool = False,
+    explicit_replan: bool = False,
 ) -> AbstractContextManager[Any]:
     from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
     from .steward_managed_mode import managed_session_host_for_session
@@ -369,7 +476,7 @@ def prepare_core_executor_cutover(
         host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source),
-        auto_rotation=auto_rotation, recover_empty=recover_empty,
+        auto_rotation=auto_rotation, recover_empty=recover_empty, explicit_replan=explicit_replan,
         rotation_source=source.get("upstream_thread_id") if auto_rotation else None,
     )
 

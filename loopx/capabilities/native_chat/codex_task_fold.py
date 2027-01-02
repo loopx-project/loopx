@@ -8,7 +8,7 @@ import time
 
 from ...chat.agent import CodexChatAgentError, CodexChatAgentSession
 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
-from .codex_adapter import _turn_items
+from ...hosts.codex_app_server import require_task_allowance, turn_items
 
 TaskCompleted = Callable[[str, Mapping[str, object] | None], None]
 
@@ -38,7 +38,7 @@ def _tail(session: CodexChatAgentSession, deadline: float) -> list[str]:
 def _single_task_input(session: CodexChatAgentSession, turn: str, deadline: float, expected: object) -> bool:
     # Steering adds user input in the same turn. Never drop it, even at the tip.
     inputs: list[object] = []
-    for row in _turn_items(session, turn, deadline):
+    for row in turn_items(session, turn, deadline):
         item = row.get("item")
         if row.get("turnId") != turn or not isinstance(item, dict) or not item.get("type"):
             return False
@@ -66,6 +66,10 @@ def _replace_tail(session: CodexChatAgentSession, bounds: Mapping[str, object]) 
             return False
     except (CodexChatAgentError, OSError):
         return False
+
+    # A rejected task must not remove history for a replacement it cannot deliver.
+    if getattr(session, "_managed_goal_read_default", False):
+        require_task_allowance(session)
 
     # Use the same current Goal, lease and session guard as turn/start. A
     # rejected launch must propagate. An absent RPC ack is not proof of failure.

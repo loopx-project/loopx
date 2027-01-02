@@ -1157,7 +1157,7 @@ def test_automatic_recovery_reads_only_the_adjacent_window(tmp_path, monkeypatch
 
     monkeypatch.setattr(store_turns, "chat_store_transact", observe)
     history = managed_retry.recent_automatic_turns(
-        store, session, actor, {"todo": "revision"}, before_turn_id="t65",
+        store, session, actor, before_turn_id="t65",
     )
     assert [row["turn_id"] for row in history] == [f"t{i}" for i in range(64, 0, -1)]
     assert sizes == [64]
