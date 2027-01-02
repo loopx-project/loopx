@@ -39,18 +39,25 @@ managed host off its resolved execution profile.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..file_lock import exclusive_file_lock
+from ..file_lock import exclusive_file_lock, write_json_atomic
 from ..paths import RuntimeRouteStatus, default_runtime_route, select_default_runtime_root
-from ..registry import atomic_write_json, read_json
 from .operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
     OPERATOR_ENDPOINT_ENV_VAR,
+)
+from .runtime.private_permissions import protect_private_path
+from .runtime.safe_state_io import (
+    ensure_unlinked_directory_chain,
+    ensure_unlinked_regular_leaf,
+    read_bounded_regular_bytes,
+    unlink_regular_under_root,
 )
 
 OPERATOR_PROVIDER_STORE_SCHEMA = "operator_provider_credential_v0"
@@ -72,6 +79,7 @@ STATUS_INVALID = "invalid"
 # unbounded value would land in a prompt-adjacent readback and a lock file.
 _VALUE_LIMIT = 4096
 _BASE_URL_LIMIT = 512
+_MAX_CREDENTIAL_FILE_BYTES = 16_384
 _URL_SCHEMES = ("http://", "https://")
 
 REPAIR_WRITE_OPERATOR_CREDENTIAL = (
@@ -163,10 +171,23 @@ def read_operator_provider(runtime_root: Path | None = None) -> dict[str, Any] |
     unreadable".
     """
 
-    path = operator_provider_store_path(runtime_root)
-    if not path.is_file():
+    root = machine_runtime_root(runtime_root)
+    path = root / OPERATOR_PROVIDER_STORE_REF
+    raw = read_bounded_regular_bytes(
+        root,
+        path,
+        max_bytes=_MAX_CREDENTIAL_FILE_BYTES,
+        missing_ok=True,
+    )
+    if raw is None:
         return None
-    return normalize_operator_provider(read_json(path))
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("operator provider credential is not valid UTF-8 JSON") from exc
+    if not isinstance(decoded, Mapping):
+        raise ValueError("operator provider credential must be a JSON object")
+    return normalize_operator_provider(decoded)
 
 
 def operator_provider_fingerprint(api_key: str | None) -> str | None:
@@ -204,18 +225,16 @@ def operator_provider_revision(record: Mapping[str, Any] | None) -> str:
     return f"sha256:{digest}"
 
 
-def _secure_write(path: Path, payload: dict[str, Any]) -> None:
+def _secure_write(root: Path, path: Path, payload: dict[str, Any]) -> None:
     """Write a credential so only its owner can read it, or not at all."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    atomic_write_json(path, payload)
-    path.chmod(0o600)
-
-
-def _remove_operator_provider(path: Path) -> None:
-    if path.is_file():
-        path.unlink()
+    creds_dir = ensure_unlinked_directory_chain(
+        root, path.parent, create=True, mode=0o700
+    )
+    protect_private_path(creds_dir, directory=True)
+    ensure_unlinked_regular_leaf(path)
+    write_json_atomic(path, payload, mode=0o600, indent=2)
+    protect_private_path(path)
 
 
 def write_operator_provider(
@@ -235,8 +254,17 @@ def write_operator_provider(
     credential the operator did not mean to touch.
     """
 
-    path = operator_provider_store_path(runtime_root)
+    root = machine_runtime_root(runtime_root)
+    path = root / OPERATOR_PROVIDER_STORE_REF
+    creds_dir = ensure_unlinked_directory_chain(
+        root, path.parent, create=True, mode=0o700
+    )
+    protect_private_path(creds_dir, directory=True)
+    ensure_unlinked_regular_leaf(path)
+    ensure_unlinked_regular_leaf(Path(f"{path}.lock"))
     with exclusive_file_lock(path, operation="write_operator_provider"):
+        ensure_unlinked_directory_chain(root, path.parent, create=False)
+        ensure_unlinked_regular_leaf(path)
         stored = read_operator_provider(runtime_root)
         current: dict[str, Any] = dict(stored) if stored is not None else {
             "schema_version": OPERATOR_PROVIDER_STORE_SCHEMA,
@@ -255,9 +283,9 @@ def write_operator_provider(
         if normalized[PROVIDER_KEY_FIELD] is None and normalized[BASE_URL_FIELD] is None:
             # An empty record configures nothing, and leaving it behind would
             # make "this machine has a credential" read as configured.
-            _remove_operator_provider(path)
+            unlink_regular_under_root(root, path)
         else:
-            _secure_write(path, normalized)
+            _secure_write(root, path, normalized)
     return operator_provider_projection(runtime_root, environ=environ)
 
 
@@ -268,9 +296,14 @@ def clear_operator_provider(
 ) -> dict[str, Any]:
     """Remove this machine's stored credential and return the readback."""
 
-    path = operator_provider_store_path(runtime_root)
-    with exclusive_file_lock(path, operation="clear_operator_provider"):
-        _remove_operator_provider(path)
+    root = machine_runtime_root(runtime_root)
+    path = root / OPERATOR_PROVIDER_STORE_REF
+    ensure_unlinked_directory_chain(root, path.parent, create=False)
+    if path.parent.exists():
+        ensure_unlinked_regular_leaf(path)
+        ensure_unlinked_regular_leaf(Path(f"{path}.lock"))
+        with exclusive_file_lock(path, operation="clear_operator_provider"):
+            unlink_regular_under_root(root, path)
     return operator_provider_projection(runtime_root, environ=environ)
 
 

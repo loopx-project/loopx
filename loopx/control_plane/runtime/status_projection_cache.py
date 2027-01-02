@@ -3,8 +3,6 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-import os
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,9 +10,15 @@ from typing import Any
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "load_registry": ("...history", "load_registry"),
     "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
+    "write_json_atomic": ("...file_lock", "write_json_atomic"),
     "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
     "serve_projection_envelope": ("..projection_envelope_facts", "serve_projection_envelope"),
     "normalize_required_capabilities": ("..todos.contract", "normalize_required_capabilities"),
+    "protect_private_path": (".private_permissions", "protect_private_path"),
+    "ensure_unlinked_directory_chain": (".safe_state_io", "ensure_unlinked_directory_chain"),
+    "ensure_unlinked_regular_leaf": (".safe_state_io", "ensure_unlinked_regular_leaf"),
+    "open_bounded_regular_file": (".safe_state_io", "open_bounded_regular_file"),
+    "read_bounded_regular_bytes": (".safe_state_io", "read_bounded_regular_bytes"),
     "runtime_now_utc": (".time", "now_utc"),
     "runtime_now_utc_iso": (".time", "now_utc_iso"),
     "parse_timestamp": (".time", "parse_timestamp"),
@@ -41,6 +45,7 @@ def __dir__() -> list[str]:
 
 
 STATUS_PROJECTION_CACHE_SCHEMA_VERSION = "status_projection_cache_v0"
+MAX_STATUS_PROJECTION_CACHE_BYTES = 32 * 1024 * 1024
 
 
 def _normalized_available_capabilities(value: Any) -> list[str]:
@@ -143,12 +148,15 @@ def cached_goal_run_index_is_current(
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     digest = hashlib.sha256()
     try:
-        with index_path.open("rb") as stream:
+        with _resolve("open_bounded_regular_file")(
+            runtime_root, index_path, missing_ok=True
+        ) as opened:
+            if opened is None:
+                return expected is None
+            stream, _ = opened
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
-    except FileNotFoundError:
-        return expected is None
-    except OSError:
+    except (OSError, ValueError):
         return False
     return f"sha256:{digest.hexdigest()}" == expected
 
@@ -219,12 +227,18 @@ def load_status_projection_cache(
     if max_age_seconds < 0:
         metadata["miss_reason"] = "disabled"
         return None, metadata
-    if not path.exists():
-        metadata["miss_reason"] = "missing"
-        return None, metadata
     try:
-        cache_record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_bytes = _resolve("read_bounded_regular_bytes")(
+            runtime_root,
+            path,
+            max_bytes=MAX_STATUS_PROJECTION_CACHE_BYTES,
+            missing_ok=True,
+        )
+        if raw_bytes is None:
+            metadata["miss_reason"] = "missing"
+            return None, metadata
+        cache_record = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         metadata["miss_reason"] = "unreadable"
         metadata["error"] = str(exc)
         return None, metadata
@@ -291,7 +305,11 @@ def write_status_projection_cache(
         include_presentation_projections=include_presentation_projections,
     )
     path = Path(str(metadata["path"]))
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _resolve("ensure_unlinked_directory_chain")(
+        runtime_root, path.parent, create=True, mode=0o700
+    )
+    _resolve("protect_private_path")(path.parent, directory=True)
+    _resolve("ensure_unlinked_regular_leaf")(path)
     stored_payload = dict(payload)
     stored_payload.pop("projection_cache", None)
     record = {
@@ -299,18 +317,15 @@ def write_status_projection_cache(
         "generated_at": now_utc_iso(),
         "payload": stored_payload,
     }
-    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    try:
-        temp_path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temp_path.replace(path)
-    finally:
-        try:
-            temp_path.unlink()
-        except FileNotFoundError:
-            pass
+    _resolve("write_json_atomic")(
+        path,
+        record,
+        mode=0o600,
+        directory_mode=0o700,
+        indent=2,
+        sort_keys=True,
+    )
+    _resolve("protect_private_path")(path)
     metadata.update(
         {
             "hit": False,

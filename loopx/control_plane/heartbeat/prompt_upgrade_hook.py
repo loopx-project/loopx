@@ -11,7 +11,7 @@ from pathlib import Path
 import shlex
 from typing import Any, Mapping
 
-from ...file_lock import exclusive_file_lock
+from ...file_lock import exclusive_file_lock, write_json_atomic
 from ...history import load_registry
 from ...paths import codex_automation_database, resolve_runtime_root
 from ...upgrade import codex_home
@@ -20,10 +20,18 @@ from ..capability_hooks import (
     TurnStartHookRegistration,
     dispatch_turn_start_hooks,
 )
-from .automation_upgrade import _atomic, _connect, _read, digest
+from ..runtime.private_permissions import protect_private_path
+from ..runtime.safe_state_io import (
+    ensure_unlinked_directory_chain,
+    ensure_unlinked_regular_leaf,
+    read_bounded_regular_bytes,
+    unlink_regular_under_root,
+)
+from .automation_upgrade import _connect, _read, digest
 
 _SCHEMA = "loopx_deferred_prompt_upgrade_v0"
 _HOOK = "heartbeat.prompt_upgrade"
+_MAX_RECEIPT_BYTES = 256 * 1024
 
 
 def receipt_path(runtime_root: Path, registry: Path, home: Path) -> Path:
@@ -31,10 +39,17 @@ def receipt_path(runtime_root: Path, registry: Path, home: Path) -> Path:
     return runtime_root / "automation-prompt-upgrades" / (digest(scope) + ".json")
 
 
-def _read_receipts(path: Path) -> dict[str, Any]:
-    if not path.exists():
+def _read_receipts(path: Path, *, runtime_root: Path | None = None) -> dict[str, Any]:
+    root = runtime_root if runtime_root is not None else path.parent.parent
+    raw = read_bounded_regular_bytes(
+        root,
+        path,
+        max_bytes=_MAX_RECEIPT_BYTES,
+        missing_ok=True,
+    )
+    if raw is None:
         return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(raw.decode("utf-8"))
     if (not isinstance(payload, dict) or payload.get("schema_version") != _SCHEMA
             or not isinstance(payload.get("entries"), dict)):
         raise ValueError("invalid deferred prompt upgrade receipt")
@@ -45,11 +60,18 @@ def record_deferred_upgrades(*, registry: Path, home: Path, runtime_root: str | 
                              cli_bin: str, entries: dict[str, Any], results: list[dict[str, Any]]) -> None:
     root = resolve_runtime_root(load_registry(registry), runtime_root, registry_path=registry)
     path = receipt_path(root, registry, home)
+    ensure_unlinked_directory_chain(root, path.parent, create=False)
+    ensure_unlinked_regular_leaf(path)
     if not path.exists() and not any(result["status"] == "deferred" for result in results):
         return
+    ensure_unlinked_directory_chain(root, path.parent, create=True, mode=0o700)
+    protect_private_path(path.parent, directory=True)
+    ensure_unlinked_regular_leaf(path.with_name(f"{path.name}.lock"))
     # Independent sync-installed subsets cannot erase each other's reminders.
     with exclusive_file_lock(path):
-        pending = _read_receipts(path)
+        ensure_unlinked_directory_chain(root, path.parent, create=True, mode=0o700)
+        ensure_unlinked_regular_leaf(path)
+        pending = _read_receipts(path, runtime_root=root)
         for result in results:
             identifier = result["automation_id"]
             if result["status"] == "deferred":
@@ -61,15 +83,25 @@ def record_deferred_upgrades(*, registry: Path, home: Path, runtime_root: str | 
             else:
                 pending.pop(identifier, None)
         if pending:
-            _atomic(path, json.dumps({"schema_version": _SCHEMA, "entries": pending}))
-        elif path.exists():
-            path.unlink()
+            write_json_atomic(
+                path,
+                {"schema_version": _SCHEMA, "entries": pending},
+                mode=0o600,
+                directory_mode=0o700,
+                fsync_directory=True,
+            )
+            protect_private_path(path)
+        else:
+            unlink_regular_under_root(root, path)
 
 
 def prompt_upgrade_hook(*, registry: Path, runtime_root: Path, goal_id: str,
                         agent_id: str) -> TurnStartHookRegistration | None:
     home = codex_home().expanduser().resolve()
-    pending = _read_receipts(receipt_path(runtime_root, registry, home))
+    pending = _read_receipts(
+        receipt_path(runtime_root, registry, home),
+        runtime_root=runtime_root,
+    )
     candidates = [(key, value) for key, value in pending.items()
         if isinstance(value, dict) and value.get("goal_id") == goal_id
         and value.get("agent_id") == agent_id]
