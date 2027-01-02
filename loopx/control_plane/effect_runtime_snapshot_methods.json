@@ -9,6 +9,7 @@
   "todo.quota_planning.project",
   "goal.replan_rules.evaluate",
   "goal.vision_wait.project",
+  "goal.vision_read_model.project",
   "collaboration.inbox.read",
   "collaboration.delegation.inventory_page",
   "benchmark.trajectory.codex-usage",
