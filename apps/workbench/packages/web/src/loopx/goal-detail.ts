@@ -228,6 +228,12 @@ async function readGoalDetail(url: string, token: string | undefined, goalId: st
   if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(url, { headers, signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
+  if (response.status === 503) {
+    const body: unknown = await response.json().catch(() => null);
+    if (body && typeof body === 'object' && 'error_code' in body && body.error_code === 'canonical_authority_required') {
+      throw new LoopxStatusError(body.error_code, body.error_code);
+    }
+  }
   if (response.status === 502) {
     const body = await response.json().catch(() => null);
     throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');

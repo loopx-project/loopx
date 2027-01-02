@@ -156,7 +156,7 @@ export interface LoopxStatus {
 }
 
 /** Why no status is shown. The three states a person can tell apart. */
-export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string; retryable?: boolean } | { kind: 'bad-data'; detail: string };
+export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string; retryable?: boolean } | { kind: 'bad-data'; detail: string } | { kind: 'canonical_authority_required'; detail: string };
 
 export type LoopxStatusState =
   | { state: 'loading' }
@@ -620,6 +620,7 @@ export function failureLabel(failure: LoopxStatusFailure | null): string {
   if (!failure) return '';
   if (failure.kind === 'not-connected') return t('loopx.notConnected');
   if (failure.kind === 'bad-data') return t('loopx.badData', failure.detail);
+  if (failure.kind === 'canonical_authority_required') return t('loopx.storageUpgradeRequired');
   if (failure.detail === 'loopx_core_unavailable') return t('loopx.coreDown');
   return t('loopx.unavailable', failure.detail);
 }

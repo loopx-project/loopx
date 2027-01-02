@@ -3242,6 +3242,7 @@ export const en: Messages = {
   },
   'loopx.objective': 'Objective',
   'loopx.notConnected': 'The LoopX core is not connected yet (proxy not ready, or the Python service is down).',
+  'loopx.storageUpgradeRequired': 'This Goal needs a storage upgrade. Ask the owner to back it up and review the import plan with loopx coordination-shadow prepare-import --help. Retry after migration.',
   'loopx.coreDown': 'LoopX Core is unreachable. Try again shortly.',
   'loopx.badData': (detail: string) => `LoopX status failed to parse: ${detail}`,
   'loopx.unavailable': (detail: string) => `The LoopX core is unavailable: ${detail}`,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { failureLabel, loopxFailureOf } from '../src/loopx/status.js';
 
 import {
   fetchGoalDetail,
@@ -199,5 +200,30 @@ test('fetchGoalDetail keeps shared transport alive while any caller remains, abo
     await new Promise(resolve => setTimeout(resolve, 10));
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('only the structured storage refusal on a scoped 503 offers migration guidance', async () => {
+  const saved = globalThis.fetch;
+  assert.doesNotMatch(failureLabel(loopxFailureOf(new Error('canonical_authority_required'))), /prepare-import/);
+  const upgrade = { error_code: 'canonical_authority_required', error: 'private diagnostic' };
+  try {
+    for (const [body, status, expected] of [
+      [JSON.stringify(upgrade), 503, true],
+      [JSON.stringify(upgrade), 500, false],
+      [JSON.stringify({ error: upgrade.error_code }), 503, false],
+      ['not JSON', 503, false],
+    ] as const) {
+      globalThis.fetch = async () => new Response(body, { status });
+      await assert.rejects(fetchGoalDetail('test', goalId), error => {
+        const label = failureLabel(loopxFailureOf(error));
+        assert.equal(label.includes('coordination-shadow prepare-import --help'), expected);
+        assert.doesNotMatch(label, /private diagnostic/);
+        if (!expected) assert.match(label, new RegExp('status answered ' + status));
+        return true;
+      });
+    }
+  } finally {
+    globalThis.fetch = saved;
   }
 });
