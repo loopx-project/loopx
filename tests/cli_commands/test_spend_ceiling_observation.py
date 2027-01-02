@@ -318,6 +318,54 @@ def test_agent_scoped_ledger_receipt_only_window_is_complete_zero(tmp_path: Path
         "unit": "usd", "observed": 0, "coverage": "complete"}
 
 
+@pytest.mark.parametrize("operation", ["--preview", "--admit"])
+@pytest.mark.parametrize("used, expected", [(100, "deny"), (99, "admit")])
+def test_bad_usage_cannot_erase_known_spend_under_a_soft_warning(
+    tmp_path: Path, operation: str, used: int, expected: str,
+) -> None:
+    root = _runtime(tmp_path, [
+        _run("measured", ago=timedelta(hours=1), usage=_usage(input_tokens=used)),
+        _run("invalid", ago=timedelta(hours=2), usage={"schema_version": "run_usage_v0"}),
+    ])
+    command = ["spend-ceiling", "--goal-id", GOAL_ID]
+    code, _ = _cli(tmp_path, root, [
+        *command, "--unit", "tokens", "--mode", "soft", "--window", "24h", "--amount", "100",
+        "--unknown-spend", "admit_with_warning", "--owner-reference", "owner instruction",
+        "--expected-revision", "0", "--execute",
+    ])
+    assert code == 0
+    code, result = _cli(tmp_path, root, [*command, operation, "--request-id", "launch"])
+    assert code == 0, result
+    decision = result["decision"]
+    assert decision["decision"] == expected
+    assert decision["coverage"] == "partial" and decision["observed"] == used
+    if expected == "deny":
+        assert decision["reason_code"] == "spend_ceiling_exceeded"
+    else:
+        assert decision["warning"] == "spend_measurement_incomplete"
+    _, readback = _cli(tmp_path, root, command)
+    assert len(readback["outstanding_reserved"]) == int(operation == "--admit" and expected == "admit")
+
+
+@pytest.mark.parametrize("window, days", [("24h", 1), ("7d", 7)])
+def test_invalid_usage_stops_affecting_only_the_window_it_leaves(tmp_path, monkeypatch, window, days):
+    from loopx.control_plane.quota import spend_observation
+
+    boundary = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    bad = _run("invalid", ago=timedelta(), usage={"schema_version": "run_usage_v0"})
+    bad["generated_at"] = (boundary - timedelta(days=days)).isoformat()
+    good = _run("measured", ago=timedelta(), usage=_usage(input_tokens=40, cost_usd=0.25))
+    good["generated_at"] = (boundary - timedelta(hours=1)).isoformat()
+    root = _runtime(tmp_path, [bad, good])
+    for unit, amount in [("tokens", 40), ("usd", 0.25)]:
+        for drift, coverage in [(0, "partial"), (1, "complete")]:
+            now = boundary + timedelta(microseconds=drift)
+            monkeypatch.setattr(spend_observation, "now_utc", lambda: now)
+            assert _observed_spend(root, GOAL_ID, unit, window) == {
+                "unit": unit, "observed": amount, "coverage": coverage,
+            }
+
+
 def test_usage_coverage_shares_observation_clock_at_window_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
