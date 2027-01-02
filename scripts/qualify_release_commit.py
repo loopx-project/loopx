@@ -887,6 +887,10 @@ def _ancestor_shards(
         if delta is None or not isinstance(part, dict) or not isinstance(digest, str):
             continue
         if delta:
+            # A single shard must run every changed test. Let that worker
+            # collect once and report any collection errors through JUnit.
+            if shards == 1:
+                continue
             if collection is None:
                 with _PytestNamespace("lxq-collect-", keep_failed=False) as attempt:
                     try:
