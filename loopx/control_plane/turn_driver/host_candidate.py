@@ -74,6 +74,31 @@ TEXT_LIMITS = {
     "summary": 400,
 }
 
+
+class DowngradedHostResult(dict[str, Any]):
+    """In-turn result dict carrying a pre-normalization downgrade reason without adding JSON keys."""
+
+    def __init__(self, payload: Mapping[str, Any], *, downgrade_reason: str) -> None:
+        super().__init__(payload)
+        self.downgrade_reason = downgrade_reason
+
+
+def missing_evidence_downgrade_reason(
+    result: Mapping[str, Any],
+    *,
+    downgrade_reason: str | None = None,
+) -> str | None:
+    """Return remediation guidance only when build_result downgraded a material claim to wait."""
+    reason = result.downgrade_reason if isinstance(result, DowngradedHostResult) else downgrade_reason
+    if (
+        reason == "missing_host_execution_evidence"
+        and result.get("result_kind") == "wait"
+        and result.get("classification") == "missing_host_execution_evidence"
+    ):
+        return str(result.get("next_action") or "Return required work_evidence and validation_evidence arrays.")
+    return None
+
+
 def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
     """Deliver the plan's original source; decode saved v0 plans as recorded."""
     return _complete_loopx_turn_host_request(_assemble_loopx_turn_host_request(plan))
@@ -948,23 +973,26 @@ def build_result(
             if field not in candidate
         ]
         if missing_evidence:
-            return {
-                "schema_version": LOOPX_TURN_RESULT_SCHEMA,
-                "turn_key": turn_key,
-                "result_kind": "wait",
-                "completed_phases": list(COMPLETED_PHASES),
-                "classification": "missing_host_execution_evidence",
-                "next_action": _bounded(
-                    f"{host_name} returned a material result without required "
-                    + " and ".join(missing_evidence)
-                    + "; rerun with typed public-safe work evidence.",
-                    limit=TEXT_LIMITS["next_action"],
-                ),
-                "vision_unchanged_reason": _bounded(
-                    "host adapter could not accept material work without typed evidence",
-                    limit=TEXT_LIMITS["vision_unchanged_reason"],
-                ),
-            }
+            return DowngradedHostResult(
+                {
+                    "schema_version": LOOPX_TURN_RESULT_SCHEMA,
+                    "turn_key": turn_key,
+                    "result_kind": "wait",
+                    "completed_phases": list(COMPLETED_PHASES),
+                    "classification": "missing_host_execution_evidence",
+                    "next_action": _bounded(
+                        f"{host_name} returned a material result without required "
+                        + " and ".join(missing_evidence)
+                        + "; rerun with typed public-safe work evidence.",
+                        limit=TEXT_LIMITS["next_action"],
+                    ),
+                    "vision_unchanged_reason": _bounded(
+                        "host adapter could not accept material work without typed evidence",
+                        limit=TEXT_LIMITS["vision_unchanged_reason"],
+                    ),
+                },
+                downgrade_reason="missing_host_execution_evidence",
+            )
     result: dict[str, Any] = {
         "schema_version": LOOPX_TURN_RESULT_SCHEMA,
         "turn_key": turn_key,
