@@ -200,6 +200,53 @@ test('built daemon dist binds running revision to build-time manifest: build A -
     assert.equal(rebuiltAtB.implicit.gitShortSha, shaB.slice(0, 10));
     assert.equal(rebuiltAtB.implicit.gitBranch, 'main');
     assert.equal(rebuiltAtB.implicit.gitDirty, false);
+
+    // 5. An untracked source export placed inside an unrelated parent Git repo must NOT inherit
+    // the parent repo's commit SHA or clean status during either build-daemon.mjs or source mode.
+    const parentRepo = join(root, 'unrelated-parent-repo');
+    mkdirSync(parentRepo, { recursive: true });
+    git(parentRepo, ['init', '-b', 'parent-main']);
+    writeFileSync(join(parentRepo, 'README.md'), 'unrelated parent repo\n');
+    git(parentRepo, ['add', 'README.md']);
+    git(parentRepo, ['commit', '-m', 'parent commit']);
+    const parentSha = git(parentRepo, ['rev-parse', 'HEAD']);
+
+    const exportedRoot = join(parentRepo, 'untracked-workbench-export');
+    const exportedApp = join(exportedRoot, 'apps/workbench');
+    const exportedDaemon = join(exportedApp, 'packages/daemon');
+    mkdirSync(join(exportedDaemon, 'scripts'), { recursive: true });
+    mkdirSync(join(exportedDaemon, 'src/adapters/loopx'), { recursive: true });
+    symlinkSync(join(appDir, 'node_modules'), join(exportedApp, 'node_modules'), 'dir');
+    copyFileSync(join(daemonDir, 'scripts/build-daemon.mjs'), join(exportedDaemon, 'scripts/build-daemon.mjs'));
+    copyFileSync(join(daemonDir, 'src/runtime-info.ts'), join(exportedDaemon, 'src/runtime-info.ts'));
+    copyFileSync(join(daemonDir, 'src/adapters/loopx/core.ts'), join(exportedDaemon, 'src/adapters/loopx/core.ts'));
+    copyFileSync(join(daemonDir, 'src/adapters/loopx/proxy.ts'), join(exportedDaemon, 'src/adapters/loopx/proxy.ts'));
+    copyFileSync(join(daemonDir, 'package.json'), join(exportedDaemon, 'package.json'));
+    copyFileSync(join(daemonDir, 'tsconfig.json'), join(exportedDaemon, 'tsconfig.json'));
+
+    // Source-mode check on untracked export inside parentRepo: fails closed to unknown (null), never parentSha.
+    const sourceExportSnap = captureWorkbenchRuntime({
+      version: '0.1.0',
+      sourceDir: exportedDaemon,
+      startedAt: '2026-12-28T00:00:00.000Z',
+    });
+    assert.notEqual(sourceExportSnap.gitSha, parentSha);
+    assert.equal(sourceExportSnap.gitSha, null);
+    assert.equal(sourceExportSnap.gitDirty, null);
+
+    // Build-time manifest check on untracked export inside parentRepo: emits null git fields, never parentSha.
+    execFileSync(process.execPath, [join(exportedDaemon, 'scripts/build-daemon.mjs')], {
+      cwd: exportedDaemon,
+      encoding: 'utf8',
+    });
+    const exportBuildInfo = JSON.parse(readFileSync(join(exportedDaemon, 'dist/build-info.json'), 'utf8')) as {
+      gitSha: string | null;
+      gitBranch: string | null;
+      gitDirty: boolean | null;
+    };
+    assert.equal(exportBuildInfo.gitSha, null);
+    assert.equal(exportBuildInfo.gitBranch, null);
+    assert.equal(exportBuildInfo.gitDirty, null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

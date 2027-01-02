@@ -162,6 +162,33 @@ for (const [sfPath, outJsPath] of emitMap) {
   writeFileSync(outJsPath, jsText);
 }
 
+function isDirectoryTrackedByGit(dir) {
+  const probes = ['src/runtime-info.ts', 'runtime-info.ts', 'package.json'];
+  for (const rel of probes) {
+    if (!existsSync(resolve(dir, rel))) continue;
+    try {
+      execFileSync('git', ['-C', dir, 'ls-files', '--error-unmatch', '--', rel], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const tracked = execFileSync('git', ['-C', dir, 'ls-files', '--', '.'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return tracked.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function captureBuildGitRevision(dir) {
   const hexRe = /^[0-9a-f]{7,40}$/i;
   const runGit = (args) => {
@@ -176,7 +203,7 @@ function captureBuildGitRevision(dir) {
       return null;
     }
   };
-  const rawSha = runGit(['rev-parse', 'HEAD']);
+  const rawSha = isDirectoryTrackedByGit(dir) ? runGit(['rev-parse', 'HEAD']) : null;
   const gitSha = rawSha && hexRe.test(rawSha) ? rawSha.toLowerCase() : null;
   if (!gitSha) {
     return {

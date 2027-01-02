@@ -93,6 +93,34 @@ function readRecordedBuildInfo(
   }
 }
 
+function isSourceDirTrackedByGit(dir: string): boolean {
+  const probes = [
+    'runtime-info.ts',
+    'src/runtime-info.ts',
+    'apps/workbench/packages/daemon/src/runtime-info.ts',
+    'package.json',
+  ];
+  for (const rel of probes) {
+    try {
+      readFileSync(join(dir, rel));
+    } catch {
+      continue;
+    }
+    try {
+      execFileSync('git', ['-C', dir, 'ls-files', '--error-unmatch', '--', rel], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const tracked = readGit(dir, ['ls-files', '--', '.']);
+  return Boolean(tracked);
+}
+
 /**
  * Capture a public-safe snapshot of the running Workbench process revision once at startup.
  *
@@ -126,7 +154,7 @@ export function captureWorkbenchRuntime(opts: {
   const fromManifest = readRecordedBuildInfo(colocatedManifest, opts.version, startedAt);
   if (fromManifest) return fromManifest;
 
-  const sha = readGit(dir, ['rev-parse', 'HEAD']);
+  const sha = isSourceDirTrackedByGit(dir) ? readGit(dir, ['rev-parse', 'HEAD']) : null;
   const validSha = sha && HEX_SHA_RE.test(sha) ? sha.toLowerCase() : null;
   if (!validSha) return unknownSnapshot(opts.version, startedAt);
   const branchRaw = readGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
