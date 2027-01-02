@@ -44,6 +44,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "loopx.control_plane.runtime.agent_evidence_history",
         "build_agent_scoped_evidence_log",
     ),
+    "build_agent_scoped_evidence_logs_batch": (
+        "loopx.control_plane.runtime.agent_evidence_history",
+        "build_agent_scoped_evidence_logs_batch",
+    ),
     "goal_history_runs": ("loopx.control_plane.runtime.agent_evidence_history", "goal_history_runs"),
     "collect_history": ("loopx.history", "collect_history"),
     "load_registry": ("loopx.history", "load_registry"),
@@ -368,17 +372,33 @@ def handle_supervisor_control_command(
                 ),
                 goal_id,
             )
-            build_evidence_log = _resolve("build_agent_scoped_evidence_log")
-            evidence_logs = {
-                peer: build_evidence_log(
+            raw_supervised = supervisor.get("supervised_agents")
+            supervised_agents = (
+                list(raw_supervised)
+                if isinstance(raw_supervised, (list, tuple))
+                else []
+            )
+            if "build_agent_scoped_evidence_log" in globals():
+                build_evidence_log = _resolve("build_agent_scoped_evidence_log")
+                evidence_logs = {
+                    peer: build_evidence_log(
+                        goal_id=goal_id,
+                        agent_id=peer,
+                        rollout_events=rollout_events,
+                        history_runs=history_runs,
+                        limit=6,
+                    )
+                    for peer in supervised_agents
+                }
+            else:
+                build_evidence_logs_batch = _resolve("build_agent_scoped_evidence_logs_batch")
+                evidence_logs = build_evidence_logs_batch(
                     goal_id=goal_id,
-                    agent_id=peer,
+                    agent_ids=supervised_agents,
                     rollout_events=rollout_events,
                     history_runs=history_runs,
                     limit=6,
                 )
-                for peer in supervisor.get("supervised_agents") or []
-            }
             peer_offset = int(getattr(args, "peer_offset", 0) or 0)
             if peer_offset < 0:
                 raise ValueError("peer_offset must be a non-negative integer")
