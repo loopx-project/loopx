@@ -1247,7 +1247,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   };
 }
 
-const compactTokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+// Rounded before picking the unit, so 999 600 reads 1.0M rather than 1000k.
+const compactTokens = (n: number) => (Math.round(n / 1000) >= 1000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
 /** What the context meter shows: a whole percentage, whether it is getting full, and the detail behind it. */
 export function usageSummary(usage: Usage): { percent: number; high: boolean; detail: string } {
