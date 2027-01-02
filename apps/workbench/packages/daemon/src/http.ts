@@ -6,7 +6,8 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { pipeline } from 'node:stream';
+import { createGzip, gzipSync } from 'node:zlib';
 import type { ApprovalDecision } from './adapters/types.js';
 import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
@@ -151,6 +152,9 @@ const MIME: Record<string, string> = {
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
 };
+
+/** Text shrinks several times over; images and web fonts are already compressed. */
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest', '.ttf']);
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
 export function tokenMatches(given: string | undefined, expected: string): boolean {
@@ -359,6 +363,17 @@ function serveStatic(
     headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins);
     headers['X-Frame-Options'] = 'DENY';
     headers['Referrer-Policy'] = 'no-referrer';
+  }
+  if (COMPRESSIBLE.has(ext) && statSync(file).size > 1024) {
+    headers.Vary = 'Accept-Encoding';
+    // The bundle is megabytes of script, and the browser is often on another machine than the hub.
+    if (String(req.headers['accept-encoding'] ?? '').includes('gzip')) {
+      headers['Content-Encoding'] = 'gzip';
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') res.end();
+      else pipeline(createReadStream(file), createGzip(), res, () => undefined);
+      return;
+    }
   }
   res.writeHead(200, headers);
   createReadStream(file).pipe(res);
