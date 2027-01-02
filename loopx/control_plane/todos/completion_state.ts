@@ -1,10 +1,12 @@
 import type { JsonObject } from "../effect_program.ts";
+import type { TodoStatus } from "./completion_fence.ts";
 import valueCodec from "./completion_value_codec.json" with {type: "json"};
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   requireBoolean as requiredBoolean,
   requireJsonObject as requiredObject,
   requireStringArray as stringArray,
+  requireStringLiteral,
 } from "../runtime_decode.ts";
 
 export const TODO_COMPLETION_STATE_REQUEST_SCHEMA =
@@ -125,104 +127,113 @@ export function requireTodoCompletionMetadata(
   );
 }
 
+export interface TodoCompletionStateObservation {
+  status: TodoStatus;
+  storedNoFollowup: boolean;
+  storedContinuation: TodoCompletionContinuation | null;
+  hasSuccessor: boolean;
+  requestedNoFollowup: boolean;
+  lifecycle: boolean;
+}
+
+const rejectionMessages = {
+  contradictory: "durable completion_continuation contradicts no_followup",
+  both: "todo completion cannot record both no_followup and a successor",
+  lifecycle: "Todo lifecycle reentry requires terminal closeout of a completed active_goal Todo",
+};
+
+export type TodoCompletionStateDecision =
+  | { kind: "reject"; code: keyof typeof rejectionMessages }
+  | { kind: "accept"; continuation: TodoCompletionContinuation; recovery: TodoCompletionRecovery | null };
+
+function continuationForIntent(noFollowup: boolean, hasSuccessor: boolean): TodoCompletionContinuation | null {
+  if (noFollowup) return hasSuccessor ? null : "no_followup";
+  return hasSuccessor ? "successor" : "active_goal";
+}
+
 export function completionContinuationForWrite(
   noFollowup: boolean,
   hasSuccessor: boolean,
 ): TodoCompletionContinuation {
-  if (noFollowup && hasSuccessor) {
-    throw new EffectRuntimeRequestError("todo completion cannot record both no_followup and a successor");
+  const continuation = continuationForIntent(noFollowup, hasSuccessor);
+  if (continuation === null) throw new EffectRuntimeRequestError(rejectionMessages.both);
+  return continuation;
+}
+
+export function classifyTodoCompletionState(
+  observation: TodoCompletionStateObservation,
+): TodoCompletionStateDecision {
+  const {status, storedNoFollowup, storedContinuation, requestedNoFollowup, hasSuccessor, lifecycle} = observation;
+  if (status === "done" && storedContinuation !== null &&
+      storedNoFollowup !== (storedContinuation === "no_followup")) {
+    return {kind: "reject", code: "contradictory"};
   }
-  if (noFollowup) return "no_followup";
-  if (hasSuccessor) return "successor";
-  return "active_goal";
+  const continuation = continuationForIntent(requestedNoFollowup || storedNoFollowup, hasSuccessor);
+  if (continuation === null) return {kind: "reject", code: "both"};
+  const closeout = status === "done" && requestedNoFollowup && storedContinuation === "active_goal";
+  if (lifecycle && !closeout) return {kind: "reject", code: "lifecycle"};
+  const recovery = !closeout ? null : lifecycle
+    ? "lifecycle_reentry_terminal_closeout" : "same_turn_terminal_closeout";
+  return {kind: "accept", continuation, recovery};
 }
 
 export function selectTodoCompletionState(value: unknown): TodoCompletionStateResult {
   const request = requestObject(value, "evaluate");
   const todo = requiredObject(request.todo, "todo");
-  const requestedNoFollowup = requiredBoolean(
-    request.requested_no_followup,
-    "requested_no_followup",
-  );
-  const effectiveNoFollowup = requestedNoFollowup ||
-    normalizeTodoNoFollowup(todo.no_followup) === true;
-  const continuation = completionContinuationForWrite(
-    effectiveNoFollowup,
-    requiredBoolean(request.has_successor, "has_successor"),
-  );
-  const completionIdentitySource = optionalString(
+  const source = request.completion_identity_source == null ? null : requireStringLiteral(
     request.completion_identity_source,
+    ["turn_settlement", "unscoped_completion", "lifecycle_reentry"],
     "completion_identity_source",
   );
-  if (
-    completionIdentitySource !== null &&
-    completionIdentitySource !== "turn_settlement" &&
-    completionIdentitySource !== "unscoped_completion" &&
-    completionIdentitySource !== "lifecycle_reentry"
-  ) {
-    throw new EffectRuntimeRequestError("completion_identity_source is unsupported");
-  }
-  const recovery = String(todo.status ?? "") === "done" &&
-      requestedNoFollowup &&
-      normalizeTodoCompletionContinuation(todo.completion_continuation) ===
-        "active_goal"
-    ? completionIdentitySource === "lifecycle_reentry"
-      ? "lifecycle_reentry_terminal_closeout"
-      : "same_turn_terminal_closeout"
-    : null;
+  const decision = classifyTodoCompletionState({
+    status: requireStringLiteral(optionalString(todo.status, "todo.status")?.trim().toLowerCase(),
+      ["open", "done", "blocked", "deferred"], "todo.status"),
+    storedNoFollowup: normalizeTodoNoFollowup(todo.no_followup) === true,
+    storedContinuation: normalizeTodoCompletionContinuation(todo.completion_continuation),
+    requestedNoFollowup: requiredBoolean(request.requested_no_followup, "requested_no_followup"),
+    hasSuccessor: requiredBoolean(request.has_successor, "has_successor"),
+    lifecycle: source === "lifecycle_reentry",
+  });
+  if (decision.kind === "reject") throw new EffectRuntimeRequestError(rejectionMessages[decision.code]);
   return {
     schema_version: TODO_COMPLETION_STATE_RESULT_SCHEMA,
-    continuation,
-    recovery,
+    continuation: decision.continuation,
+    recovery: decision.recovery,
   };
 }
 
 export function buildTodoCompletionMetadataUpdates(value: unknown): JsonObject {
   const request = requestObject(value, "metadata_updates");
   const block = requiredObject(request.block, "block");
-  const completionContinuation = optionalString(
-    request.completion_continuation,
-    "completion_continuation",
-  );
-  const completionRecovery = optionalString(
-    request.completion_recovery,
-    "completion_recovery",
-  );
+  const explicit = request.completion_continuation == null ? null
+    : requireTodoCompletionContinuation(request.completion_continuation);
+  const recovery = requireTodoCompletionMetadata("completion_recovery", request.completion_recovery);
+  const target = optionalString(request.target_status, "target_status");
+  const normalized = optionalString(request.normalized_status, "normalized_status");
+  const finalizing = target === "done" && normalized === "done";
   const updates: JsonObject = {};
-  if (completionContinuation !== null) {
-    updates.completion_continuation = completionContinuation;
+  if (finalizing || explicit !== null || recovery !== null) {
+    const stored = normalizeTodoCompletionContinuation(block.completion_continuation);
+    const requested = optionalBoolean(request.no_followup, "no_followup");
+    // Selection preserves a durable flag. A plain field edit can explicitly clear it.
+    const storedNoFollowup = normalizeTodoNoFollowup(block.no_followup) === true;
+    const noFollowup = explicit === null ? requested ?? storedNoFollowup : requested || storedNoFollowup;
+    const ids = request.successor_todo_ids == null
+      ? stringArray(block.successor_todo_ids ?? [], "block.successor_todo_ids")
+      : stringArray(request.successor_todo_ids, "successor_todo_ids");
+    // A transaction can select a new successor before its ids are allocated.
+    const hasSuccessor = ids.length > 0 || (request.successor_todo_ids == null && explicit === "successor");
+    const expected = completionContinuationForWrite(noFollowup, hasSuccessor);
+    const continuation = explicit ?? stored ?? (finalizing ? expected : null);
+    if (continuation !== expected) {
+      throw new EffectRuntimeRequestError("completion_continuation contradicts no_followup or successor_todo_ids");
+    }
+    const effectiveRecovery = recovery ?? requireTodoCompletionMetadata("completion_recovery", block.completion_recovery);
+    if (effectiveRecovery !== null && continuation !== "no_followup") {
+      throw new EffectRuntimeRequestError("completion_recovery requires a no_followup continuation");
+    }
+    if (explicit !== null || stored === null) updates.completion_continuation = continuation;
+    if (recovery !== null) updates.completion_recovery = recovery;
   }
-  if (completionRecovery !== null) updates.completion_recovery = completionRecovery;
-
-  const targetStatus = optionalString(request.target_status, "target_status");
-  const normalizedStatus = optionalString(
-    request.normalized_status,
-    "normalized_status",
-  );
-  if (
-    targetStatus !== "done" || normalizedStatus !== "done" ||
-    completionContinuation !== null ||
-    normalizeTodoCompletionContinuation(block.completion_continuation) !== null
-  ) {
-    return {
-      schema_version: TODO_COMPLETION_STATE_RESULT_SCHEMA,
-      updates,
-    };
-  }
-
-  const requestedNoFollowup = optionalBoolean(request.no_followup, "no_followup");
-  const effectiveNoFollowup = requestedNoFollowup === null
-    ? normalizeTodoNoFollowup(block.no_followup) === true
-    : requestedNoFollowup;
-  const successorTodoIds = request.successor_todo_ids === null
-    ? stringArray(block.successor_todo_ids, "block.successor_todo_ids")
-    : stringArray(request.successor_todo_ids, "successor_todo_ids");
-  updates.completion_continuation = completionContinuationForWrite(
-    effectiveNoFollowup,
-    successorTodoIds.length > 0,
-  );
-  return {
-    schema_version: TODO_COMPLETION_STATE_RESULT_SCHEMA,
-    updates,
-  };
+  return {schema_version: TODO_COMPLETION_STATE_RESULT_SCHEMA, updates};
 }
