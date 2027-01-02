@@ -939,6 +939,33 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     _git(repo, "commit", "-am", "changed collection")
     assert not any(row["resumed"] for row in run())
 
+    cached = {p: p.read_bytes() for p in out.glob("pytest-shard-*.xml")}
+    (repo / "tests/test_0.py").write_text("raise ValueError('broken collection')\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "break collection")
+    assert run(expected_exit=1) == []
+    receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+    assert receipt["source"] == collect_release_source_identity(repo)
+    assert receipt["status"] == "failed"
+    assert receipt["summary"] == {"passed_count": 0, "failed_count": 1, "skipped_count": 0}
+    assert json.loads(summary.read_bytes())["passed"] is False
+    report = out / "pytest-collection.xml"
+    assert "broken collection" in (ET.parse(report).findtext(".//error") or "")
+    assert len(cached) == 4 and all(p.read_bytes() == data for p, data in cached.items())
+
+    # An early exit without JUnit must not inherit even a prior failure count.
+    (repo / "tests/test_0.py").write_text("import os\nos._exit(2)\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "exit before writing a report")
+    assert run(expected_exit=1) == []
+    receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+    assert receipt["status"] == "failed" and not report.exists()
+    assert receipt["summary"] == {"passed_count": 0, "failed_count": 0, "skipped_count": 0}
+
+    _git(repo, "restore", "--source=HEAD~2", "tests/test_0.py")
+    _git(repo, "commit", "-am", "restore test")
+    restored = run()
+    assert len(restored) == 4 and all(row["resumed"] for row in restored)
+    assert not report.exists()
+
 
 def test_full_release_checks_candidate_oar_before_starting_workers(tmp_path: Path) -> None:
     from scripts.qualify_release_commit import main
