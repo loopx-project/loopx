@@ -59,7 +59,6 @@ import {
   readChatExecutionOwner,
   processIsAlive,
   executionLockPath,
-  inspectExecutionLockLiveness,
   tryAcquireExecutionLock,
 } from "./chat_execution_lock.ts";
 export {
@@ -1590,8 +1589,8 @@ export class TsChatOarRuntime {
       if (!sessionId || !activeTurnId) continue;
       try {
         const lockPath = executionLockPath(this.paths, sessionId, activeTurnId);
-        const { state } = await inspectExecutionLockLiveness(lockPath);
-        if (state !== "dead") continue;
+        const owner = await readChatExecutionOwner(lockPath);
+        if (!owner || (owner.state !== "dead" && owner.state !== "released")) continue;
         await this.recoverExitedTurn(sessionId, activeTurnId);
         const refreshed = await this.loadSessionRecord(sessionId);
         if (refreshed && !refreshed.active_turn_id) {

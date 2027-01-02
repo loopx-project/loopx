@@ -1682,3 +1682,42 @@ test("interruptTurn winning while post-updateTurn executionEnded awaits stale sn
     }
   });
 });
+
+test("startup recovers a released Chat worker once and preserves its upstream identity", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const runtime = new TsChatOarRuntime({ runtimeRoot: root, hub: new OarSessionHub() });
+    try {
+      const session = await createManagedSession(root, workDir, { session_id: "sess-released" });
+      const sid = String(session.session_id);
+      const accepted = await acceptManagedTurn({
+        runtime_root: root, session_id: sid, client_turn_id: "ct-released",
+        message: "Keep this input", origin: "native_loopx",
+      });
+      const tid = String((accepted.turn as JsonObject).turn_id);
+      const ref = { runtime_root: root, session_id: sid, turn_id: tid };
+      await updateTurn({
+        ...ref, expected_statuses: ["queued"],
+        changes: { status: "running", upstream_turn_id: "up-worker", started_at: new Date().toISOString() },
+      });
+      const paths = chatStorePaths(root);
+      const path = executionLockPath(paths, sid, tid);
+      const lock = await tryAcquireExecutionLock(path, { paths });
+      assert.ok(lock);
+      try {
+        assert.equal(await runtime.recoverDeadExecutionTurns(), 0);
+      } finally {
+        await lock.release();
+      }
+      assert.equal((await inspectExecutionLockLiveness(path)).state, "released");
+      assert.equal(await runtime.recoverDeadExecutionTurns(), 1);
+      assert.equal(await runtime.recoverDeadExecutionTurns(), 0);
+      const turn = (await loadTurn(ref)).turn as JsonObject;
+      assert.equal(turn.status, "failed");
+      assert.equal(turn.error_code, "execution_worker_exited");
+      assert.equal(turn.upstream_turn_id, "up-worker");
+      assert.equal(((await loadSession(ref)).session as JsonObject).active_turn_id, null);
+    } finally {
+      await runtime.close();
+    }
+  });
+});

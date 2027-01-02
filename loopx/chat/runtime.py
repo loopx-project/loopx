@@ -982,9 +982,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 )
 
     def recover_dead_execution_turns(self) -> int:
-        """Sweep orphan active turns whose local `.execution.lock` belongs to a dead PID.
+        """Recheck local active turns after process death or worker release.
 
-        Live workers, missing locks, and foreign-machine holders are left untouched.
+        A worker can release its lock without finishing the terminal write.
+        Recovery rechecks the exact holder under the execution fence.
         """
         recovered = 0
         try:
@@ -1001,7 +1002,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             try:
                 lock_path = self.store.turn_execution_lock_path(session_id, active_turn_id)
                 state, observed = lock_holder_liveness(lock_path)
-                if state != LOCK_HOLDER_DEAD or not lock_holder_matches_local_machine(observed):
+                if (state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED}
+                        or not lock_holder_matches_local_machine(observed)):
                     continue
                 self.recover_exited_turn(session_id, active_turn_id)
                 refreshed = self.store.load_session(session_id)
