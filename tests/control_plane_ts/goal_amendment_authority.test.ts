@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {AuthorityStore} from "../../loopx/control_plane/coordination/authority_store.ts";
+import {spawnSync} from "node:child_process";
+import {readFileSync} from "node:fs";
+import type {AuthorityStore, AuthorityStoreReceiptResult} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {mkdtemp, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
+import {closeAllSqliteAuthorityHandles} from "../../loopx/control_plane/coordination/sqlite_authority_pool.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {coordinationTodoReadModel} from "../../loopx/control_plane/coordination/coordination_projection.ts";
 import {TODO_DOMAIN_READ_RECORD_SCHEMA} from "../../loopx/control_plane/coordination/coordination_state_contract.ts";
@@ -113,7 +116,8 @@ for (const provider of ["file", "sqlite"] as const) {
     const propose = () => request("propose", {...basis(view), operation_id: "prepare", proposal_id: "proposal-1", template_id: "contract-check",
       evidence_refs: ["evidence:contract-gap"], replan_obligation_id: obligation});
     await assert.rejects(executeGoalAmendment(store, propose()), /adopt/);
-    await executeGoalAmendment(store, request("adopt", {...basis(view), operation_id: "adopt-a"}));
+    const firstAdoption = request("adopt", {...basis(view), operation_id: "adopt-a"});
+    await executeGoalAmendment(store, firstAdoption);
     const prepared = await executeGoalAmendment(store, propose());
     const proposal = prepared.proposal as JsonObject;
     assert.equal(prepared.canonical_effect, "none");
@@ -139,6 +143,9 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.deepEqual(after.head.leases, initial.head.leases);assert.deepEqual((after.head.shared_goal_intent as JsonObject).root_intent, rootIntent);
     store.commitAuthority = originalCommit;
     view = await executeGoalAmendment(store, request("inspect"));
+    assert.partialDeepStrictEqual(await executeGoalAmendment(store, firstAdoption),
+      {status: "replayed", historical_only: true, based_on_goal_revision: 1, execution_authority_granted: false});
+    assert.deepEqual(await store.loadAuthority(), after);
     assert.ok((view.peer_adoption as JsonObject[]).every(row => row.current === false));
     const lease_request = {idempotency_key: "new-work", expected_version: null, ttl_seconds: 300};
     await assert.rejects(executeGoalAmendment(store, request("claim", {...basis(view), operation_id: "stale-peer", todo_id: result.todo_id,
@@ -297,3 +304,111 @@ test("same-base competing commits publish once and policy capacity refuses addit
   assert.deepEqual(await store.loadAuthority(), before);
   assert.equal((await store.readReceipt("over-capacity")).status, "missing");
 });
+
+for (const Store of [FileAuthorityStore, SqliteAuthorityStore]) {
+  for (const substitute of [false, true]) {
+    test(`${Store.name}: adoption must acknowledge the admitted receiver and Goal basis (substitute=${substitute})`, async t => {
+      const directory = await mkdtemp(join(tmpdir(), "adoption-"));
+      const reopen = (): AuthorityStore => {
+        if (Store === SqliteAuthorityStore) closeAllSqliteAuthorityHandles();
+        return new Store(directory, goalRef.goal_id);
+      };
+      t.after(async () => {
+        if (Store === SqliteAuthorityStore) closeAllSqliteAuthorityHandles();
+        await rm(directory, {recursive: true, force: true});
+      });
+      const seed = await reopen().commitAuthority({expected_provider_revision: null, operation_id: "seed",
+        events: [], receipts: [], next_projection: {goal_id: goalRef.goal_id, todos: [], leases: [],
+          todo_read_model: coordinationTodoReadModel([], TODO_DOMAIN_READ_RECORD_SCHEMA)}});
+      assert.equal(seed.status, "applied");
+      const root = await executeGoalAmendment(reopen(), request("configure", {actor_agent_id: null,
+        operation_id: "root", root_intent: rootIntent, policy, expected_provider_revision: seed.provider_revision}));
+      assert.equal(root.status, "applied");
+      const base = basis(await executeGoalAmendment(reopen(), request("inspect")));
+      const adopt = request("adopt", {...base, operation_id: "adopt"});
+      const expected = {goal_ref: goalRef, agent_id: "agent-a", based_on_goal_revision: 1,
+        intent_digest: root.intent_digest, execution_authority_granted: false};
+      const before = await reopen().loadAuthority();
+      assert.equal(before.status, "loaded");
+      const preview = await executeGoalAmendment(reopen(), {...adopt, dry_run: true});
+      assert.partialDeepStrictEqual(preview, {...expected, status: "planned", changed: false});
+      assert.deepEqual(await reopen().loadAuthority(), before);
+      assert.deepEqual(await reopen().readReceipt("adopt"), {status: "missing"});
+
+      // Lose a valid reply or substitute only the receiver before persistence.
+      const recorded = {...expected, changed: true, agent_id: substitute ? "agent-b" : "agent-a"};
+      const writer = reopen();
+      const commit = writer.commitAuthority.bind(writer);
+      writer.commitAuthority = async input => {
+        const original = input.receipts[0];
+        assert.deepEqual(original.result, {...expected, changed: true});
+        if (substitute) return commit({...input, receipts: [{...original, result: recorded}]});
+        await commit(input);
+        throw new Error("lost adoption reply");
+      };
+      const response = await executeGoalAmendment(writer, adopt);
+      const after = await reopen().loadAuthority();
+      assert.equal(after.status, "loaded");
+      assert.deepEqual(after.head, {...before.head, shared_goal_intent: {...before.head.shared_goal_intent as JsonObject,
+        adoptions: {"agent-a": {goal_revision: 1, intent_digest: root.intent_digest}}}});
+      const receipt = await reopen().readReceipt("adopt");
+      assert.equal(receipt.status, "found");
+      assert.equal(receipt.receipts.length, 1);
+      assert.partialDeepStrictEqual(receipt.receipts[0], {goal_id: goalRef.goal_id, operation_id: "adopt"});
+      assert.equal(receipt.cursor, after.cursor);
+      assert.equal(receipt.provider_revision, after.provider_revision);
+      assert.deepEqual(receipt.receipts[0].result, recorded);
+      const retry = await executeGoalAmendment(reopen(), adopt);
+      const scan = await reopen().scanCommitted(null, 5);
+      assert.equal(scan.status, "page");
+      assert.deepEqual(scan.transactions.map(row => row.operation_id), ["seed", "root", "adopt"]);
+      assert.deepEqual(scan.transactions[2].projection, after.head);
+      assert.deepEqual(await reopen().readReceipt("adopt"), receipt);
+      assert.deepEqual(scan.transactions[2].receipts, receipt.receipts);
+      assert.deepEqual(await reopen().loadAuthority(), after);
+      if (!substitute) {
+        assert.partialDeepStrictEqual(response, {...expected, ok: true, status: "recovered", changed: true});
+        assert.partialDeepStrictEqual(retry, {...expected, ok: true, status: "replayed", changed: false,
+          original_receipt: receipt.receipts[0]});
+        if (Store === FileAuthorityStore) await t.test("replay agrees with Lean", async t => {
+          const examples = await adoptionExamples(reopen(), adopt, receipt);
+          const model = readFileSync(new URL("../models/goal_amendment/Adoption.lean", import.meta.url), "utf8");
+          const check = spawnSync(process.env.LEAN_BIN ?? "lean", ["-DwarningAsError=true", "--stdin"],
+            {encoding: "utf8", input: [model, "open Adoption", ...examples, ""].join("\n"), timeout: 30000});
+          if (check.error && "code" in check.error && check.error.code === "ENOENT") return t.skip("Lean unavailable");
+          assert.ifError(check.error);
+          assert.equal(check.status, 0, check.stdout + check.stderr);
+        });
+        return;
+      }
+      for (const result of [response, retry]) {
+        assert.partialDeepStrictEqual(result, {ok: false, status: "failed", changed: false,
+          reason_code: "invalid_coordination_command_receipt", execution_authority_granted: false});
+      }
+    });
+  }
+}
+
+// Vary each observed field independently under the same real operation envelope.
+// Only the receipt read is substituted. The production command decides replay.
+async function adoptionExamples(store: AuthorityStore, adopt: JsonObject,
+  found: Extract<AuthorityStoreReceiptResult, {status: "found"}>) {
+  const examples: string[] = [];
+  const original = found.receipts[0];
+  for (let mask = 0; mask < 128; mask++) {
+    const bit = (index: number) => (mask >> index) & 1;
+    const result = {goal_ref: {goal_id: bit(0) ? "other" : goalRef.goal_id,
+      goal_instance_id: bit(1) ? "ginst_" + "b".repeat(32) : goalRef.goal_instance_id},
+      agent_id: bit(2) ? "agent-b" : "agent-a", based_on_goal_revision: 1 + bit(3),
+      intent_digest: bit(4) ? "f".repeat(64) : adopt.base_intent_digest,
+      changed: !bit(5), execution_authority_granted: !!bit(6)};
+    store.readReceipt = async () => ({...found, receipts: [{...original, result}]});
+    const replay = await executeGoalAmendment(store, adopt);
+    assert.equal(replay.ok, mask === 0, JSON.stringify(result));
+    if (mask) assert.equal(replay.reason_code, "invalid_coordination_command_receipt");
+    const observed = [bit(0), bit(1), bit(2), result.based_on_goal_revision, bit(4)];
+    const row = `⟨⟨${observed.join(",")}⟩,${result.changed},${result.execution_authority_granted}⟩`;
+    examples.push(`example : acknowledges ⟨0,0,0,1,0⟩ ${row} = ${replay.ok} := by decide`);
+  }
+  return examples;
+}

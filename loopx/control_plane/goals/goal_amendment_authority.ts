@@ -208,6 +208,7 @@ function view(head: AuthorityStoreHead, goalRef: GoalRef, agents: string[], sour
     mutation_readiness: sourceGoalMutationReadiness({...source, requested_goal_ref: goalRef})};
 }
 function command(request: JsonObject, op: Operation) {
+  const goalRef = ref(request.goal_ref);
   const content = Object.fromEntries(Object.entries(request).filter(([key]) => !["runtime_root", "source", "observed_at", "dry_run"].includes(key)));
   const reservation = requestReservation(request);
   // Commit and conditional abort compete for ONE original operation receipt.
@@ -215,9 +216,20 @@ function command(request: JsonObject, op: Operation) {
   const identity = reservation === null ? {op, ...content}
     : {goal_ref: request.goal_ref, reservation: reservation.binding, reservation_digest: reservation.digest};
   return new CoordinationCommandReceipt({result_schema: GOAL_AMENDMENT_RESULT_SCHEMA,
-    identity: {schema_version: GOAL_AMENDMENT_OPERATION_SCHEMA, goal_id: String(ref(request.goal_ref).goal_id),
+    identity: {schema_version: GOAL_AMENDMENT_OPERATION_SCHEMA, goal_id: goalRef.goal_id,
       operation_id: id(request.operation_id, "operation_id"), request_sha256: canonicalAuthoritySha256(identity)},
-    failure, decode: commandReceiptResult});
+    failure, decode(original) {
+      const payload = commandReceiptResult(original);
+      if (op === "adopt") {
+        // Historical adoption acknowledges the original basis, even after a later amendment.
+        const {fields} = payload;
+        requireValue(payload.changed && fields.execution_authority_granted === false &&
+          sameExactGoalRef(ref(fields.goal_ref), goalRef) && fields.agent_id === request.actor_agent_id &&
+          fields.based_on_goal_revision === request.base_goal_revision && fields.intent_digest === request.base_intent_digest,
+          "Goal adoption receipt contradicts the requested receiver or basis");
+      }
+      return payload;
+    }});
 }
 /** Normalize an independently read Goal receipt under the same identity owner
  * used for commit/abort. A missing receipt cannot prove no effect occurred.
