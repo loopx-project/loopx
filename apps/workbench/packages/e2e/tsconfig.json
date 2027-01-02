@@ -4,5 +4,5 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["test/**/*.mjs", "harness.mjs"]
+  "include": ["test/**/*.mjs", "harness.mjs", "ui-rsi-gate.mjs", "ui-rsi-gate.test.mjs"]
 }
