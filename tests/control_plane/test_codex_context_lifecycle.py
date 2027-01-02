@@ -1079,6 +1079,58 @@ def test_invalid_journal_falls_back_to_original_full(tmp_path, monkeypatch, dama
     _assert_recovery_after_fallback(tmp_path, event, "compact", None)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Codex App lifecycle hooks require POSIX")
+def test_installed_delta_hook_requires_current_session_binding(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / ".loopx" / "registry.json"
+    registry.parent.mkdir()
+    binding = dict(host_surface="codex-app", agent_id="member", thread_id="work")
+    event = dict(session_id="work", cwd=str(tmp_path.resolve()), hook_event_name="SessionStart", source="startup")
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+    env.update(LOOPX_USAGE_PING="0", PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+
+    def emit(*bindings, extra=None, stopped=False, options=()):
+        goal = {"id": "one", "coordination": {
+            "registered_agents": ["member", "peer"], "thread_agent_bindings": bindings}}
+        if stopped:
+            goal["activation"] = {"state": "stopped"}
+        registry.write_text(json.dumps({"schema_version": "0.1", "common_runtime_root": str(runtime), "goals": [goal]}))
+        original = registry.read_bytes()
+        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--format", "json", "quota", "context-hook", "--codex-app", "--delta-hook-only", *options],
+            cwd=tmp_path, env=env, input=json.dumps({**event, **(extra or {})}), text=True, capture_output=True, timeout=30)
+        assert result.returncode == 0 and json.loads(result.stdout) == {}, result.stderr
+        assert registry.read_bytes() == original
+
+    for name in ("SessionStart", "PreCompact", "PostCompact"):
+        emit(binding, extra={"session_id": "ordinary", "hook_event_name": name})
+        assert not (runtime / "context-delivery").exists()
+    emit()
+    emit({**binding, "host_surface": "codex-cli-tui"})
+    emit({**binding, "agent_id": "removed"})
+    emit(binding, {**binding, "agent_id": "peer"})
+    emit(binding, stopped=True)
+    emit(binding, extra={"agent_id": "child"})
+    emit(binding, extra={"cwd": str(tmp_path.parent)})
+    emit(binding, extra={"session_id": " work "})
+    emit(binding, options=("--codex-context-root", str(tmp_path)))
+    assert not (runtime / "context-delivery").exists()
+    assert not (tmp_path / hashlib.sha256(b"work").hexdigest()).exists()
+
+    emit(binding)
+    journal, = (runtime / "context-delivery").glob("*/session.json")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_THREAD_ID", "work")
+    project(journal.parent)
+    before = journal.read_bytes()
+    assert json.loads(before)["session_id"] == "work"
+    emit(extra={"hook_event_name": "SessionStart", "source": "resume"})
+    emit(extra={"hook_event_name": "PostCompact"})
+    assert journal.read_bytes() == before
+    emit(binding, extra={"hook_event_name": "PostCompact"})
+    assert json.loads(journal.read_bytes())["context_epoch"] != json.loads(before)["context_epoch"]
+
+
 def test_real_hook_cli_is_transport_only_without_registry_or_installation(tmp_path):
     directory = tmp_path / "native"
     directory.mkdir(mode=0o700)

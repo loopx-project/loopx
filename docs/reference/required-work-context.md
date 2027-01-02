@@ -893,9 +893,19 @@ installs hooks, trusts a host or proves actual delivery or model retention.
 
 On POSIX, `loopx slash-commands --install --surface codex-app` (also `codex` and
 the default `all`) merges `SessionStart`, `PreCompact` and `PostCompact` into
-`$CODEX_HOME/hooks.json`. Review and trust the three LoopX commands in Codex
-and start or resume a thread in a registered project. The shared file checks
-for the project registry before invoking LoopX. The hooks only maintain context
+`$CODEX_HOME/hooks.json`. To authorize those exact commands at install time,
+add `--trust-codex-context-hooks` or use `LOOPX_TRUST_CODEX_CONTEXT_HOOKS=1`
+for one `scripts/install-local.sh` invocation. The installer uses Codex app-server
+to write and verify only the three current hashes for enabled LoopX handlers.
+It fails if ownership or trust cannot be verified. Files may already be installed.
+Without authorization, review them in Codex if needed. Changes take effect at
+the next native start or resume of a bound thread. The shared file checks for
+the project registry before invoking LoopX. Before creating or reading a session
+journal, each installed hook requires the event workspace to match the project
+and one exact Codex App thread binding to a registered Agent in an active Goal.
+Other conversations in the same project, subagents and ambiguous bindings
+receive no recovery context. After binding a new thread, resume it to deliver
+SessionStart. The hooks only maintain context
 continuity and recovery. They do not claim work or schedule heartbeats.
 Without an initialized journal the first capture stays full. After compaction
 the next work Turn starts a fresh full baseline. Network-disabled POSIX Codex
@@ -1416,8 +1426,14 @@ quota 能力候选沿用同一精确 codec 复用已登记 Todo 的正文、标�
 
 POSIX 上，`loopx slash-commands --install --surface codex-app`、`codex` 和默认的 `all`
 会把 `SessionStart`、`PreCompact`、`PostCompact` 合并到 `$CODEX_HOME/hooks.json`。
-在 Codex 中检查并信任这三条 LoopX 命令，再到已注册的项目启动或恢复会话。
-共享配置会先检查项目注册文件。钩子只维护上下文连续性和恢复入口，不领取任务，也不调度心跳。
+安装时可加 `--trust-codex-context-hooks`，或仅在本次调用 `scripts/install-local.sh` 时设置
+`LOOPX_TRUST_CODEX_CONTEXT_HOOKS=1`。安装器通过 Codex app-server 自动写入并回读
+这三条已启用的 LoopX 命令的当前信任哈希。无法核实归属或信任时会报错，安装文件可能已写入。
+未授权时按需在 Codex 中检查并信任。已绑定会话下次原生启动或恢复时生效。
+共享配置先检查项目注册文件。每次读写会话记录前，默认钩子都会核对事件工作目录与项目，
+并确认该 Codex App 线程唯一绑定到活跃 Goal 中已注册的 Agent。同项目的普通会话、
+子 Agent 和绑定有歧义的线程都不会收到恢复上下文。新线程完成绑定后需恢复会话以触发
+SessionStart。钩子只维护上下文连续性和恢复入口，不领取任务，也不调度心跳。
 未初始化时保留全量交付，压缩后的下一轮工作从新的全量基线开始。
 禁网的 POSIX Codex 工具默认使用本地管道，显式传输设置优先。
 把 `delta_delivery` 设为 `off` 可停用复用。用 `loopx slash-commands --uninstall --surface codex-app`

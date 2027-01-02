@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import time
+import tomllib
 
 import pytest
 
@@ -254,8 +255,8 @@ def test_native_reader_requires_complete_hook_output_even_when_model_saw_page(tm
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Codex delta hooks use private POSIX journals")
-@pytest.mark.parametrize("trusted", [False, True])
-def test_installed_app_delta_across_automatic_compaction(tmp_path, trusted):
+@pytest.mark.parametrize("trusted,installer", [(False, False), (True, False), (False, True)])
+def test_installed_app_delta_across_automatic_compaction(tmp_path, trusted, installer):
     """Use the shipped install and guard in real, network-disabled Codex tools."""
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
     from tests.control_plane.test_quota_settlement_cli import (
@@ -283,17 +284,43 @@ def test_installed_app_delta_across_automatic_compaction(tmp_path, trusted):
                 "name": "exec_command", "arguments": json.dumps({
                     "cmd": f"{guard} | tee view{number}.json", "yield_time_ms": 10000, "max_output_tokens": 2000})}
 
-    with local_inference_provider(respond, _usage) as (url, calls, requests):
+    # An ordinary thread in the same registered project must not start a
+    # journal. Bind this exact thread in the synthetic registry before resume.
+    with local_inference_provider(lambda request, number, message: message, _usage) as (url, _, _):
         _configure_provider(home, url)
-        original = (home / "config.toml").read_bytes()
-        subprocess.run([cli, "slash-commands", "--install", "--surface", "codex-app"],
-                       env=env, cwd=project, capture_output=True, check=True, timeout=30)
-        assert (home / "config.toml").read_bytes() == original
+        first_url = url
+        config = home / "config.toml"
+        original = config.read_bytes()
+        command = [cli, "slash-commands", "--install", "--surface", "codex-app"]
+        if installer:
+            env["CODEX_BIN"] = binary
+            command.append("--trust-codex-context-hooks")
+        subprocess.run(command, env=env, cwd=project, capture_output=True, check=True, timeout=30)
+        if installer:
+            updated = config.read_bytes()
+            parsed = tomllib.loads(updated.decode())
+            state = parsed.pop("hooks")["state"]
+            assert len(state) == 3 and all(set(item) == {"trusted_hash"} for item in state.values())
+            assert parsed == tomllib.loads(original.decode())
+            subprocess.run(command, env=env, cwd=project, capture_output=True, check=True, timeout=30)
+            assert config.read_bytes() == updated
+        else:
+            assert config.read_bytes() == original
         thread = _app_server(binary, env, project, home, trusted, sandbox="workspace-write", turn_timeout_sec=60)
+    assert not list(runtime.rglob("session.json"))
+    snapshot = json.loads(registry.read_text())
+    snapshot["goals"][0]["coordination"]["thread_agent_bindings"] = [
+        dict(host_surface="codex-app", thread_id=thread, agent_id=AGENT_ID)]
+    registry.write_text(json.dumps(snapshot))
+    with local_inference_provider(respond, _usage) as (url, calls, requests):
+        # Preserve the real user-layer trust across an independent server restart.
+        config.write_text(config.read_text().replace(first_url, url))
+        assert _app_server(binary, env, project, home, trusted, sandbox="workspace-write",
+                           resume=thread, turn_timeout_sec=60) == thread
     assert len(calls) == 6 and _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
     views = [json.loads((project / f"view{i}.json").read_text()) for i in (1, 2, 4, 5)]
     assert all(view["ok"] for view in views)
-    if not trusted:
+    if not (trusted or installer):
         assert all(view["mode"] == "full" for view in views)
         assert not list(runtime.rglob("session.json"))
         return

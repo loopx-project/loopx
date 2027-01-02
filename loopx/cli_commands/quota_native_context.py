@@ -470,9 +470,15 @@ def _handle_context_config(
     return 0 if payload["ok"] else 1
 
 
-def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]) -> int:
-    import sys
+def _read_hook_event() -> Any:
     from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    return json.loads(raw) if len(raw) <= MAX_REQUEST_BYTES else None
+
+
+def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any],
+                         delta_event: dict[str, Any] | None = None) -> int:
     from ..hosts.codex_capabilities import CODEX_APP_HOST_CAPABILITIES
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
@@ -496,9 +502,8 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
         if not activation["enabled"]:
             print("{}")
             return 0
-        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
-        event = json.loads(raw) if len(raw) <= MAX_REQUEST_BYTES else None
         delta_only = getattr(args, "delta_hook_only", False)
+        event = delta_event if delta_only else _read_hook_event()
         events = CODEX_APP_HOST_CAPABILITIES.hook_events if delta_only else CONTEXT_LIFECYCLE_HOOKS
         if (isinstance(event, dict) and native_context_event_eligible(event)
                 and isinstance(event.get("session_id"), str) and event["session_id"]
@@ -669,6 +674,25 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
         print_payload({"ok": False, "reason": budget_scope_error},
             args.format, lambda value: str(value["reason"]))
         return 1
+    # A shared hook runs in ordinary Codex threads too. Check the event once,
+    # before even the machine defaults can create a private transport root.
+    delta_event = None
+    if getattr(args, "delta_hook_only", False):
+        from ..hosts.codex_hooks import bound_codex_delta_runtime
+
+        try:
+            delta_event = _read_hook_event()
+            route = bound_codex_delta_runtime(registry_path, delta_event) if registry_path is not None else None
+            root = getattr(args, "codex_context_root", None)
+            if (route is None or getattr(args, "codex_context_dir", None)
+                    or (root and Path(root).expanduser().absolute() != route / "context-delivery")
+                    or (runtime_root_arg and Path(runtime_root_arg).expanduser().resolve() != route)):
+                print("{}")
+                return 0
+            runtime_root_arg = str(route)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            print("{}")
+            return 0
     if registry_path is not None:
         from .context_machine import apply_context_machine_options
 
@@ -711,7 +735,7 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
             )
-        return _handle_context_hook(args, activation=activation)
+        return _handle_context_hook(args, activation=activation, delta_event=delta_event)
     if args.quota_command == "context-project":
         from ..control_plane.goals.peer_coordination_digest_source import (
             maybe_commit_captured_peer_coordination_cursor,
