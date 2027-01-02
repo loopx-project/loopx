@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
 
-repo = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(repo))
-sys.path.insert(0, str(repo / "packages/loopx-codex-provider-routing/src"))
+import loopx
+
+# testPythonScript verifies the Core origin. Only a checkout uses the sibling provider.
+repo = Path(__file__).resolve().parents[2]
+if Path(loopx.__file__).resolve().parent == repo / "loopx":
+    sys.path.insert(0, str(repo / "packages/loopx-codex-provider-routing/src"))
 
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.presentation.codex_accounts_api import CodexAccountService
@@ -36,7 +38,7 @@ def main() -> None:
            "restartable": True} for i in range(18)],
     ]
     mode, calls = "many", []
-    api_fixture = os.environ.get("LOOPX_API_FALLBACK_FIXTURE") == "1"
+    api_fixture = "--api-fallback" in sys.argv[1:]
     active, selection, api_slot, recovered, now = "a", "synthetic", None, False, time.time()
     slots, registration_busy = ["a", "b", "c"], False
     if api_fixture:
@@ -93,6 +95,8 @@ def main() -> None:
         try:
             for line in sys.stdin:
                 command = line.strip()
+                if command == "stop":
+                    break
                 if command == "inspect":
                     print(json.dumps({"state_unchanged": provider.path.read_bytes() == before,
                                       "calls": calls, "policy": provider._load()["policy"],
