@@ -55,6 +55,7 @@ const packedStaticEntries = new Set([
   'package/lib/types/todo-unit-fold-coordinator.d.ts',
   'package/lib/types/todo-unit-fold.d.ts',
   'package/lib/types/todo-unit-meta-decision.d.ts',
+  'package/lib/types/wait-ownership.d.ts',
   'package/package.json',
 ])
 const packedHashedEntries = [
