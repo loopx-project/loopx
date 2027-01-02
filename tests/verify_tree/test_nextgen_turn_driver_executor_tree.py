@@ -2202,7 +2202,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         def starts():
             return [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
 
-        def wake(expected, *, retained=False):
+        def wake(expected, *, scheduled=False):
             assert request(route, settings)["continue_goal"]
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
@@ -2211,7 +2211,12 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
                 if len(calls) > expected:
                     break
                 if len(calls) == expected and observation["state"] not in ("running", "checking", "eligible"):
-                    if not retained or observation["state"] == "retained_wait":
+                    # A held choice can appear before the same wake finishes
+                    # checking the remaining tasks for a timed recheck.
+                    if not scheduled:
+                        return calls
+                    if observation["state"] == "scheduled":
+                        assert observation["next_eligible_at_ms"] > time.time() * 1000, observation
                         return calls
                 time.sleep(0.2)
             pytest.fail(f"Managed wake expected {expected} starts, saw {len(calls)} with {observation}")
@@ -2233,7 +2238,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert_waits(other)
         held = cadence()
         assert held["eligibility"]["eligible_now"] is False
-        assert wake(2) == first
+        assert wake(2, scheduled=True) == first
         assert_waits(other)
         cadence("--min-interval-minutes", "0", "--expected-revision", str(held["configuration_revision"]),
                 "--owner-reference", "test-next-window", "--approve-reduction", "--execute")
@@ -2244,13 +2249,13 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert [row["policy"]["type"] for row in remaining] == [
             "readOnly", "workspaceWrite", "readOnly", "workspaceWrite", "workspaceWrite",
         ]
-        assert wake(5, retained=True) == remaining
+        assert wake(5, scheduled=True) == remaining
         assert preview() in tasks
         assert_waits(*tasks)
         glossary = add_task("glossary")
         fresh = wake(6)
         assert fresh[-1]["policy"]["type"] == "workspaceWrite"
-        assert wake(6, retained=True) == fresh
+        assert wake(6, scheduled=True) == fresh
         assert_waits(*tasks, glossary)
         code, updated, _ = _run_json(
             *base, "todo", "update", "--goal-id", goal, "--todo-id", other, "--agent-id", worker,
@@ -2260,7 +2265,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert code == 0 and updated["ok"], updated
         revised = wake(7)
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
-        assert wake(7, retained=True) == revised
+        assert wake(7, scheduled=True) == revised
         assert_waits(*tasks, glossary, other)
         # A new request can open one review while Quota still sees the held tasks.
         sent = _request_handbook_review(root, base, project, home, goal, worker)
@@ -2269,7 +2274,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert review[-1]["governance"] and not review[-1]["offered"]
         assert review[-1]["policy"] == revised[-1]["policy"]
         assert review[-1]["thread"] == revised[-1]["thread"]
-        assert wake(8, retained=True) == review
+        assert wake(8, scheduled=True) == review
         receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
         reviewed, = [row for row in receipts if row["plan"]["route"]["kind"] == "replan_required"]
         assert reviewed["result_kind"] == "wait" and sent + ":1" in json.dumps(reviewed)
