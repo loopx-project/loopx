@@ -93,10 +93,14 @@ def checkout(tmp_path):
     return source
 
 
-def run_setup(source, *arguments):
+def run_setup(source, *arguments, prior_release=None):
     environment = {
         key: value for key, value in os.environ.items() if key != "PYTHONPATH"
     }
+    if prior_release is not None:
+        # Safe-path startup leaves checkout selection to the build hook.
+        environment["PYTHONSAFEPATH"] = "1"
+        environment["PYTHONPATH"] = os.pathsep.join((str(prior_release), str(source.resolve())))
     return subprocess.run(
         [sys.executable, "setup.py", *arguments],
         cwd=source,
@@ -461,7 +465,10 @@ def test_invalid_frontend_does_not_clear_previous_build(checkout, tmp_path):
     (checkout / "loopx/web/chat/assets/current.js").write_text(
         "corrupt", encoding="utf-8"
     )
-    result = run_setup(checkout, "build_py")
+    stale = tmp_path / "old" / "loopx"
+    stale.mkdir(parents=True)
+    (stale / "__init__.py").write_text("raise RuntimeError('stale LoopX')", encoding="utf-8")
+    result = run_setup(checkout, "build_py", prior_release=stale.parent.resolve())
     assert result.returncode != 0
     assert "bundle file changed" in result.stderr
     assert (checkout / "build/lib/loopx/current.py").read_bytes() == first[

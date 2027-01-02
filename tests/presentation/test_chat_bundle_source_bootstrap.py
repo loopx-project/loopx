@@ -8,13 +8,14 @@ context, so its import of the owner only resolves if the loader made the checkou
 importable first - which is exactly what a checkout that has never been `pip install`ed
 does not otherwise have.
 
-Two halves, both needed:
+The tests cover three import conditions.
 
 * the real entry point is run under an interpreter with `site` disabled, so an installed
   LoopX cannot rescue it, and the reported failure has to be the documented "bundle not
   built yet" state rather than an import error;
 * a de-bootstrapped copy of the same two files is run the same way and has to fail with
-  the import error. Without that control this file cannot tell a guard from a tautology.
+  the import error.
+* the checkout must win even when it already follows an older release on PYTHONPATH.
 """
 
 from __future__ import annotations
@@ -141,7 +142,7 @@ def test_the_real_entry_point_starts_without_an_installed_loopx(tmp_path: Path) 
 
 
 def test_the_bootstrap_is_load_bearing(tmp_path: Path) -> None:
-    """Remove those two lines and the same command must die at the import instead.
+    """Removing the path insertion must break the import in a bare interpreter.
 
     Without this control the tests above would pass in any environment that happens to have
     LoopX installed, and would prove nothing about a bare source checkout.
@@ -171,15 +172,8 @@ def test_the_bootstrap_is_load_bearing(tmp_path: Path) -> None:
     without_bootstrap = sandbox / "scripts" / "chat_bundle_without_bootstrap.py"
     with_bootstrap.write_text(script, encoding="utf-8")
 
-    dropped = (
-        "if str(ROOT) not in sys.path:",
-        "sys.path.insert(0, str(ROOT))",
-    )
-    stripped = "".join(
-        line for line in script.splitlines(keepends=True) if line.strip() not in dropped
-    )
-    assert "sys.path.insert" not in stripped
-    assert len(stripped.splitlines()) == len(script.splitlines()) - 2, stripped
+    stripped = script.replace("sys.path.insert(0, str(ROOT))", "pass")
+    assert stripped != script
     without_bootstrap.write_text(stripped, encoding="utf-8")
 
     kept = _run_uninstalled(with_bootstrap, "--help", cwd=tmp_path)
@@ -188,3 +182,18 @@ def test_the_bootstrap_is_load_bearing(tmp_path: Path) -> None:
     assert removed.returncode != 0
     assert IMPORT_ERROR in removed.stderr, removed.stderr
     assert "loopx" in removed.stderr
+
+    # A second checkout on PYTHONPATH can precede a root that is already present.
+    stale = tmp_path / "old" / "loopx"
+    stale.mkdir(parents=True)
+    (stale / "__init__.py").write_text("raise RuntimeError('stale LoopX')", encoding="utf-8")
+    search = os.pathsep.join((str(stale.parent.resolve()), str(sandbox.resolve())))
+    result = subprocess.run(
+        [sys.executable, "-S", str(with_bootstrap), "--help"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": search},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
