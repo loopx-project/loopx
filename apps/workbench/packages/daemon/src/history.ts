@@ -378,14 +378,14 @@ export class HistoryStore {
       SELECT * FROM ordered WHERE type NOT IN ('message.delta', 'reasoning.delta') OR previous IS NULL OR previous<>type
     ), spans AS (
       SELECT *, LEAD(seq, 1, ?) OVER (ORDER BY seq) AS until FROM edges
-    ), bounded AS (
+    ), calls AS (
+      -- The next non-tool span, read in one pass: a per-row lookup is quadratic in the turn's tool calls.
+      SELECT *, LEAD(seq, 1, ?) OVER (ORDER BY seq) AS next FROM spans WHERE type NOT IN ('tool.update', 'tool.end')
+    ) SELECT s.thread_id, s.turn_id, s.seq, s.type, s.ts, s.until, e.ts AS end_ts
       -- A tool call's last update or end is the row before the next non-tool span; its timestamp
       -- is how long the call ran, which the skeleton otherwise cannot know.
-      SELECT s.*, e.ts AS end_ts FROM spans s LEFT JOIN events e
-        ON e.thread_id = s.thread_id
-       AND e.seq = COALESCE((SELECT MIN(x.seq) FROM edges x WHERE x.seq > s.seq AND x.type NOT IN ('tool.update', 'tool.end')), ?) - 1
-    ) SELECT thread_id, turn_id, seq, type, ts, until, end_ts FROM bounded
-      WHERE type NOT IN ('tool.update', 'tool.end') ORDER BY seq`).all(thread, start, end, end, end) as unknown as (Omit<Row, 'data'> & { until: number; end_ts?: string })[];
+      FROM calls s LEFT JOIN events e ON e.thread_id = s.thread_id AND e.seq = s.next - 1
+      ORDER BY s.seq`).all(thread, start, end, end, end) as unknown as (Omit<Row, 'data'> & { until: number; end_ts?: string })[];
     const ranges = new Map(spans.map(s => [s.seq, s.until]));
     const read = this.db.prepare('SELECT data FROM events WHERE thread_id=? AND seq=?');
     const readStart = this.db.prepare("SELECT CASE WHEN json_extract(data, '$.voiceSummary') IS NOT NULL THEN json_set(data, '$.text', '', '$.displayText', '') ELSE data END AS data FROM events WHERE thread_id=? AND seq=?");
