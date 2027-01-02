@@ -917,16 +917,16 @@ def build_quota_slot_preview(
     from .control_plane.quota import slot_accounting, spend_commit
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
-    legacy = registry_path is not None and goal_ref is None
+    legacy_registry = registry_path if goal_ref is None else None
     epochs, basis = spend_commit.quota_spend_index_basis(
-        status_payload, goal_id=safe_goal_id, legacy=legacy,
+        status_payload, goal_id=safe_goal_id, legacy=legacy_registry is not None,
     )
     registry = None
-    if legacy:
+    if legacy_registry is not None:
         from .control_plane.goals.activation_service import registry_lifetime_facts
         from .control_plane.projects.registry_codec import load_project_registry, require_runtime_compatible_project_registry
 
-        registry = load_project_registry(registry_path)
+        registry = load_project_registry(legacy_registry)
         require_runtime_compatible_project_registry(registry, operation="quota slot preview")
 
     def _decision(payload: dict[str, object]) -> dict[str, object]:
@@ -1278,11 +1278,13 @@ def spend_quota_slot(
         )
         if replay.get("replay_found"):
             accepted = replay.get("ok") is True
-            return _spend_slot_reply(
+            reply = _spend_slot_reply(
                 ok=accepted, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
                 reason=str(replay["reason"]), goal_ref=goal_ref if accepted else None,
-                **({"idempotent_replay": True, "agent_id": replay.get("agent_id")} if accepted else {}),
             )
+            if accepted:
+                reply.update(idempotent_replay=True, agent_id=replay.get("agent_id"))
+            return reply
     source = DEFAULT_SLOT_SPEND_SOURCE if source is None else source
     if turn_instance_id and source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         return _spend_slot_reply(
@@ -1309,7 +1311,7 @@ def spend_quota_slot(
         )
         if not infer_turn and settlement_readback is None:
             raise RuntimeError("exact settlement readback unexpectedly returned not-found")
-    if settlement_readback is not None:
+    if runtime_root is not None and settlement_readback is not None:
         result = settlement_readback.identity
         identity = result.value
         if result.failure is not None or identity is None:
@@ -1389,7 +1391,7 @@ def spend_quota_slot(
     # A different writer can leave a visible writeback before syncing it.
     # Confirm the matched Turn log before publishing a new debit.
     if execute and preview.get("ok") and preview.get("settlement_identity") is not None:
-        if runtime_root is None or not confirm_rollout_replay(runtime_root, safe_goal_id):
+        if runtime_root is None or not confirm_rollout_replay(runtime_root, safe_goal_id, before_debit=True):
             return _spend_slot_reply(
                 ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
                 identity=identity, receipt_repair_required=True,

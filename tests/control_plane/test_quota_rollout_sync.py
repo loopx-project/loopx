@@ -409,3 +409,32 @@ def test_run_once_rechecks_existing_receipts(tmp_path, monkeypatch, provider):
             if not fault:
                 assert log in synced and log.parent in synced
             assert log.read_bytes() == before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_busy_writer_holds_first_debit_but_not_settled_readback(tmp_path, monkeypatch, provider):
+    from contextlib import contextmanager
+    from loopx import rollout_event_log
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refresh = _refresh(project, runtime, registry)
+    assert code == 0
+    command = refresh["settlement_owed"]["command"]
+
+    @contextmanager
+    def busy(*args, **kwargs):
+        raise TimeoutError("another Turn owns the writer")
+        yield
+
+    def contended():
+        with monkeypatch.context() as patch:
+            patch.setattr(rollout_event_log, "exclusive_cross_runtime_file_lock", busy)
+            return _execute(command, project, runtime, registry)
+
+    code, held = contended()
+    assert code != 0 and held["receipt_repair_required"] and cli._spend_run_count(runtime) == 0
+    assert _execute(command, project, runtime, registry)[0] == 0
+    code, replay = contended()
+    assert code == 0 and replay["idempotent_replay"] and cli._spend_run_count(runtime) == 1

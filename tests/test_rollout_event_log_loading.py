@@ -686,3 +686,62 @@ def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(
     if os.name == "posix":
         assert stat.S_IMODE(info.st_mode) == 0o600
     assert load_rollout_events(log_path) == [event]
+
+
+def test_append_scans_both_turn_and_event_identity_without_decoding_unrelated_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = tmp_path / "events.jsonl"
+    fields = ("agent_id", "run_id")
+    event = build_rollout_event(goal_id="goal-a", event_kind="refresh_state", agent_id="a", run_id="turn-a")
+    prior = {**event, "event_id": "prior"}
+    unrelated = {**event, "event_id": "other", "run_id": "different"}
+    # Escaping the Turn ID must not hide an earlier receipt with another event ID.
+    log.write_text(json.dumps(unrelated) + "\n" + json.dumps(prior).replace("turn-a", r"turn-\u0061") + "\n")
+    original = json.loads
+
+    def decode(line, *args, **kwargs):
+        assert line != json.dumps(unrelated) + "\n"
+        return original(line, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", decode)
+        assert append_rollout_event_once(log, event, identity_fields=fields) == (prior, False)
+    # An event ID collision is still an error when the Turn ID differs.
+    collision = {**unrelated, "event_id": event["event_id"]}
+    log.write_text(json.dumps(collision) + "\n")
+    with pytest.raises(ValueError, match="conflicting rollout event_id"):
+        append_rollout_event_once(log, event, identity_fields=fields)
+    with pytest.raises(ValueError, match="conflicting rollout event_id"):
+        append_rollout_event(log, event)
+    assert append_rollout_event_once(log, {**event, "event_id": "new"}, identity_fields=("agent_id",)) == (collision, False)
+
+
+def test_matched_replay_sync_leaves_writer_and_torn_tail_alone(tmp_path: Path) -> None:
+    goal = "goal-a"
+    path = rollout_event_log.rollout_event_log_path(tmp_path, goal)
+    event = build_rollout_event(goal_id=goal, event_kind="quota_spend", run_id="turn")
+    append_rollout_event(path, event)
+    with rollout_event_log.exclusive_cross_runtime_file_lock(path, operation="append_rollout_event"):
+        with path.open("ab") as writer:
+            writer.write(b'{"incomplete":')
+            writer.flush()
+            before = path.read_bytes()
+            assert rollout_event_log.confirm_rollout_replay(tmp_path, goal)
+            assert path.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="rename while open")
+def test_replay_refuses_replaced_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    goal = "goal-a"
+    path = rollout_event_log.rollout_event_log_path(tmp_path, goal)
+    append_rollout_event(path, build_rollout_event(goal_id=goal, event_kind="quota_spend", run_id="turn"))
+    sync = rollout_event_log._sync_rollout_parent
+
+    def replace_log(log: Path) -> None:
+        log.rename(log.with_suffix(".old"))
+        log.write_bytes(b"")
+        sync(log)
+
+    monkeypatch.setattr(rollout_event_log, "_sync_rollout_parent", replace_log)
+    assert not rollout_event_log.confirm_rollout_replay(tmp_path, goal)
