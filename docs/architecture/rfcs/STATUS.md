@@ -28,7 +28,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: Agent Session Execution Modes (v0)](agent-session-execution-modes-v0.md) | Accepted | none | — |
 | [RFC: LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route (v0)](anti-entropy-governance-v0.md) | Accepted | none | — |
 | [App conversations and reusable asynchronous work delivery](app-conversation-and-async-inbox-v0.md) | Accepted | none | — |
-| [RFC: Atomic Kernel Verification (v0)](atomic-kernel-verification-v0.md) | Accepted | none | [1 entry](ledger/atomic-kernel-verification-v0/) |
+| [RFC: Atomic Kernel Verification (v0)](atomic-kernel-verification-v0.md) | Accepted | none | [2 entries](ledger/atomic-kernel-verification-v0/) |
 | [RFC: Automatic Execution Admission (v0)](automatic-execution-admission-v0.md) | Accepted | none | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | Accepted | none | — |
 | [RFC: Capable Agent Manager and Semantic Work Handoff (v0)](capable-manager-semantic-handoff-v0.md) | Accepted | [Personal Follow-through independent proposal](personal-follow-through-v0.md) | [2 entries](ledger/capable-manager-semantic-handoff-v0/) |
