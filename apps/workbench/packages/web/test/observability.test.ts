@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
 import { bucketLabel, compactLabel, heatGrid, niceTicks, numberLabel, stepLabel, timeTicks, type DailyUsage, type UsageSeries } from '../src/observability.js';
+import type { Api, RuntimeInfo } from '../src/api.js';
+import { RuntimeCard } from '../src/components/ObservabilityPage.js';
 
 test('compactLabel shortens token counts to three significant digits', () => {
   assert.deepEqual([0, 170, 999, 48318, 906470, 999950, 1028871, 12917704, 2.5e9].map(compactLabel),
@@ -92,4 +96,77 @@ test('the heatmap lays weeks out Monday first up to today, and keeps unknown day
   assert.equal(year.columns.length, 53);
   assert.ok(year.months.length >= 11);
   assert.ok(year.months.every(m => m.date.getDate() === 1 && year.columns[m.column].some(c => c.date.endsWith('-01') && Number(c.date.slice(5, 7)) === m.date.getMonth() + 1)));
+});
+
+test('RuntimeCard renders running Workbench revision, Core readiness, and honest unreachable/error states with refresh', async () => {
+  let calls = 0;
+  let mode: 'ready' | 'unreachable' | 'fail' = 'ready';
+  const makeInfo = (coreReachable: boolean): RuntimeInfo => ({
+    workbench: {
+      version: '0.1.0',
+      gitSha: '0123456789abcdef0123456789abcdef01234567',
+      gitShortSha: '0123456789',
+      gitBranch: 'main',
+      gitDirty: !coreReachable,
+      startedAt: '2026-12-26T16:30:00.000Z',
+    },
+    core: coreReachable
+      ? {
+          configured: true,
+          reachable: true,
+          state: 'ready',
+          packageVersion: '2.4.9',
+          releaseId: null,
+          sourceRevision: 'abcdef1234567890abcdef1234567890abcdef12',
+          sourceShortRevision: 'abcdef1234',
+        }
+      : {
+          configured: true,
+          reachable: false,
+          state: null,
+          packageVersion: null,
+          releaseId: null,
+          sourceRevision: null,
+          sourceShortRevision: null,
+        },
+    checkedAt: '2026-12-26T16:31:00.000Z',
+  });
+  const api = {
+    runtimeInfo: async () => {
+      calls++;
+      if (mode === 'fail') throw new Error('network down');
+      return makeInfo(mode === 'ready');
+    },
+  } as unknown as Api;
+
+  let view!: ReturnType<typeof TestRenderer.create>;
+  await act(async () => {
+    view = TestRenderer.create(createElement(RuntimeCard, { api }));
+  });
+  const textOf = () => JSON.stringify(view.toJSON());
+  assert.equal(calls, 1);
+  assert.match(textOf(), /0123456789/);
+  assert.match(textOf(), /main/);
+  assert.match(textOf(), /2\.4\.9/);
+  assert.match(textOf(), /abcdef1234/);
+
+  mode = 'unreachable';
+  const refreshBtn = view.root.findAllByType('button')[0]!;
+  await act(async () => {
+    refreshBtn.props.onClick();
+  });
+  assert.equal(calls, 2);
+  assert.match(textOf(), /不可达/);
+  assert.match(textOf(), /含未提交改动/);
+
+  mode = 'fail';
+  await act(async () => {
+    refreshBtn.props.onClick();
+  });
+  assert.equal(calls, 3);
+  assert.match(textOf(), /运行版本读取失败/);
+
+  await act(async () => {
+    view.unmount();
+  });
 });

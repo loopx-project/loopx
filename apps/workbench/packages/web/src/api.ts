@@ -1556,6 +1556,27 @@ export interface StreamBridgeCapability {
   temporaryMegabytes: number;
 }
 
+export interface RuntimeInfo {
+  workbench: {
+    version: string;
+    gitSha: string | null;
+    gitShortSha: string | null;
+    gitBranch: string | null;
+    gitDirty: boolean | null;
+    startedAt: string;
+  };
+  core: {
+    configured: boolean;
+    reachable: boolean;
+    state: string | null;
+    packageVersion: string | null;
+    releaseId: string | null;
+    sourceRevision: string | null;
+    sourceShortRevision: string | null;
+  };
+  checkedAt: string;
+}
+
 export interface AgentInfo {
   id: string;
   label: string;
@@ -2121,6 +2142,32 @@ export class Api {
 
   health(): Promise<{ ok: boolean; version: string }> {
     return this.request('GET', '/api/health');
+  }
+
+  runtimeInfo(): Promise<RuntimeInfo> {
+    if (this.demo) {
+      return Promise.resolve({
+        workbench: {
+          version: '0.1.0',
+          gitSha: null,
+          gitShortSha: null,
+          gitBranch: 'demo',
+          gitDirty: false,
+          startedAt: new Date().toISOString(),
+        },
+        core: {
+          configured: false,
+          reachable: false,
+          state: null,
+          packageVersion: null,
+          releaseId: null,
+          sourceRevision: null,
+          sourceShortRevision: null,
+        },
+        checkedAt: new Date().toISOString(),
+      });
+    }
+    return this.request('GET', '/api/runtime');
   }
 
   agents(): Promise<AgentInfo[]> {
