@@ -2574,6 +2574,7 @@ export const en: Messages = {
   'view.editSend': 'Send edit',
   'view.editing': 'Sending…',
   'view.removeImage': 'Leave this image out',
+  'view.removeUpload': (name: string) => `Leave out ${name}`,
   'view.forkLast': 'Fork: copy this thread and take another path from here',
   'view.forkHere': 'Fork: take another path after this turn, leaving what follows behind',
   'view.handingOver': 'Handing over…',

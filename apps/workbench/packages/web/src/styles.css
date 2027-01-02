@@ -1679,6 +1679,35 @@ html.list-open body {
   color: var(--text);
 }
 
+.message-edit-file {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-edit-file span {
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.message-edit-file svg {
+  flex-shrink: 0;
+}
+
+.message-edit-file:hover {
+  color: var(--text);
+}
+
 .message-edit-hint {
   color: var(--faint);
   font-size: 12.5px;

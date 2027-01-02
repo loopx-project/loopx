@@ -2570,6 +2570,7 @@ export const ja: Messages = {
   'view.editSend': '編集を送信',
   'view.editing': '送信中…',
   'view.removeImage': 'この画像を含めない',
+  'view.removeUpload': (name: string) => `${name} を含めない`,
   'view.forkLast': 'フォーク：このスレッドをコピーして、ここから別の道を進む',
   'view.forkHere': 'フォーク：このターンのあとから別の道を進み、それ以降は持っていかない',
   'view.handingOver': '引き継ぎ中…',

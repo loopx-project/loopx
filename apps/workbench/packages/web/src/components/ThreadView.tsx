@@ -8,7 +8,7 @@ import { SentNotes } from './NoteMarks';
 import { HistoryMore, ResourceStatus, WorkRun, useWorkDisclosure } from './WorkTimeline';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
-import { ApiError, type AgentInfo, type Api } from '../api';
+import { ApiError, type AgentInfo, type Api, type EditTurnInput, type VideoRef } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
@@ -153,7 +153,7 @@ interface Props {
    * history the page read; the daemon refuses when it has moved since. Missing where the agent
    * cannot copy a conversation up to just before a message.
    */
-  onEdit?: (turnId: string, edit: { text: string; images: string[]; revision: number; requestId: string }) => Promise<void>;
+  onEdit?: (turnId: string, edit: EditTurnInput) => Promise<void>;
   /**
    * A delivery names the member who sent it; this maps that name to the member's own thread, so
    * the body's footer can offer a way in. `null` when the name is not on the team any more, and
@@ -486,10 +486,11 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               {item.at && Number.isFinite(Date.parse(item.at)) && (
                 <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString()}>{clockLabel(item.at)}</time>
               )}
-              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.steered && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
+              {onEdit && (body || item.images.length > 0 || !!item.videos?.length || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.steered && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
                   imageIds={item.images.map((img) => img.id)}
+                  videos={item.videos ?? []}
                   revision={revision}
                   onSend={(edit) => onEdit(item.turnId, edit)}
                 />
@@ -830,12 +831,13 @@ function DeferredFileDiff({ detail, path }: { detail: DetailRef; path: string })
  * conversation up to just before this message and asks again from there; the page then reloads
  * the current conversation. Nothing changes until the user sends.
  */
-function EditMessage({ text, imageIds, revision, onSend }: { text: string; imageIds: string[]; revision: number; onSend: (edit: { text: string; images: string[]; revision: number; requestId: string }) => Promise<void> }) {
+function EditMessage({ text, imageIds, videos, revision, onSend }: { text: string; imageIds: string[]; videos: VideoRef[]; revision: number; onSend: (edit: EditTurnInput) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const parsed = splitReferences(text);
   const [references, setReferences] = useState(parsed.references);
   const [draft, setDraft] = useState(parsed.body);
   const [kept, setKept] = useState(imageIds);
+  const [keptVideos, setKeptVideos] = useState(videos);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const area = useRef<HTMLTextAreaElement | null>(null);
@@ -843,6 +845,7 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
     setDraft(parsed.body);
     setReferences(parsed.references);
     setKept(imageIds);
+    setKeptVideos(videos);
     setError('');
     setOpen(true);
   };
@@ -854,13 +857,14 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
     el.setSelectionRange(el.value.length, el.value.length);
     el.style.height = `${el.scrollHeight}px`;
   }, [open]);
+  const canSend = Boolean(draft.trim() || references.length || keptVideos.length);
   const send = async () => {
-    if (busy || (!draft.trim() && !references.length)) return;
+    if (busy || !canSend) return;
     setBusy(true);
     setError('');
     try {
       const noted = splitNotes(draft);
-      await onSend({ text: withNotes(noted.notes, withReferences(references, noted.body)), images: kept, revision, requestId: editRequestId() });
+      await onSend({ text: withNotes(noted.notes, withReferences(references, noted.body)), images: kept, videos: keptVideos.map(video => video.id), revision, requestId: editRequestId() });
       setOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -899,11 +903,20 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
           ))}
         </div>
       )}
+      {keptVideos.length > 0 && (
+        <div className="message-edit-images">
+          {keptVideos.map(video => (
+            <button key={video.id} type="button" className="message-edit-file" disabled={busy} title={t('view.removeUpload', video.name)} aria-label={t('view.removeUpload', video.name)} onClick={() => setKeptVideos(list => list.filter(it => it.id !== video.id))}>
+              <IconFile size={14} /><span>{video.name}</span><IconClose size={12} />
+            </button>
+          ))}
+        </div>
+      )}
       <div className="message-edit-hint">{t('view.editHint')}</div>
       {error && <div className="message-edit-error" role="alert">{error}</div>}
       <div className="message-edit-actions">
         <button type="button" className="ghost" onClick={() => setOpen(false)} disabled={busy}>{t('common.cancel')}</button>
-        <button type="button" className="primary" onClick={() => void send()} disabled={busy || (!draft.trim() && !references.length)}>
+        <button type="button" className="primary" onClick={() => void send()} disabled={busy || !canSend}>
           {busy ? t('view.editing') : t('view.editSend')}
         </button>
       </div>

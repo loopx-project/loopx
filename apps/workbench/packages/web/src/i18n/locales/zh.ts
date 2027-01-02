@@ -2572,6 +2572,7 @@ export const zh = {
   'view.editSend': '发送修改',
   'view.editing': '正在发送…',
   'view.removeImage': '不带上这张图片',
+  'view.removeUpload': (name: string) => `不带上 ${name}`,
   'view.forkLast': '分叉：复制这个对话，从这里另走一条路',
   'view.forkHere': '分叉：从这一轮之后另走一条路，后面的不带过去',
   'view.handingOver': '正在交接…',

@@ -1173,6 +1173,8 @@ export interface ModelQueue {
 
 export interface VideoRef { id: string; name: string; mimeType: string; size: number }
 
+export interface EditTurnInput { text: string; images: string[]; videos: string[]; revision: number; requestId: string }
+
 /** A user-made group in the sidebar. */
 export interface Section {
   id: string;
@@ -2861,7 +2863,7 @@ export class Api {
   editTurn(
     threadId: string,
     turnId: string,
-    input: { text: string; images: string[]; revision: number; requestId: string },
+    input: EditTurnInput,
   ): Promise<{ turnId: string; revision: number }> {
     return this.request('POST', `/api/threads/${threadId}/turns/${turnId}/edit`, input);
   }
