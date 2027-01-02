@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import {
   closeSync,
   constants,
@@ -21,7 +22,100 @@ const MUTATION_LOCK_POLL_MS = 25;
 const INVALID_LOCK_STALE_MS = 10_000;
 export const MUTATION_LOCK_TOKEN_MAX_LENGTH = 256;
 const INVALID_LOCK_CLAIM_TOKEN = "__invalid_lock_reclaim__";
+const MUTATION_LOCK_RECOVERY_SUFFIX = ".ts-recovery.sqlite";
 const MUTATION_OWNER_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+const sqliteRequire = createRequire(import.meta.url);
+let cachedSqliteDriver: typeof import("node:sqlite") | undefined;
+
+interface CoordinationSlot {
+  readGeneration(scope: string): number;
+  bumpGeneration(scope: string): number;
+}
+
+function isSqliteBusyError(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "errcode" in error
+    ? Number((error as { errcode?: unknown }).errcode) : NaN;
+  return Number.isInteger(code) && ((code & 0xff) === 5 || (code & 0xff) === 6);
+}
+
+const claimGenerationScope = (token: string): string =>
+  `claim:${createHash("sha256").update(token, "utf8").digest("hex")}`;
+
+async function sleepUntil(deadline: number): Promise<void> {
+  await new Promise((resolve) =>
+    setTimeout(resolve, Math.min(MUTATION_LOCK_POLL_MS, Math.max(0, deadline - performance.now())))
+  );
+}
+
+async function withCoordinationSlot<T>(
+  targetPath: string,
+  body: (coord: CoordinationSlot | null) => Promise<T>,
+  createIfMissing = true,
+  busyTimeoutMs = 0,
+): Promise<{ busy: true } | { busy: false; value: T }> {
+  const coordPath = `${targetPath}${MUTATION_LOCK_RECOVERY_SUFFIX}`;
+  if (!createIfMissing) {
+    try { await lstat(coordPath); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { busy: false, value: await body(null) };
+      throw error;
+    }
+  } else {
+    try { await (await open(coordPath, "ax", 0o600)).close(); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  const db = new (cachedSqliteDriver ??= sqliteRequire("node:sqlite") as typeof import("node:sqlite")).DatabaseSync(coordPath);
+  let inTxn = false;
+  try {
+    db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))};`);
+    try {
+      db.exec("PRAGMA synchronous = NORMAL; BEGIN EXCLUSIVE;");
+      inTxn = true;
+      db.exec("CREATE TABLE IF NOT EXISTS lock_generations (scope TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK (generation >= 0))");
+    } catch (error) {
+      if (isSqliteBusyError(error)) return { busy: true };
+      throw error;
+    }
+    const readStmt = db.prepare("SELECT generation FROM lock_generations WHERE scope = ?");
+    const bumpStmt = db.prepare(
+      "INSERT INTO lock_generations(scope, generation) VALUES (?, 1) ON CONFLICT(scope) DO UPDATE SET generation = generation + 1 RETURNING generation",
+    );
+    const coord: CoordinationSlot = {
+      readGeneration: (scope) => Number((readStmt.get(scope) as { generation?: number } | undefined)?.generation ?? 0),
+      bumpGeneration: (scope) => Number((bumpStmt.get(scope) as { generation?: number } | undefined)?.generation ?? 1),
+    };
+    const value = await body(coord);
+    db.exec("COMMIT;");
+    inTxn = false;
+    return { busy: false, value };
+  } catch (error) {
+    if (inTxn) try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+    throw error;
+  } finally { db.close(); }
+}
+
+async function mayCompletePublication(
+  targetPath: string,
+  handle: FileHandle,
+  claimScope?: string,
+): Promise<{ ok: true; lockGeneration: number; claimGeneration: number } | { ok: false }> {
+  const result = await withCoordinationSlot(targetPath, async (coord) => ({
+    lockGeneration: coord ? coord.readGeneration("lock") : 0,
+    claimGeneration: coord && claimScope ? coord.readGeneration(claimScope) : 0,
+  }), false);
+  if (result.busy) { await handle.truncate(0); return { ok: false }; }
+  return { ok: true, ...result.value };
+}
+
+async function cleanupWithdrawnEmptyFile(targetPath: string, path: string, identity: CreatedFileIdentity | null): Promise<void> {
+  if (!identity) return;
+  await withCoordinationSlot(targetPath, async () => {
+    try {
+      const current = await stat(path);
+      if (current.size === 0 && sameFileIdentity(identity, createdFileIdentity(current))) await rm(path, { force: true });
+    } catch { /* already retired */ }
+  }, false, MUTATION_LOCK_POLL_MS).catch(() => {});
+}
 
 export interface MutationLockOwner {
   pid: number;
@@ -44,11 +138,13 @@ function sameFileIdentity(
   const rightHasDeviceIdentity = right.dev !== 0 || right.ino !== 0;
   if (leftHasDeviceIdentity !== rightHasDeviceIdentity) return false;
   if (!leftHasDeviceIdentity) {
-    // Some Windows providers expose zero device/inode values.  A non-zero
-    // creation marker is still useful; two all-zero identities are not.
-    const leftMarker = left.birthtimeMs || left.ctimeMs;
-    const rightMarker = right.birthtimeMs || right.ctimeMs;
-    return leftMarker !== 0 && rightMarker !== 0 && leftMarker === rightMarker;
+    // Some Windows providers expose zero device/inode values. Prefer a birth
+    // marker, then creation time; never mix them or accept all-zero pairs.
+    if (left.birthtimeMs !== 0 || right.birthtimeMs !== 0) {
+      return left.birthtimeMs !== 0 && right.birthtimeMs !== 0 &&
+        left.birthtimeMs === right.birthtimeMs;
+    }
+    return left.ctimeMs !== 0 && right.ctimeMs !== 0 && left.ctimeMs === right.ctimeMs;
   }
   if (left.dev !== right.dev || left.ino !== right.ino) return false;
   // When both sides expose a creation marker, use it to guard against rapid
@@ -99,6 +195,7 @@ async function readMutationLockOwner(path: string): Promise<MutationLockOwner | 
       !Array.isArray(payload) &&
       typeof (payload as Record<string, unknown>).pid === "number" &&
       Number.isSafeInteger((payload as Record<string, unknown>).pid) &&
+      ((payload as Record<string, unknown>).pid as number) > 0 &&
       typeof (payload as Record<string, unknown>).token === "string" &&
       validMutationLockToken((payload as Record<string, unknown>).token)
     ) {
@@ -166,35 +263,47 @@ export async function mutationLockOwner(
 }
 
 export interface FileMutationLockClaim {
+  targetPath: string;
   claimPath: string;
   token: string;
   /** Identity of the claim inode created by this caller. */
   identity: CreatedFileIdentity;
+  lockGeneration: number;
+  claimGeneration: number;
 }
 
-async function removeDeadMutationLockClaim(path: string): Promise<boolean> {
-  const identity = await readFileIdentity(path);
-  if (!identity) return false;
-  const owner = await readMutationLockOwner(path);
-  if (owner && processIsAlive(owner.pid)) return false;
-  if (!owner) {
-    try {
-      if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
-        return false;
-      }
-    } catch {
-      return false;
+export async function mutationLockClaimIsCurrent(
+  targetPath: string,
+  claim: FileMutationLockClaim,
+  coord?: CoordinationSlot | null,
+): Promise<boolean> {
+  if (claim.targetPath !== targetPath || claim.claimPath !== mutationLockClaimPath(targetPath, claim.token)) return false;
+  if (!(await publishedMutationLockMatches(claim.claimPath, claim.identity, process.pid, claim.token))) return false;
+  const scope = claimGenerationScope(claim.token);
+  const matchesGen = (slot: CoordinationSlot | null) => slot === null
+    ? claim.lockGeneration === 0 && claim.claimGeneration === 0
+    : slot.readGeneration("lock") === claim.lockGeneration && slot.readGeneration(scope) === claim.claimGeneration;
+  if (coord !== undefined) return matchesGen(coord);
+  const checked = await withCoordinationSlot(targetPath, async (slot) => matchesGen(slot), false, 100);
+  return !checked.busy && checked.value;
+}
+
+async function removeDeadMutationLockClaim(targetPath: string, path: string, token: string): Promise<boolean> {
+  const scope = claimGenerationScope(token);
+  const result = await withCoordinationSlot(targetPath, async (coord) => {
+    const identity = await readFileIdentity(path);
+    if (!identity) return false;
+    const owner = await readMutationLockOwner(path);
+    if (owner && processIsAlive(owner.pid)) return false;
+    if (!owner) {
+      try { if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) return false; }
+      catch { return false; }
     }
-  }
-  // Re-read the identity after the owner/staleness check.  A later claim may
-  // have reused the same pathname while we were inspecting the old one.
-  if (!sameFileIdentity(identity, await readFileIdentity(path))) return false;
-  try {
-    await rm(path, { force: true });
-    return true;
-  } catch {
-    return false;
-  }
+    if (!sameFileIdentity(identity, await readFileIdentity(path))) return false;
+    coord?.bumpGeneration(scope);
+    try { await rm(path, { force: true }); return true; } catch { return false; }
+  }, true);
+  return !result.busy && result.value;
 }
 
 export async function claimFileMutationLock(
@@ -203,48 +312,40 @@ export async function claimFileMutationLock(
 ): Promise<FileMutationLockClaim | null> {
   if (!validMutationLockToken(token)) return null;
   const claimPath = mutationLockClaimPath(targetPath, token);
+  const scope = claimGenerationScope(token);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const handle = await open(claimPath, "wx", 0o600);
       let identity: CreatedFileIdentity | null = null;
+      let publication: { ok: true; lockGeneration: number; claimGeneration: number } | { ok: false } = { ok: false };
       try {
         try {
           identity = createdFileIdentity(await handle.stat());
-          await handle.writeFile(
-            JSON.stringify({ pid: process.pid, token }),
-            "utf8",
-          );
-          // Like the lock itself this claim only coordinates live processes.
-          // Closing publishes the owner. Only durable data needs a sync.
-        } finally {
-          await handle.close();
-        }
-      } catch (error) {
-        await removeCreatedFile(claimPath, identity);
-        throw error;
-      }
-      if (!identity) {
-        // The claim was opened and published, so a missing identity indicates
-        // an impossible internal state.  Fail closed rather than returning a
-        // claim that cannot be cleaned up safely.
-        throw new Error("mutation lock claim identity was not captured");
-      }
-      return { claimPath, token, identity };
+          await handle.writeFile(JSON.stringify({ pid: process.pid, token }), "utf8");
+          publication = await mayCompletePublication(targetPath, handle, scope);
+        } finally { await handle.close(); }
+      } catch (error) { await removeCreatedFile(claimPath, identity); throw error; }
+      if (!publication.ok) { await cleanupWithdrawnEmptyFile(targetPath, claimPath, identity); return null; }
+      if (!identity) throw new Error("mutation lock claim identity was not captured");
+      if (!(await publishedMutationLockMatches(claimPath, identity, process.pid, token))) return null;
+      return { targetPath, claimPath, token, identity, lockGeneration: publication.lockGeneration, claimGeneration: publication.claimGeneration };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (!(await removeDeadMutationLockClaim(claimPath))) return null;
+      if (!(await removeDeadMutationLockClaim(targetPath, claimPath, token))) return null;
     }
   }
   return null;
 }
 
-export async function releaseFileMutationLockClaim(
-  claim: FileMutationLockClaim,
-): Promise<void> {
-  // The claim may have been partially published, replaced, or corrupted while
-  // the lock owner changed.  Remove only the inode this caller created; never
-  // unlink a later claim that reused the same path.
-  await removeCreatedFile(claim.claimPath, claim.identity);
+export async function releaseFileMutationLockClaim(claim: FileMutationLockClaim): Promise<void> {
+  const scope = claimGenerationScope(claim.token);
+  const result = await withCoordinationSlot(claim.targetPath, async (coord) => {
+    if (sameFileIdentity(claim.identity, await readFileIdentity(claim.claimPath))) {
+      coord?.bumpGeneration(scope);
+      await rm(claim.claimPath, { force: true });
+    }
+  }, false, 100).catch(() => ({ busy: true as const }));
+  if (result.busy) await removeCreatedFile(claim.claimPath, claim.identity);
 }
 
 async function reclaimStaleMutationLock(path: string): Promise<boolean> {
@@ -271,34 +372,26 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   if (!claim) return false;
   const stalePath = `${path}.stale.${randomUUID()}`;
   try {
-    const current = await readMutationLockOwner(path);
-    if (owner && (!current || current.token !== owner.token)) return false;
-    if (current && !abandoned && processIsAlive(current.pid)) return false;
-    if (!current) {
-      try {
-        if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
-          return false;
-        }
-      } catch {
-        return false;
+    const retired = await withCoordinationSlot(targetPath, async (coord) => {
+      const current = await readMutationLockOwner(path);
+      if (owner && (!current || current.token !== owner.token)) return false;
+      if (current && !abandoned && processIsAlive(current.pid)) return false;
+      if (!current) {
+        try { if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) return false; }
+        catch { return false; }
       }
-    }
-    // The lock pathname is not a compare-and-swap primitive.  Holding the
-    // token claim serializes compliant writers; the identity check additionally
-    // prevents a replacement inode from being retired after a stale read.
-    if (!sameFileIdentity(identity, await readFileIdentity(path))) return false;
-    await rename(path, stalePath);
+      if (!sameFileIdentity(identity, await readFileIdentity(path)) ||
+          !(await mutationLockClaimIsCurrent(targetPath, claim, coord))) return false;
+      coord?.bumpGeneration("lock");
+      await rename(path, stalePath);
+      return true;
+    }, true);
+    if (retired.busy || !retired.value) return false;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return false;
   } finally {
-    if (claim) {
-      try {
-        await releaseFileMutationLockClaim(claim);
-      } catch {
-        // Claim cleanup is best effort; token and PID keep it reclaimable.
-      }
-    }
+    try { await releaseFileMutationLockClaim(claim); } catch { /* best effort */ }
   }
   await rm(stalePath, { force: true });
   if (abandoned && abandonment) await rm(abandonment, { force: true }).catch(() => {});
@@ -335,6 +428,7 @@ export async function acquireFileMutationLock(
       const handle = await open(lockPath, "wx", 0o600);
       opened = true;
       let identity: CreatedFileIdentity | null = null;
+      let published = false;
       try {
         try {
           identity = createdFileIdentity(await handle.stat());
@@ -345,6 +439,7 @@ export async function acquireFileMutationLock(
             }),
             "utf8",
           );
+          published = (await mayCompletePublication(targetPath, handle)).ok;
           // The lock coordinates live processes only. Persisting it across a
           // system crash adds latency and can only leave stale coordination
           // state; close still publishes the owner bytes before work begins.
@@ -355,21 +450,16 @@ export async function acquireFileMutationLock(
         await removeCreatedFile(lockPath, identity);
         throw error;
       }
-      if (!identity) {
-        throw new Error("mutation lock identity was not captured");
+      if (!published) {
+        await cleanupWithdrawnEmptyFile(targetPath, lockPath, identity);
+        if (performance.now() >= deadline) throw new EffectRuntimeLockTimeoutError();
+        await sleepUntil(deadline);
+        continue;
       }
-      if (
-        !(await publishedMutationLockMatches(
-          lockPath,
-          identity,
-          ownerPid,
-          token,
-        ))
-      ) {
+      if (!identity) throw new Error("mutation lock identity was not captured");
+      if (!(await publishedMutationLockMatches(lockPath, identity, ownerPid, token))) {
         await removeCreatedFile(lockPath, identity);
-        if (performance.now() >= deadline) {
-          throw new EffectRuntimeLockTimeoutError();
-        }
+        if (performance.now() >= deadline) throw new EffectRuntimeLockTimeoutError();
         continue;
       }
       return { targetPath, lockPath, token };
@@ -391,16 +481,9 @@ export async function acquireFileMutationLock(
           retriedAfterReclaim = true;
           continue;
         }
-        if (performance.now() >= deadline) {
-          throw new EffectRuntimeLockTimeoutError();
-        }
+        if (performance.now() >= deadline) throw new EffectRuntimeLockTimeoutError();
       }
-      await new Promise((resolve) =>
-        setTimeout(
-          resolve,
-          Math.min(MUTATION_LOCK_POLL_MS, Math.max(0, deadline - performance.now())),
-        )
-      );
+      await sleepUntil(deadline);
     }
   }
 }
@@ -415,22 +498,25 @@ export async function releaseFileMutationLock(
   try {
     const lockPath = `${targetPath}.ts-effect.lock`;
     if (!validMutationLockToken(token)) return false;
+    if (existingClaim && existingClaim.targetPath !== targetPath) return false;
     const lockIdentity = await readFileIdentity(lockPath);
     if (!lockIdentity) return false;
     const owner = await readMutationLockOwner(lockPath);
     if (owner?.token !== token) return false;
     claim = existingClaim ?? await claimFileMutationLock(targetPath, token);
     if (!claim || claim.token !== token) return false;
-    const current = await readMutationLockOwner(lockPath);
-    if (current?.token !== token) return false;
-    if (!sameFileIdentity(lockIdentity, await readFileIdentity(lockPath))) return false;
+    const activeClaim = claim;
     const retiredPath = `${lockPath}.released.${randomUUID()}`;
-    try {
-      await rename(lockPath, retiredPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
-    }
+    const released = await withCoordinationSlot(targetPath, async (coord) => {
+      const current = await readMutationLockOwner(lockPath);
+      if (current?.token !== token || !sameFileIdentity(lockIdentity, await readFileIdentity(lockPath)) ||
+          !(await mutationLockClaimIsCurrent(targetPath, activeClaim, coord))) return false;
+      coord?.bumpGeneration("lock");
+      try { await rename(lockPath, retiredPath); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      return true;
+    }, false, 100);
+    if (released.busy || !released.value) return false;
     await rm(retiredPath, { force: true });
     return true;
   } catch (error) {
@@ -467,6 +553,7 @@ async function atomicWriteTextFile(
   path: string,
   content: string,
   prepareTemporary?: (temporary: string) => void,
+  beforePublish?: () => Promise<void>,
 ): Promise<void> {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -480,6 +567,7 @@ async function atomicWriteTextFile(
     } finally {
       await handle.close();
     }
+    await beforePublish?.();
     await rename(temporary, path);
     await syncDirectoryForDurableWrite(directory);
   } finally {
@@ -511,8 +599,14 @@ export async function atomicWriteJson(
   path: string,
   payload: JsonObject,
   prepareTemporary?: (temporary: string) => void,
+  beforePublish?: () => Promise<void>,
 ): Promise<void> {
-  await atomicWriteTextFile(path, `${JSON.stringify(payload, null, 2)}\n`, prepareTemporary);
+  await atomicWriteTextFile(
+    path,
+    `${JSON.stringify(payload, null, 2)}\n`,
+    prepareTemporary,
+    beforePublish,
+  );
 }
 
 const JSONL_APPEND_NOT_EXCLUSIVE = "jsonl_append_not_exclusive";

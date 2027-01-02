@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import {access, mkdtemp, readFile, rm} from "node:fs/promises";
+import {access, mkdtemp, readFile, readdir, rename, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
-import test from "node:test";
+import {basename, dirname, join} from "node:path";
+import test, {type TestContext} from "node:test";
 
 import {
   acquireFileMutationLock,
   atomicWriteJson,
+  claimFileMutationLock,
+  mutationLockOwner,
+  releaseFileMutationLock,
+  type FileMutationLockClaim,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
   LEGACY_COORDINATION_WRITER_FENCE_SCHEMA,
@@ -249,7 +253,7 @@ test("exact legacy release honors an engaged promotion fence without writes", as
   assert.equal(JSON.parse(await readFile(path, "utf8")).status, "active");
 });
 
-test("historical held receipt can still close and release its exact lease", async (t) => {
+async function heldFence(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "loopx-lease-close-retained-"));
   t.after(() => rm(root, {recursive: true, force: true}));
   const runtimeRoot = join(root, "runtime");
@@ -277,14 +281,15 @@ test("historical held receipt can still close and release its exact lease", asyn
     lock_token: lock.token,
     fence_operation_id: operationId,
   };
-  await atomicWriteJson(join(
+  const receiptPath = join(
     runtimeRoot,
     "goals",
     "goal-a",
     "task-leases",
     ".lifecycle-fences",
     `${operationId}.json`,
-  ), {
+  );
+  await atomicWriteJson(receiptPath, {
     schema_version: TASK_LEASE_FENCE_RECEIPT_SCHEMA,
     operation_id: operationId,
     request_digest: "b".repeat(64),
@@ -320,7 +325,35 @@ test("historical held receipt can still close and release its exact lease", asyn
     fence_expected_lease_epoch: 1,
     owner_pid: process.pid,
   });
+  return {closeRequest, lock, leasePath, receiptPath};
+}
 
+test("fence close loses admission if the claim changes while preparing the write", async (t) => {
+  const {closeRequest, lock, leasePath, receiptPath} = await heldFence(t);
+  const originalLease = await readFile(leasePath);
+  const originalReceipt = await readFile(receiptPath);
+  let successor: FileMutationLockClaim | null = null;
+  const closed = await executeTaskLeaseLifecycle(closeRequest, {
+    now: () => NOW,
+    async beforeWrite() {
+      const dir = dirname(lock.lockPath);
+      const claims = (await readdir(dir)).filter((n) => n.startsWith(`${basename(lock.lockPath)}.claim.`));
+      assert.equal(claims.length, 1);
+      await rename(join(dir, claims[0]!), `${lock.lockPath}.old`);
+      successor = await claimFileMutationLock(lock.targetPath, lock.token);
+    },
+  });
+  assert.ok(successor);
+  assert.equal(closed.ok, false);
+  assert.equal(closed.error_code, "fence_token_invalid");
+  assert.deepEqual(await readFile(leasePath), originalLease);
+  assert.deepEqual(await readFile(receiptPath), originalReceipt);
+  assert.equal((await mutationLockOwner(lock.targetPath))?.token, lock.token);
+  assert.equal(await releaseFileMutationLock(lock.targetPath, lock.token, successor), true);
+});
+
+test("historical held receipt can still close and release its exact lease", async (t) => {
+  const {closeRequest, leasePath} = await heldFence(t);
   const closed = await executeTaskLeaseLifecycle(
     closeRequest,
     {now: () => NOW},

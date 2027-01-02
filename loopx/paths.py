@@ -245,6 +245,8 @@ def _is_route_observation(path: Path) -> bool:
     if path.name in {
         global_lock_name,
         GLOBAL_REGISTRY_FILENAME + ".ts-effect.lock",
+        GLOBAL_REGISTRY_FILENAME + ".ts-recovery.sqlite",
+        GLOBAL_REGISTRY_FILENAME + ".ts-recovery.sqlite-journal",
         f"{global_lock_name}.holder",
         f"{global_lock_name}.holder.json",
         f"{global_lock_name}.incidents.jsonl",

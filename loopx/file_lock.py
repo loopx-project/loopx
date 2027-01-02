@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -915,13 +916,135 @@ def _try_exclusive_lock(
 
 
 EFFECT_MUTATION_LOCK_SUFFIX = ".ts-effect.lock"
+EFFECT_MUTATION_RECOVERY_SUFFIX = ".ts-recovery.sqlite"
 EFFECT_MUTATION_INVALID_STALE_SECONDS = 10.0
 EFFECT_MUTATION_TOKEN_MAX_LENGTH = 256
 _EFFECT_MUTATION_INVALID_CLAIM_TOKEN = "__invalid_lock_reclaim__"
+_COORD_BUSY = object()
 
 
 def _effect_mutation_lock_path(path: Path) -> Path:
     return windows_extended_path(Path(f"{path}{EFFECT_MUTATION_LOCK_SUFFIX}"))
+
+
+def _effect_mutation_coord_path(path: Path) -> Path:
+    raw = str(path)
+    if raw.endswith(EFFECT_MUTATION_LOCK_SUFFIX):
+        raw = raw[: -len(EFFECT_MUTATION_LOCK_SUFFIX)]
+    return windows_extended_path(Path(f"{raw}{EFFECT_MUTATION_RECOVERY_SUFFIX}"))
+
+
+def _effect_claim_generation_scope(token: str) -> str:
+    return f"claim:{hashlib.sha256(token.encode('utf-8')).hexdigest()}"
+
+
+def _is_sqlite_busy_error(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return (isinstance(code, int) and (code & 0xFF) in (5, 6)) or any(w in str(exc).lower() for w in ("locked", "busy"))
+
+
+def _read_gen(conn: sqlite3.Connection, scope: str) -> int:
+    row = conn.execute("SELECT generation FROM lock_generations WHERE scope = ?", (scope,)).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _bump_gen(conn: sqlite3.Connection, scope: str) -> int:
+    row = conn.execute(
+        "INSERT INTO lock_generations(scope, generation) VALUES (?, 1) "
+        "ON CONFLICT(scope) DO UPDATE SET generation = generation + 1 RETURNING generation",
+        (scope,),
+    ).fetchone()
+    return int(row[0]) if row is not None else 1
+
+
+def _with_effect_coordination_slot(
+    path: Path, body: Callable[[sqlite3.Connection | None], Any],
+    *, create_if_missing: bool = True, busy_timeout_ms: int = 0,
+) -> Any:
+    coord_path = _effect_mutation_coord_path(path)
+    if not create_if_missing:
+        try:
+            os.lstat(coord_path)
+        except FileNotFoundError:
+            return body(None)
+    else:
+        try:
+            os.close(os.open(coord_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except FileExistsError:
+            pass
+    conn = sqlite3.connect(str(coord_path), timeout=0.0, isolation_level=None)
+    in_txn = False
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
+        try:
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("BEGIN EXCLUSIVE")
+            in_txn = True
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS lock_generations "
+                "(scope TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK (generation >= 0))"
+            )
+        except sqlite3.OperationalError as exc:
+            if _is_sqlite_busy_error(exc):
+                return _COORD_BUSY
+            raise
+        result = body(conn)
+        conn.execute("COMMIT")
+        in_txn = False
+        return result
+    except BaseException:
+        if in_txn:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        conn.close()
+
+
+def _may_complete_effect_publication(
+    path: Path, descriptor: int, claim_scope: str | None = None,
+) -> tuple[bool, int, int]:
+    result = _with_effect_coordination_slot(
+        path,
+        lambda c: (_read_gen(c, "lock") if c else 0, _read_gen(c, claim_scope) if c and claim_scope else 0),
+        create_if_missing=False,
+    )
+    if result is _COORD_BUSY:
+        os.ftruncate(descriptor, 0)
+        return (False, 0, 0)
+    return (True, result[0], result[1])
+
+
+def _cleanup_withdrawn_empty_effect_file(
+    coord_target: Path, file_path: Path, identity: tuple[int, int, int, int] | None,
+) -> None:
+    if identity is None:
+        return
+    def _clean(_conn: sqlite3.Connection | None) -> None:
+        try:
+            info = file_path.stat()
+            if info.st_size == 0 and _same_effect_file_identity(identity, _effect_file_identity_from_stat(info)):
+                file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        _with_effect_coordination_slot(coord_target, _clean, create_if_missing=False, busy_timeout_ms=25)
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _published_effect_mutation_lock_matches(
+    path: Path, identity: tuple[int, int, int, int], owner_pid: int, token: str,
+) -> bool:
+    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+        return False
+    owner = _read_effect_mutation_owner(path)
+    return (
+        owner is not None and owner.get("pid") == owner_pid and owner.get("token") == token
+        and _same_effect_file_identity(identity, _effect_file_identity(path))
+    )
 
 
 def _effect_mutation_claim_path(path: Path, token: str) -> Path:
@@ -1036,6 +1159,10 @@ def _read_effect_mutation_owner(path: Path) -> dict[str, object] | None:
 class _EffectMutationClaim:
     path: Path
     identity: tuple[int, int, int, int]
+    coord_target: Path
+    token: str
+    lock_generation: int = 0
+    claim_generation: int = 0
 
 
 def _effect_file_identity_from_stat(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -1104,77 +1231,90 @@ def _remove_created_effect_file(
         pass
 
 
-def _remove_dead_effect_mutation_claim(path: Path) -> bool:
-    identity = _effect_file_identity(path)
-    if identity is None:
-        return False
-    owner = _read_effect_mutation_owner(path)
-    if owner is not None and _effect_mutation_process_is_alive(owner.get("pid")):
-        return False
-    if owner is None:
-        try:
-            age_seconds = time.time() - path.stat().st_mtime
-        except OSError:
-            return False
-        if age_seconds < EFFECT_MUTATION_INVALID_STALE_SECONDS:
-            return False
-    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
-        return False
-    _remove_created_effect_file(path, identity)
-    return _effect_file_identity(path) is None
-
-
-def _claim_effect_mutation_lock(
-    path: Path,
-    token: str,
-) -> _EffectMutationClaim | None:
-    if (
-        not token
-        or len(token) > EFFECT_MUTATION_TOKEN_MAX_LENGTH
-        or not token.strip()
+def _effect_mutation_claim_is_current(
+    path: Path, claim: _EffectMutationClaim, conn: sqlite3.Connection | None,
+) -> bool:
+    if claim.path != _effect_mutation_claim_path(path, claim.token) or not _published_effect_mutation_lock_matches(
+        claim.path, claim.identity, os.getpid(), claim.token,
     ):
+        return False
+    if conn is None:
+        return claim.lock_generation == 0 and claim.claim_generation == 0
+    return (
+        _read_gen(conn, "lock") == claim.lock_generation
+        and _read_gen(conn, _effect_claim_generation_scope(claim.token)) == claim.claim_generation
+    )
+
+
+def _remove_dead_effect_mutation_claim(coord_target: Path, path: Path, token: str) -> bool:
+    scope = _effect_claim_generation_scope(token)
+    def _retire(conn: sqlite3.Connection | None) -> bool:
+        identity = _effect_file_identity(path)
+        if identity is None:
+            return False
+        owner = _read_effect_mutation_owner(path)
+        if owner is not None and _effect_mutation_process_is_alive(owner.get("pid")):
+            return False
+        if owner is None:
+            try:
+                if time.time() - path.stat().st_mtime < EFFECT_MUTATION_INVALID_STALE_SECONDS:
+                    return False
+            except OSError:
+                return False
+        if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+            return False
+        if conn is not None:
+            _bump_gen(conn, scope)
+        _remove_created_effect_file(path, identity)
+        return _effect_file_identity(path) is None
+    return _with_effect_coordination_slot(coord_target, _retire, create_if_missing=True) is True
+
+
+def _claim_effect_mutation_lock(path: Path, token: str) -> _EffectMutationClaim | None:
+    if not token or len(token) > EFFECT_MUTATION_TOKEN_MAX_LENGTH or not token.strip():
         return None
     claim_path = _effect_mutation_claim_path(path, token)
+    scope = _effect_claim_generation_scope(token)
     for _attempt in range(2):
         try:
-            descriptor = os.open(
-                claim_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
+            descriptor = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            if not _remove_dead_effect_mutation_claim(claim_path):
+            if not _remove_dead_effect_mutation_claim(path, claim_path, token):
                 return None
             continue
-        # Capture identity before publication so a write/fsync failure can
-        # still retire the claim without relying on a later path read.
-        identity: tuple[int, int, int, int] | None = _effect_file_identity_from_fd(
-            descriptor
-        )
+        identity: tuple[int, int, int, int] | None = _effect_file_identity_from_fd(descriptor)
+        published, lock_gen, claim_gen = False, 0, 0
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as claim_file:
-                json.dump(
-                    {"pid": os.getpid(), "token": token},
-                    claim_file,
-                    separators=(",", ":"),
-                )
+                json.dump({"pid": os.getpid(), "token": token}, claim_file, separators=(",", ":"))
                 claim_file.flush()
                 os.fsync(claim_file.fileno())
+                published, lock_gen, claim_gen = _may_complete_effect_publication(path, claim_file.fileno(), scope)
         except BaseException:
             _remove_created_effect_file(claim_path, identity)
             raise
-        if identity is None:
+        if not published:
+            _cleanup_withdrawn_empty_effect_file(path, claim_path, identity)
             return None
-        return _EffectMutationClaim(claim_path, identity)
+        if identity is None or not _published_effect_mutation_lock_matches(claim_path, identity, os.getpid(), token):
+            return None
+        return _EffectMutationClaim(claim_path, identity, path, token, lock_gen, claim_gen)
     return None
 
 
-def _release_effect_mutation_claim(
-    claim: _EffectMutationClaim | Path,
-    token: str | None = None,
-) -> None:
+def _release_effect_mutation_claim(claim: _EffectMutationClaim | Path, token: str | None = None) -> None:
     if isinstance(claim, _EffectMutationClaim):
-        # Remove only the file we created, even if its contents became unreadable.
+        scope = _effect_claim_generation_scope(claim.token)
+        def _remove(conn: sqlite3.Connection | None) -> None:
+            if _same_effect_file_identity(claim.identity, _effect_file_identity(claim.path)):
+                if conn is not None:
+                    _bump_gen(conn, scope)
+                claim.path.unlink(missing_ok=True)
+        try:
+            if _with_effect_coordination_slot(claim.coord_target, _remove, create_if_missing=False, busy_timeout_ms=100) is not _COORD_BUSY:
+                return
+        except (OSError, sqlite3.Error):
+            pass
         _remove_created_effect_file(claim.path, claim.identity)
         return
     if not token:
@@ -1191,78 +1331,60 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
     if identity is None:
         return False
     owner = _read_effect_mutation_owner(path)
-    abandonment = (
-        _effect_mutation_abandonment_path(path, str(owner["token"]))
-        if owner is not None else None
-    )
+    abandonment = _effect_mutation_abandonment_path(path, str(owner["token"])) if owner is not None else None
     try:
         abandoned = abandonment is not None and abandonment.is_file()
     except OSError:
         abandoned = False
     if not abandoned and owner is not None and owner["pid"] == os.getpid() and _unpublished_abandonments:
-        # This only permits trying the normal token claim. An in-flight
-        # native writer still owns its claim until it releases or exits.
         abandoned = (path, str(owner["token"]), identity) in tuple(_unpublished_abandonments)
     if owner is not None and not abandoned and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:
         try:
-            age_seconds = time.time() - path.stat().st_mtime
+            if time.time() - path.stat().st_mtime < EFFECT_MUTATION_INVALID_STALE_SECONDS:
+                return False
         except OSError:
             return False
-        if age_seconds < EFFECT_MUTATION_INVALID_STALE_SECONDS:
-            return False
-    claim_token = (
-        str(owner["token"])
-        if owner is not None
-        else _EFFECT_MUTATION_INVALID_CLAIM_TOKEN
-    )
-    claim = _claim_effect_mutation_lock(path, claim_token)
+    claim = _claim_effect_mutation_lock(path, str(owner["token"]) if owner is not None else _EFFECT_MUTATION_INVALID_CLAIM_TOKEN)
     if claim is None:
         return False
     stale_path = path.with_name(f"{path.name}.stale.{uuid4()}")
     try:
-        current = _read_effect_mutation_owner(path)
-        if owner is not None and (
-            current is None or current.get("token") != owner.get("token")
-        ):
-            return False
-        if current is not None and not abandoned and _effect_mutation_process_is_alive(
-            current.get("pid")
-        ):
-            return False
-        if current is None:
-            try:
-                if (
-                    time.time() - path.stat().st_mtime
-                    < EFFECT_MUTATION_INVALID_STALE_SECONDS
-                ):
-                    return False
-            except OSError:
+        def _retire_lock(conn: sqlite3.Connection | None) -> bool:
+            current = _read_effect_mutation_owner(path)
+            if owner is not None and (current is None or current.get("token") != owner.get("token")):
                 return False
-        if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+            if current is not None and not abandoned and _effect_mutation_process_is_alive(current.get("pid")):
+                return False
+            if current is None:
+                try:
+                    if time.time() - path.stat().st_mtime < EFFECT_MUTATION_INVALID_STALE_SECONDS:
+                        return False
+                except OSError:
+                    return False
+            if not _same_effect_file_identity(identity, _effect_file_identity(path)) or not _effect_mutation_claim_is_current(path, claim, conn):
+                return False
+            if conn is not None:
+                _bump_gen(conn, "lock")
+            path.replace(stale_path)
+            return True
+
+        if _with_effect_coordination_slot(path, _retire_lock, create_if_missing=True) is not True:
             return False
-        path.replace(stale_path)
     except FileNotFoundError:
         return False
     finally:
-        if claim is not None:
-            _release_effect_mutation_claim(claim)
+        _release_effect_mutation_claim(claim)
     stale_path.unlink(missing_ok=True)
     if abandoned and abandonment is not None:
         try:
             abandonment.unlink(missing_ok=True)
         except OSError:
             pass
-
     return True
 
-def _release_effect_mutation_lock(
-    path: Path,
-    token: str,
-    *,
-    suppress_errors: bool = False,
-) -> bool:
+def _release_effect_mutation_lock(path: Path, token: str, *, suppress_errors: bool = False) -> bool:
     claim: _EffectMutationClaim | None = None
     try:
         lock_identity = _effect_file_identity(path)
@@ -1270,25 +1392,32 @@ def _release_effect_mutation_lock(
             return False
         owner = _read_effect_mutation_owner(path)
         if owner is None or owner.get("token") != token:
-            _release_effect_mutation_claim(
-                _effect_mutation_claim_path(path, token),
-                token,
-            )
+            _release_effect_mutation_claim(_effect_mutation_claim_path(path, token), token)
             return False
         claim = _claim_effect_mutation_lock(path, token)
         if claim is None:
             return False
+        active_claim = claim
         retired_path = path.with_name(f"{path.name}.released.{uuid4()}")
         retired_cleaned = False
         try:
-            current = _read_effect_mutation_owner(path)
-            if current is None or current.get("token") != token:
-                return False
-            if not _same_effect_file_identity(lock_identity, _effect_file_identity(path)):
-                return False
-            try:
-                path.replace(retired_path)
-            except FileNotFoundError:
+            def _retire_owned(conn: sqlite3.Connection | None) -> bool:
+                current = _read_effect_mutation_owner(path)
+                if (
+                    current is None or current.get("token") != token
+                    or not _same_effect_file_identity(lock_identity, _effect_file_identity(path))
+                    or not _effect_mutation_claim_is_current(path, active_claim, conn)
+                ):
+                    return False
+                if conn is not None:
+                    _bump_gen(conn, "lock")
+                try:
+                    path.replace(retired_path)
+                except FileNotFoundError:
+                    return False
+                return True
+
+            if _with_effect_coordination_slot(path, _retire_owned, create_if_missing=False, busy_timeout_ms=100) is not True:
                 return False
             try:
                 retired_path.unlink(missing_ok=True)
@@ -1304,13 +1433,12 @@ def _release_effect_mutation_lock(
                     retired_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-    except OSError:
+    except (OSError, sqlite3.Error):
         if suppress_errors:
             return False
         raise
     finally:
         if claim is not None:
-            # Retry best-effort removal if the first attempt left our claim.
             _release_effect_mutation_claim(claim)
 
 
@@ -1380,56 +1508,58 @@ def exclusive_mutation_file_lock(
     started_at = _utc_now_iso()
     deadline = started + timeout
     retried_reclaimed_lock = False
+    contended = False
     next_stale_probe = started
+
+    def _wait_or_timeout() -> None:
+        now = time.monotonic()
+        if now >= deadline:
+            if _probe:
+                raise _MarkerBusy from None
+            raise _timeout_error(
+                path, kernel_fence=False, policy=selected_policy, timeout_seconds=timeout,
+                waited_seconds=now - started, started_at=started_at, agent_id=agent_id, operation=operation,
+            ) from None
+        with turn_cost("mutation_lock_poll"):
+            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+
     while True:
         try:
-            descriptor = os.open(
-                effect_lock_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
+            descriptor = os.open(effect_lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except PermissionError:
+            if not (contended and os.name == "nt") or time.monotonic() >= deadline:
+                raise
+            with turn_cost("mutation_lock_poll"):
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            continue
         except FileExistsError:
+            contended = True
             now = time.monotonic()
-            # Keep attempting acquisition at the regular cadence. Checking
-            # whether a marker needs recovery can use a slower cadence, with a
-            # final probe at the deadline even for a zero-wait attempt.
             if now >= min(next_stale_probe, deadline):
                 next_stale_probe = now + stale_probe_interval_seconds
-                reclaimed = _reclaim_stale_effect_mutation_lock(effect_lock_path)
-                if reclaimed and not retried_reclaimed_lock:
+                if _reclaim_stale_effect_mutation_lock(effect_lock_path) and not retried_reclaimed_lock:
                     retried_reclaimed_lock = True
                     continue
-                now = time.monotonic()
-            if now >= deadline:
-                if _probe:
-                    raise _MarkerBusy from None
-                raise _timeout_error(
-                    path,
-                    kernel_fence=False,
-                    policy=selected_policy,
-                    timeout_seconds=timeout,
-                    waited_seconds=now - started,
-                    started_at=started_at,
-                    agent_id=agent_id,
-                    operation=operation,
-                ) from None
-            with turn_cost("mutation_lock_poll"):
-                time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            _wait_or_timeout()
             continue
         identity = _effect_file_identity_from_fd(descriptor)
+        published = False
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as lock_file:
-                json.dump(
-                    {"pid": os.getpid(), "token": token},
-                    lock_file,
-                    separators=(",", ":"),
-                )
+                json.dump({"pid": os.getpid(), "token": token}, lock_file, separators=(",", ":"))
                 lock_file.flush()
                 os.fsync(lock_file.fileno())
+                published, _, _ = _may_complete_effect_publication(effect_lock_path, lock_file.fileno())
         except BaseException:
             _remove_created_effect_file(effect_lock_path, identity)
             raise
-        break
+        if not published:
+            _cleanup_withdrawn_empty_effect_file(effect_lock_path, effect_lock_path, identity)
+        elif _published_effect_mutation_lock_matches(effect_lock_path, identity, os.getpid(), token):
+            break
+        else:
+            _remove_created_effect_file(effect_lock_path, identity)
+        _wait_or_timeout()
 
     try:
         yield effect_lock_path
