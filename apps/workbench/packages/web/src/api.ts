@@ -1700,6 +1700,8 @@ export interface SessionLoopx {
   goalTitle: string;
   /** The core no longer has this Goal: the conversation is listed, bound to nothing. */
   missing?: boolean;
+  /** A partially loaded store may predate a replacement. Wait for a fresh instance check. */
+  instanceUnverified?: boolean;
   /** `core`: the core's external-session bindings; `content`: the session's own text; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   source: string;

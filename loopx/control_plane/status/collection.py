@@ -174,6 +174,18 @@ def _workspace_todo_reads(
         pending.result()
 
 
+def _attach_goal_observations(
+    payload: dict[str, Any], *, history: dict[str, Any], registry_members: list[dict[str, Any]]
+) -> None:
+    attach_goal_acceptance_observations(payload, history=history)
+    attach_goal_artifact_lifecycle_projections(payload, history=history)
+    # Workspace and scoped reads must pair titles with the same registry snapshot.
+    instances = {goal["id"]: goal.get("goal_instance_id") for goal in registry_members if goal.get("id")}
+    for row in payload["run_history"]["goals"]:
+        if row.get("registry_member") is True and row.get("id") in instances:
+            row["goal_instance_id"] = instances[row["id"]]
+
+
 def collect_status(
     *,
     registry_path: Path,
@@ -471,9 +483,8 @@ def collect_status(
         payload["goal_channel_notification_projection"] = (
             goal_channel_notification_projection
         )
-    attach_goal_acceptance_observations(payload, history=history)
-    attach_goal_artifact_lifecycle_projections(payload, history=history)
     registry_members = registry_goals(registry)
+    _attach_goal_observations(payload, history=history, registry_members=registry_members)
     sources = [
         source_fact("registry", last_read_at=registry_read_at, item_count=len(registry_members)),
         source_fact(

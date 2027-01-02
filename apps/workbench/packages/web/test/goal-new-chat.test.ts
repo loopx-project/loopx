@@ -516,6 +516,50 @@ test('a directory outage pauses the editor and preserves a successful join for r
   }
 });
 
+test('a saved Goal draft follows its instance across remounts, never the replacement', async () => {
+  const draftKey = async (instance?: string, title = goal.title) => {
+    const row = { ...goal, goalInstanceId: instance, title };
+    let ui!: ReactTestRenderer;
+    await act(async () => { ui = create(h(GoalChatCanvas, {
+      goal: row, recent, agents, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+    })); });
+    const key: string = ui.root.findByType(Composer).props.draftKey;
+    await act(async () => ui.unmount());
+    return key;
+  };
+  const first = await draftKey('first');
+  assert.notEqual(first, await draftKey('second'));
+  assert.notEqual(first, await draftKey());
+  assert.equal(first, await draftKey('first', 'Updated title'));
+});
+
+test('a replacement cannot inherit a chat draft or rename even when title and Goal ID match', async context => {
+  let dialogs!: ReturnType<typeof useGoalDialogs>;
+  function Page({ instance, title = goal.title }: { instance?: string; title?: string }) {
+    const status = { goals: [{ ...goal, goalInstanceId: instance, title }] } as LoopxStatus;
+    dialogs = useGoalDialogs({ status, failure: null, reload() {} }, 'session', null, true, true);
+    return null;
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(h(Page, { instance: 'first' })); });
+  context.after(() => act(async () => ui.unmount()));
+  const show = (instance?: string, title?: string) => act(async () => ui.update(h(Page, { instance, title })));
+  for (const rename of [false, true]) {
+    const editor = () => rename ? dialogs.renameTarget : dialogs.newChatGoal;
+    for (const [from, to] of [['first', 'second'], ['first', undefined], [undefined, 'second']]) {
+      await show(from);
+      await act(async () => rename ? dialogs.openRenameGoal!('g', goal.title) : dialogs.openNewChat('g'));
+      await show(from, 'Renamed');
+      assert.equal(editor()?.goalId, 'g');
+      await show(from);
+      await show(to);
+      assert.equal(editor(), undefined);
+      await show(from);
+      assert.equal(editor(), undefined);
+    }
+  }
+});
+
 test('a dismissed or invalid Goal editor stays closed after recovery and cannot close a later editor', async context => {
   let dialogs!: ReturnType<typeof useGoalDialogs>;
   function Page({ token = 'one', host = null, writable = true, goals = [goal] }: {

@@ -113,9 +113,9 @@ export class ManagedSessions {
     return cap.adapters;
   }
 
-  protected async sessions(goalId: string, agentId: string, sessionId?: string) {
+  protected async sessions(goalId: string, agentId: string, sessionId?: string, timeoutMs?: number) {
     const sessions = await this.request<{ schema_version: string; goal_id: string; managed_agent_id: string; goal_instance_id: string | null; sessions: ManagedSession[] }>(
-      managedDirectoryPath(goalId, agentId, sessionId), undefined, sessionId ? 5_000 : undefined);
+      managedDirectoryPath(goalId, agentId, sessionId), undefined, timeoutMs ?? (sessionId ? 5_000 : undefined));
     this.require(sessions.schema_version === 'loopx_chat_session_list_v1' && sessions.goal_id === goalId
       && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
       && Array.isArray(sessions.sessions), 'incomplete');
@@ -127,8 +127,8 @@ export class ManagedSessions {
     return this.sessions(goalId, agentId);
   }
 
-  async goalInstanceId(goalId: string, agentId: string): Promise<string | null> {
-    return (await this.sessions(goalId, agentId)).goal_instance_id;
+  async goalInstanceId(goalId: string, agentId: string, timeoutMs?: number): Promise<string | null> {
+    return (await this.sessions(goalId, agentId, undefined, timeoutMs)).goal_instance_id;
   }
 
   /** Reads whether a registered member already has an open Core managed_runtime session. */

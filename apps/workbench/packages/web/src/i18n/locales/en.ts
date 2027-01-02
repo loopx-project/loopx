@@ -2311,6 +2311,7 @@ export const en: Messages = {
   'sidebar.goalInactive': 'Goal is not active',
   'sidebar.agentsPending': 'Checking agents',
   'sidebar.agentsFailed': 'Could not load agent capabilities',
+  'sidebar.savedGoalChats': (title: string) => `Saved chats · ${title}`,
   'sidebar.newInGoal': (title: string) => `New chat in "${title}"`,
   'sidebar.newInProject': (name: string) => `New thread in ${name}`,
   'sidebar.newScratch': 'New thread outside a project',

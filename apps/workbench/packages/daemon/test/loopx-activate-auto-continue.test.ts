@@ -27,6 +27,8 @@ interface CoreState {
   activationState: string;
   goalInstanceId: string | null | undefined;
   listGoalInstanceId: string | null;
+  rowInstanceId?: string;
+  onLookup?: (sessionId: string | null) => void;
   registeredAgents: string[];
   existingSessions: boolean;
   codexMode?: string;
@@ -35,6 +37,7 @@ interface CoreState {
   oarGuardLaunch: boolean;
   failEnable: boolean;
   failFirstRead?: boolean;
+  directoryOffline?: boolean;
   oarPausedAfter: boolean;
   opens: number;
   enables: number;
@@ -129,6 +132,8 @@ before(async () => {
       const goal_id = parsed.searchParams.get('goal_id') ?? coreState.goalId;
       const managed_agent_id = parsed.searchParams.get('managed_agent_id') ?? 'codex';
       const sid = parsed.searchParams.get('session_id');
+      coreState.onLookup?.(sid);
+      if (coreState.directoryOffline) return send(503, { ok: false });
       const executor = String(coreState.lastCreateBody?.agent_id ?? (managed_agent_id === 'codex' ? 'codex' : managed_agent_id));
       const model = (coreState.lastCreateBody?.agent_model_id as string | undefined) ?? 'default-model';
       const effort = (coreState.lastCreateBody?.agent_reasoning_effort as string | undefined) ?? null;
@@ -137,7 +142,7 @@ before(async () => {
         session_id: SESSION_ID,
         goal_id,
         managed_agent_id,
-        goal_instance_id: coreState.listGoalInstanceId,
+        goal_instance_id: coreState.rowInstanceId ?? coreState.listGoalInstanceId,
         channel_id: 'agent.' + managed_agent_id,
         session_mode: 'managed_runtime',
         agent_id: executor,
@@ -425,6 +430,126 @@ test('an unconfirmed marker claims an existing Core receiver without opening a s
   assert.equal(res.sessionId, SESSION_ID);
   assert.equal(res.delivery, 'uncertain', 'the unactivated receiver is reported as uncertain');
   assert.equal(service.bindings.get('t1')?.managedLaunch?.sessionId, SESSION_ID);
+});
+
+test('a lost launch receipt cannot claim a replacement instance or block recovery of the original', async () => {
+  coreState = { ...defaultCoreState(), existingSessions: true, enabled: true };
+  const { service } = makeHarness({
+    threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }],
+  });
+  service.bindings.set('t1', workbenchBinding({ managedLaunch: {} }));
+
+  for (const instance of ['replacement', null]) {
+    coreState.listGoalInstanceId = instance;
+    const retry = await service.activateManagedLaunch('t1', {}, true);
+    assert.equal(retry.delivery, 'uncertain');
+    assert.equal(retry.sessionId, undefined);
+    assert.equal(service.info('t1')?.instanceUnverified, true);
+    assert.deepEqual(service.bindings.get('t1')?.managedLaunch, {});
+  }
+
+  coreState.listGoalInstanceId = 'inst-1';
+  const recovered = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(recovered.sessionId, SESSION_ID);
+  assert.equal(recovered.delivery, undefined);
+  assert.deepEqual(service.bindings.get('t1')?.managedLaunch, { sessionId: SESSION_ID, confirmed: true });
+  assert.equal(coreState.opens, 0);
+  assert.equal(coreState.enables, 0);
+});
+
+test('a saved launch id requires a current receiver even when delivery is uncertain', async () => {
+  for (const confirmed of [false, true]) {
+    coreState = { ...defaultCoreState(), enabled: true };
+    const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+    const retry = () => service.activateManagedLaunch('t1', {}, true);
+    const saved = (sessionId: string) => workbenchBinding({ managedAgentId: 'codex', managedLaunch: { sessionId, confirmed } });
+    const stale = saved('b'.repeat(32));
+    service.bindings.set('t1', stale);
+    const wrong = await retry();
+    assert.equal(wrong.sessionId, undefined);
+    assert.equal(wrong.delivery, 'uncertain');
+    assert.deepEqual(service.bindings.get('t1'), stale);
+
+    const valid = saved(SESSION_ID);
+    service.bindings.set('t1', valid);
+    coreState.listGoalInstanceId = 'replacement';
+    const replaced = await retry();
+    assert.equal(replaced.sessionId, undefined);
+    assert.equal(replaced.delivery, 'uncertain');
+    coreState.listGoalInstanceId = 'inst-1';
+    coreState.rowInstanceId = 'replacement';
+    assert.equal((await retry()).sessionId, undefined);
+    delete coreState.rowInstanceId;
+    coreState.directoryOffline = true;
+    const offline = await retry();
+    assert.equal(offline.sessionId, undefined);
+    assert.equal(offline.delivery, 'uncertain');
+    coreState.directoryOffline = false;
+    const restored = await retry();
+    assert.equal(restored.sessionId, SESSION_ID);
+    assert.equal(restored.delivery, confirmed ? undefined : 'uncertain');
+    assert.deepEqual(service.bindings.get('t1'), valid);
+    assert.equal(coreState.opens, 0);
+    assert.equal(coreState.enables, 0);
+  }
+});
+
+test('a saved receiver reply cannot escape a conversation rebound during retry', async () => {
+  const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+  const replacement = workbenchBinding({ goalInstanceId: 'other' });
+  service.bindings.set('t1', workbenchBinding({
+    managedAgentId: 'codex', managedLaunch: { sessionId: SESSION_ID, confirmed: true },
+  }));
+  coreState = { ...defaultCoreState(), enabled: true, onLookup: () => service.bindings.set('t1', replacement) };
+  const retry = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(retry.sessionId, undefined);
+  assert.equal(retry.delivery, 'uncertain');
+  assert.deepEqual(service.bindings.get('t1'), replacement);
+  assert.equal(coreState.opens, 0);
+  assert.equal(coreState.enables, 0);
+});
+
+test('an empty replacement directory does not authorize a new receiver for a pinned launch', async () => {
+  coreState = { ...defaultCoreState(), listGoalInstanceId: 'replacement' };
+  const { service } = makeHarness({
+    threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }],
+  });
+  service.bindings.set('t1', workbenchBinding({ managedLaunch: {} }));
+  const result = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(result.delivery, 'uncertain');
+  assert.equal(result.sessionId, undefined);
+  assert.equal(coreState.opens, 0);
+  assert.equal(coreState.enables, 0);
+  assert.deepEqual(service.bindings.get('t1')?.managedLaunch, {});
+});
+
+test('a mismatched session row cannot pin a legacy launch to the wrong instance', async () => {
+  coreState = { ...defaultCoreState(), existingSessions: true, rowInstanceId: 'other' };
+  const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+  const legacy = workbenchBinding({ goalInstanceId: null, managedLaunch: {} });
+  service.bindings.set('t1', legacy);
+  assert.equal((await service.activateManagedLaunch('t1', {}, true)).sessionId, undefined);
+  assert.deepEqual(service.bindings.get('t1'), legacy);
+  delete coreState.rowInstanceId;
+  assert.equal((await service.activateManagedLaunch('t1', {}, true)).sessionId, SESSION_ID);
+  assert.equal(service.bindings.get('t1')?.goalInstanceId, 'inst-1');
+  assert.equal(coreState.opens, 0);
+});
+
+test('a late directory or confirmation reply cannot overwrite a rebound conversation', async () => {
+  for (const duringConfirmation of [false, true]) {
+    const { service } = makeHarness({ threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }] });
+    const replacement = workbenchBinding({ goalInstanceId: 'other' });
+    service.bindings.set('t1', workbenchBinding({ managedLaunch: {} }));
+    coreState = { ...defaultCoreState(), existingSessions: duringConfirmation, enabled: true,
+      onLookup: id => { if (Boolean(id) === duringConfirmation) service.bindings.set('t1', replacement); } };
+    const result = await service.activateManagedLaunch('t1', {}, true);
+    assert.equal(result.delivery, 'uncertain');
+    assert.equal(result.sessionId, undefined);
+    assert.deepEqual(service.bindings.get('t1'), replacement);
+    assert.equal(coreState.opens, 0);
+    assert.equal(coreState.enables, 0);
+  }
 });
 
 test('activateManagedLaunch falls back when stale thread model is omitted, but rejects invalid explicit model', async () => {

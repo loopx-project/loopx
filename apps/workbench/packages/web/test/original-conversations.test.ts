@@ -1917,6 +1917,85 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
   assert.deepEqual(ui.root.findByType('ol').children, []);
 });
 
+test('an isolated link cannot hide a verified original from another Goal instance', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar, verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ...directory, sessions: [session] }));
+  type Threads = Parameters<typeof useManagedSidebar>[2];
+  const link = (instance: string | null, missing: boolean) => ({ loopx: {
+    goalId: 'goal', goalInstanceId: instance, goalMissing: missing, managedAgentId: 'writer',
+    managedLaunch: { sessionId: 'second', confirmed: true },
+  } }) as Threads[number];
+  const retired = link('retired', true);
+  const current = link('lifetime', false);
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ threads }: { threads: Threads }) {
+    state = useManagedSidebar('owner', goals, threads);
+    return null;
+  }
+  const render = (...threads: Threads) => React.createElement(List, { threads });
+  const originals = () => state.originals?.get('goal')?.map(row => row.instance) ?? [];
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(retired)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(originals(), ['lifetime']);
+  assert.equal(verifiedSidebarReceiver(retired, state.managedSessions), undefined);
+  for (const hidden of [link('lifetime', true), link(null, true)]) {
+    await act(async () => ui.update(render(hidden, retired)));
+    assert.deepEqual(originals(), []);
+    assert.equal(verifiedSidebarReceiver(hidden, state.managedSessions), undefined);
+  }
+  for (const threads of [[retired, current], [current, retired]]) {
+    await act(async () => ui.update(render(...threads)));
+    assert.deepEqual(originals(), []);
+    assert.equal(verifiedSidebarReceiver(current, state.managedSessions)?.instance, 'lifetime');
+    assert.equal(verifiedSidebarReceiver(retired, state.managedSessions), undefined);
+  }
+});
+
+for (const enabled of [false, true]) {
+  test(`a late receiver lookup preserves the latest auto-continue change to ${enabled}`, async ctx => {
+    const React = await import('react');
+    const { act, create } = await import('react-test-renderer');
+    const { useManagedSidebar, verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar');
+    const { goals } = parseLoopxStatus({ run_history: { goals: [
+      { id: 'goal', coordination: { registered_agents: ['writer'] } },
+    ] } });
+    const threads = [{ loopx: {
+      goalId: 'goal', goalInstanceId: 'lifetime', managedAgentId: 'writer',
+      managedLaunch: { sessionId: 'second', confirmed: true },
+    } }] as unknown as Parameters<typeof useManagedSidebar>[2];
+    let release!: () => void;
+    ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (!url.includes('session_id=')) return Response.json({ ...directory, sessions: [] });
+      await new Promise<void>(resolve => { release = resolve; });
+      return Response.json({ ...directory, sessions: [{ ...session, continue_goal: !enabled }] });
+    });
+    let state!: ReturnType<typeof useManagedSidebar>;
+    function List() {
+      state = useManagedSidebar('owner', goals, threads);
+      return null;
+    }
+    let ui!: ReturnType<typeof create>;
+    await act(async () => { ui = create(React.createElement(List)); });
+    ctx.after(() => act(() => ui.unmount()));
+    const receiver = () => verifiedSidebarReceiver(threads[0]!, state.managedSessions);
+    await act(async () => {
+      state.observe!({ ...target, activeTurnId: null, continueGoal: !enabled });
+      state.observe!({ ...target, activeTurnId: null, continueGoal: enabled });
+      state.observe!({ ...target, instance: 'retired', activeTurnId: 'unrelated', continueGoal: !enabled });
+    });
+    assert.equal(receiver(), undefined, 'activity alone cannot verify a receiver');
+    await act(async () => release());
+    assert.equal(receiver()?.continueGoal, enabled);
+    assert.equal(receiver()?.activeTurnId, null);
+  });
+}
+
 test('a binding moves one verified row without refetching or reviving stale activity', async ctx => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
@@ -1965,6 +2044,10 @@ test('a binding moves one verified row without refetching or reviving stale acti
   const next = goals.slice();
   await act(async () => ui.update(render(true, next)));
   await act(async () => observe({ ...target, activeTurnId: null, continueGoal: false }));
+  // A different receiver must not displace the stop while the page is in flight.
+  for (const other of [{ instance: 'retired' }, { agentId: 'editor' }, { goalId: 'another' }, { sessionId: 'first' }]) {
+    await act(async () => observe({ ...target, ...other, activeTurnId: 'unrelated', continueGoal: true }));
+  }
   await act(async () => late());
   assert.equal(boundRow()?.activeTurnId, null);
   assert.equal(boundRow()?.continueGoal, false);
@@ -2357,4 +2440,143 @@ test('cold start verifies confirmed links before status without scanning goals o
   await act(async () => ui.update(React.createElement(List, { loaded: true })));
   assert.equal(state.managedSessions?.size, 0);
   assert.equal(reads.length, 1);
+});
+
+test('verifying an attached Goal after an outage rediscovers its current managed sibling', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (++reads === 1) return new Response(null, { status: 503 });
+    return Response.json({ ...directory, sessions: [
+      { ...session, continue_goal: url.includes('managed_agent_id=writer') },
+    ] });
+  });
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ step }: { step: number }) {
+    const threads = [
+      { loopx: { goalId: 'goal', goalInstanceId: 'old', goalMissing: true, managedAgentId: 'writer',
+        managedLaunch: { sessionId: 'second', confirmed: true } } },
+      { loopx: { goalId: 'goal', goalInstanceId: 'lifetime' },
+        loopxInfo: { instanceUnverified: step === 0 }, updatedAt: String(step) },
+    ];
+    if (step === 2) threads.reverse();
+    state = useManagedSidebar('owner', goals, threads as unknown as Parameters<typeof useManagedSidebar>[2]);
+    return null;
+  }
+  const render = (step: number) => React.createElement(List, { step });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(0)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(state.originals?.size, 0);
+  assert.equal(reads, 1);
+  await act(async () => ui.update(render(1)));
+  assert.deepEqual(state.originals?.get('goal')?.map(row => [row.instance, row.continueGoal]), [['lifetime', true]]);
+  assert.equal(state.managedSessions?.size, 0);
+  await act(async () => ui.update(render(2)));
+  assert.equal(reads, 3, 'one failed index, one recovered index and its member check');
+});
+
+test('a replacement attachment never inherits a cached original while its directory loads', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  let instance = 'lifetime';
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (instance === 'next' && url.includes('managed_agent_id')) await ready;
+    return Response.json({ ...directory, goal_instance_id: instance, sessions: [
+      { ...session, goal_instance_id: instance, continue_goal: instance === 'lifetime' },
+    ] });
+  });
+  type Threads = Parameters<typeof useManagedSidebar>[2];
+  const link = (goalInstanceId: string, goalMissing = false) => ({
+    loopx: { goalId: 'goal', goalInstanceId, goalMissing },
+  }) as Threads[number];
+  const frames: [string | null, boolean | undefined][][] = [];
+  let board = goals;
+  function List({ threads }: { threads: Threads }) {
+    const { originals } = useManagedSidebar('owner', board, threads);
+    frames.push(originals?.get('goal')?.map(row => [row.instance, row.continueGoal]) ?? []);
+    return null;
+  }
+  const render = (...threads: Threads) => React.createElement(List, { threads });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(link('lifetime'))); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(frames.at(-1), [['lifetime', true]]);
+  frames.length = 0;
+  instance = 'next';
+  const pending = { ...link('lifetime'), loopxInfo: { goalId: 'goal', instanceUnverified: true } } as Threads[number];
+  await act(async () => ui.update(render(pending, link('next', true))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'an unverified link must not expose its cached siblings');
+  frames.length = 0;
+  await act(async () => ui.update(render(link('lifetime', true), link('next', true))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'a retired row cannot create a third group');
+  frames.length = 0;
+  await act(async () => ui.update(render(link('lifetime', true), link('next'))));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0), 'no old activity even on the first render');
+  await act(async () => release());
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+
+  for (const links of [[link('lifetime'), link('next')], [link('next'), link('lifetime')]]) {
+    await act(async () => ui.update(render(...links)));
+    assert.deepEqual(frames.at(-1), [], 'conflicting active instances cannot identify a group');
+  }
+  await act(async () => ui.update(render(link('next'), link('lifetime', true))));
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+
+  // No local pin remains. A directory with the same title and roster still
+  // cannot lend the previous receiver its controls while the index catches up.
+  frames.length = 0;
+  board = goals.map(goal => ({ ...goal, goalInstanceId: 'third' }));
+  await act(async () => ui.update(render()));
+  assert.ok(frames.length && frames.every(rows => rows.length === 0));
+  board = goals.map(goal => ({ ...goal, goalInstanceId: 'next' }));
+  await act(async () => ui.update(render()));
+  assert.deepEqual(frames.at(-1), [['next', undefined]]);
+});
+
+test('a versioned Goal cannot inherit an unversioned sidebar session during directory refresh', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  const replacement = goals.map(goal => ({ ...goal, goalInstanceId: 'new' }));
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  let instance: string | null = null;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (instance && url.includes('managed_agent_id')) await ready;
+    return Response.json({ ...directory, goal_instance_id: instance, sessions: [
+      { ...session, goal_instance_id: instance, session_id: instance ?? 'legacy', continue_goal: !instance },
+    ] });
+  });
+  const frames: string[][] = [];
+  function List({ board }: { board: typeof goals }) {
+    const { originals } = useManagedSidebar('owner', board, []);
+    frames.push(originals?.get('goal')?.map(row => row.sessionId) ?? []);
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List, { board: goals })); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(frames.at(-1), ['legacy']);
+  frames.length = 0;
+  instance = 'new';
+  await act(async () => ui.update(React.createElement(List, { board: replacement })));
+  assert.ok(frames.length);
+  for (const rows of frames) assert.deepEqual(rows, []);
+  await act(async () => release());
+  assert.deepEqual(frames.at(-1), ['new']);
 });

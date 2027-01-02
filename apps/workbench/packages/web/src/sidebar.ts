@@ -3,7 +3,7 @@ import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
 import { goalDisplayTitle } from './loopx/goal-summary';
-import { goalOf, hasLinkedReceiver } from './loopx/launch';
+import { goalOf, hasLinkedReceiver, isIsolatedGoalLink } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
@@ -231,6 +231,22 @@ export interface SidebarSessionRuntimeInput {
   isRunning?: boolean;
 }
 
+export function sidebarGoalLink(thread: Thread) {
+  const binding = thread.external ? null : goalOf(thread);
+  const info = thread.external ? (thread.external.loopx ?? null) : (thread.loopxInfo ?? null);
+  const goalMissing = Boolean(binding?.goalMissing || info?.missing);
+  // A live summary can describe a replacement with the same id as a missing binding.
+  const goalTitle = binding?.goalTitle?.trim() || (!goalMissing || info?.missing ? info?.goalTitle?.trim() : undefined);
+  const isolated = isIsolatedGoalLink({ loopx: binding, loopxInfo: info });
+  return { binding, info, goalMissing, isolated, goalTitle, goalId: binding?.goalId || info?.goalId };
+}
+
+function goalNeedsAttention(thread: Thread, needsYouGoals?: ReadonlySet<string>): boolean {
+  if (!needsYouGoals?.size || thread.external) return false;
+  const { goalId, isolated } = sidebarGoalLink(thread);
+  return Boolean(!isolated && goalId && needsYouGoals.has(goalId));
+}
+
 /**
  * Classifies a sidebar thread row strictly from its authoritative LoopX binding (`thread.loopx`,
  * `thread.loopxInfo`, `thread.external?.loopx`) and verified runtime state. Never infers mode from
@@ -240,15 +256,13 @@ export function classifySidebarSession(
   thread: Thread,
   runtime: SidebarSessionRuntimeInput = {},
 ): SidebarSessionClassification {
-  const binding = thread.external ? null : goalOf(thread);
-  const info = thread.external ? (thread.external.loopx ?? null) : (thread.loopxInfo ?? null);
+  const { binding, info, goalMissing, isolated } = sidebarGoalLink(thread);
   const handoff = binding?.handoff;
   const launch = binding?.managedLaunch;
-  const goalMissing = Boolean(binding?.goalMissing || info?.missing);
   const linked = hasLinkedReceiver(binding);
   const handoffIncomplete = Boolean(handoff && !linked);
   const launchUnconfirmed = Boolean(launch && (!launch.confirmed || !linked));
-  const managed = !goalMissing && linked && Boolean(handoff || launch?.confirmed);
+  const managed = !isolated && linked && Boolean(handoff || launch?.confirmed);
   const receiver = managed && runtime.receiver?.goalId === binding?.goalId ? runtime.receiver : null;
   const hasGoalBinding = Boolean(binding || info);
 
@@ -259,6 +273,8 @@ export function classifySidebarSession(
     bindingStatus = 'ordinary';
   } else if (goalMissing) {
     bindingStatus = 'goal_missing';
+  } else if (info?.instanceUnverified) {
+    bindingStatus = 'attached_unverified';
   } else if (managed) {
     bindingStatus = receiver ? 'managed_bound' : 'managed_receiver_unverified';
   } else if (handoffIncomplete) {
@@ -335,6 +351,7 @@ export interface LoopGoalGroup {
   title: string;
   editableTitle: string;
   available: boolean;
+  isolated: boolean;
   hasOriginals: boolean;
   items: HostedLoop[];
 }
@@ -343,21 +360,23 @@ export interface LoopGoalGroup {
 export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlyMap<string, string> = new Map()): LoopGoalGroup[] {
   const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
   const groups = new Map<string, LoopGoalGroup>();
+  const currentKey = (hostId: string | null, goalId: string) => JSON.stringify(['goal', hostId, goalId, false]);
   for (const item of items) {
     const { thread, hostId } = item;
-    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
-    const binding = thread.external ? null : goalOf(thread);
-    const goalId = binding?.goalId || info?.goalId;
+    const { binding, goalId, goalTitle, isolated } = sidebarGoalLink(thread);
     if (!goalId) continue;
-    const missing = Boolean(info?.missing);
-    const key = JSON.stringify(['goal', hostId, goalId, missing]);
-    const name = !missing && directory.get(goalId);
+    // Several retired instances can share an ID. Without an instance, only the thread is known.
+    const instance = binding?.goalInstanceId;
+    const key = isolated
+      ? JSON.stringify(['goal', hostId, goalId, true, instance || null, instance ? null : thread.id])
+      : currentKey(hostId, goalId);
+    const name = !isolated && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
-      const hasOriginals = !hostId && !missing && managedGoals.has(goalId);
-      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
+      const hasOriginals = !hostId && !isolated && managedGoals.has(goalId);
+      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || goalTitle || goalId);
       group = {
-        key, goalId, hostId, hasOriginals, available: Boolean(name),
+        key, goalId, hostId, isolated, hasOriginals, available: Boolean(name),
         title: editableTitle, editableTitle, items: [],
       };
       groups.set(key, group);
@@ -365,14 +384,20 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     group.items.push(item);
   }
   for (const [goalId, label] of managedGoals) {
-    const key = JSON.stringify(['goal', null, goalId, false]);
+    const key = currentKey(null, goalId);
     if (groups.has(key)) continue;
     const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
     groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
-      hasOriginals: true, title, editableTitle: title, items: [] });
+      isolated: false, hasOriginals: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
-  for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups.values()) {
+    // A reused ID cannot distinguish saved chats from the current Goal. Keep the cue before any truncation.
+    if (group.isolated && groups.get(currentKey(group.hostId, group.goalId))?.editableTitle === group.title) {
+      group.title = t('sidebar.savedGoalChats', group.title);
+    }
+    counts.set(group.title, (counts.get(group.title) ?? 0) + 1);
+  }
   for (const group of groups.values()) {
     if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
   }
@@ -529,12 +554,11 @@ export function buildWorkspaceChips(
     const { cwd, real } = projectDir(thread);
     if (!cwd) continue;
     const key = fold(real || cwd);
-    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
     const childList = opts.members?.get(thread.id) ?? [];
     const forkList = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
     const waiting = Boolean(
       thread.waiting ||
-      (goalId && opts.needsYouGoals?.has(goalId)) ||
+      goalNeedsAttention(thread, opts.needsYouGoals) ||
       childList.some((c) => !c.doneAt && c.waiting) ||
       forkList.some((f) => f.waiting),
     );
@@ -680,7 +704,6 @@ export function partitionSidebarStatusGroups(
       rest.push(thread);
       continue;
     }
-    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
     const dispatched = opts.dispatchedChildren?.get(thread.id) ?? [];
     const team = (opts.members?.get(thread.id) ?? []).filter((c) => !c.doneAt);
     const activeForks = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
@@ -696,7 +719,7 @@ export function partitionSidebarStatusGroups(
       else rest.push(thread);
       continue;
     }
-    const goalWaiting = Boolean(goalId && opts.needsYouGoals?.has(goalId));
+    const goalWaiting = goalNeedsAttention(thread, opts.needsYouGoals);
     const unreadError = thread.status === 'error' && thread.unread && thread.id !== opts.selectedId;
 
     if (thread.waiting || childWaiting || goalWaiting || unreadError) {

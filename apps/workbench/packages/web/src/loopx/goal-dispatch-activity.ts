@@ -7,7 +7,7 @@ import type { LoopxGoalDetail } from './goal-detail';
 import type { GoalTaskSession, Task } from './tasks';
 import type { ManagerDelegation } from './manager';
 import { redactRawPathsInText } from './scope-paths';
-import { hasLinkedReceiver } from './launch';
+import { hasLinkedReceiver, isIsolatedGoalLink } from './launch';
 import type { HostTurnThread, LoopxGoal } from './status';
 
 export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'core_task' | 'host_subagent';
@@ -115,7 +115,7 @@ function activity(state: DispatchedAgentState) {
 
 function threadMatches(thread: Thread, goalId: string) {
   const bound = thread.loopx?.goalId ?? thread.loopxInfo?.goalId;
-  return !thread.external && !thread.archivedAt && !thread.loopxInfo?.missing && (!bound || bound === goalId);
+  return !thread.external && !thread.archivedAt && !isIsolatedGoalLink(thread) && (!bound || bound === goalId);
 }
 
 /** Core bindings name a host. Legacy Workbench launch/join sources do not. */

@@ -375,16 +375,24 @@ function group(todos: any): TodoGroup {
   return { total, open, items, complete: items.length === total };
 }
 
+// Only an explicit registry tombstone can retire a live thread on a direct read.
+export class GoalUnregistered extends Error {
+  constructor() { super('goal_not_found'); }
+}
+
 /** A registered Goal can lack attention details, notably while it is stopped. */
 export class GoalStatusUnavailable extends Error {
   constructor(readonly goalTitle?: string, readonly stopped = false) { super('goal_status_unavailable'); }
 }
 
 /** Projects the `loopx status --goal-id` payload. A missing or foreign goal is an error, not a guess. */
-export function projectGoalState(payload: any, goalId: string): GoalState {
+export function projectGoalState(payload: any, goalId: string, instance?: string | null): GoalState {
   if (payload?.goal_filter !== goalId || !Array.isArray(payload?.attention_queue?.items)) throw new Error('invalid_status_scope');
   const goal = Array.isArray(payload.run_history?.goals) ? payload.run_history.goals.find((g: any) => g?.id === goalId) : undefined;
-  if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new Error('goal_not_found');
+  if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new GoalUnregistered();
+  // A directory read can see the original Goal again after a replacement.
+  // Only the status snapshot itself can identify its title and next action.
+  if (instance && goal?.goal_instance_id !== instance) throw new GoalStatusUnavailable();
   const row = payload.attention_queue.items.find((i: any) => i?.goal_id === goalId && i?.status !== 'status_collection_failed');
   if (!row) {
     if (goal?.registry_member === true) {
@@ -411,13 +419,13 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   };
 }
 
-export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 20000): Promise<GoalState> {
+export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 20000, instance?: string | null): Promise<GoalState> {
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'status', '--goal-id', goalId, '--limit', '1'];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
       // status may exit nonzero for unrelated contract warnings; only a valid scoped payload counts.
-      try { resolve(projectGoalState(JSON.parse(stdout), goalId)); }
+      try { resolve(projectGoalState(JSON.parse(stdout), goalId, instance)); }
       catch (parse) { reject(err && !stdout ? new Error(`loopx_unavailable: ${err.message}`) : parse); }
     });
   });
@@ -427,38 +435,58 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
 export class GoalStateCache {
   private readonly entries = new Map<string, {
     at: number;
+    instance: string | null;
     value?: GoalState;
     pending?: Promise<GoalState>;
     refresh?: Promise<GoalState>;
     title?: string;
   }>();
-  constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
+  constructor(private readonly read: (goalId: string, instance: string | null) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
 
-  syncTitle(goalId: string, title: string): void {
+  // A status read is keyed by the requested instance, before the directory confirms it.
+  discardValue(goalId: string, instance: string): void {
     const entry = this.entries.get(goalId);
+    if (entry?.instance === instance) entry.value = undefined;
+  }
+
+  syncTitle(goalId: string, title: string, instance?: string): void {
+    const entry = this.entries.get(goalId);
+    // An ID-only receipt cannot name a pinned instance. Re-read on demand if the title changed.
+    if (entry?.instance && entry.instance !== instance) {
+      if (!instance && entry.value?.title !== title) entry.value = undefined;
+      return;
+    }
     if (entry?.value) entry.value = { ...entry.value, title };
     // A CLI read already in flight must not reinstall the pre-rename title.
     if (entry?.pending) entry.title = title;
   }
 
-  get(goalId: string, fresh = false): Promise<GoalState> {
+  get(goalId: string, fresh = false, instance: string | null = null): Promise<GoalState> {
     const entry = this.entries.get(goalId);
+    // Serialize reads for the same ID, but never share a result across binding instances.
+    if (entry?.pending && entry.instance !== instance) {
+      const next = () => this.get(goalId, fresh, instance);
+      return entry.pending.then(next, next);
+    }
     if (entry?.pending) {
       if (!fresh) return entry.refresh ?? entry.pending;
       // A read started before a Stop cannot authorize a later join. Share one
       // follow-up even if the old read fails or another caller starts it first.
-      const refresh = () => this.entries.get(goalId)?.pending ?? this.get(goalId, true);
+      const refresh = () => {
+        const active = this.entries.get(goalId);
+        return active?.instance === instance && active.pending ? active.pending : this.get(goalId, true, instance);
+      };
       return entry.refresh ??= entry.pending.then(refresh, refresh);
     }
-    if (!fresh && entry?.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
-    const pending = this.read(goalId).then((result) => {
+    if (!fresh && entry?.instance === instance && entry.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
+    const pending = this.read(goalId, instance).then((result) => {
       const title = this.entries.get(goalId)?.title;
       const value = title ? { ...result, title } : result;
-      this.entries.set(goalId, { at: this.now(), value });
+      this.entries.set(goalId, { at: this.now(), value, instance });
       return value;
     },
       (err) => { this.entries.delete(goalId); throw err; });
-    this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.value, pending });
+    this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.instance === instance ? entry.value : undefined, pending, instance });
     return pending;
   }
 }

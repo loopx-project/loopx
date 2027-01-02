@@ -1,3 +1,4 @@
+import { isIsolatedGoalLink } from './launch';
 import type { Thread } from '../api';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
@@ -62,7 +63,7 @@ export async function applyGoalCadence(token: string | undefined, plan: CadenceP
 
 /** Only the daemon's existing binding, in the explicitly selected machine's list. */
 export function isWritableCadenceThread(thread: Thread | undefined, goalId: string): thread is Thread {
-  return !!thread && !thread.archivedAt && !thread.loopxInfo?.missing
+  return !!thread && !thread.archivedAt && !isIsolatedGoalLink(thread)
     && thread.loopx?.goalId === goalId
     && (thread.loopx.permission === 'workspace_auto' || thread.loopx.permission === 'full_access');
 }

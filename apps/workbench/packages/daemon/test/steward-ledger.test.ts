@@ -922,7 +922,8 @@ async function pairedLedger(t: TestContext, core: ReturnType<typeof createServer
 
 test('a global status response commits all changed titles before the first announcement', async t => {
   const goals = [
-    { id: 'g', display_name: 'First' }, { goal_id: 'other', title: 'Second' },
+    { id: 'g', display_name: 'First', goal_instance_id: 'instance-g' }, { goal_id: 'other', title: 'Second', goal_instance_id: 'instance-other' },
+    { id: 'reused', title: 'Replacement', goal_instance_id: 'different' }, { id: 'unverified', title: 'Unknown' },
     { id: 'excluded', title: 'Ignore', registry_member: false }, { id: 'blank', title: ' ' },
     { id: 'stable', title: 'Original' },
   ];
@@ -930,7 +931,7 @@ test('a global status response commits all changed titles before the first annou
   const core = createServer((_req, res) => res.end(body));
   const { base, headers, loopx, manager, dir } = await pairedLedger(t, core);
   const file = join(dir, 'loopx-threads.json');
-  const initial = Object.fromEntries(['g', 'other', 'g', 'excluded', 'blank', 'stable'].map((goalId, i) => {
+  const initial = Object.fromEntries(['g', 'other', 'g', 'excluded', 'blank', 'stable', 'reused', 'unverified'].map((goalId, i) => {
     const binding = { goalId, goalTitle: 'Original', goalInstanceId: 'instance-' + goalId, workspace: dir,
       managedAgentId: null, goalAgentId: 'codex', permission: 'read_only' as const };
     loopx.bindings.set(String(i), binding);

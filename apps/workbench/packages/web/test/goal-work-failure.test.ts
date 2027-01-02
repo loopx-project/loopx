@@ -93,6 +93,30 @@ test('a failed Goal list stays an error until Retry reads a successful list', as
   }
 });
 
+test('an instance-only change reaches the sidebar before activity enrichment returns', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = holdRequests(context);
+  const core = (instance: string) => ({ run_history: { goals: [
+    { id: 'docs', title: 'Docs', goal_instance_id: instance, activation_state: 'active' },
+  ] } });
+  function Page() {
+    const goal = useLoopxStatus('test-token').status?.goals[0];
+    return createElement('span', null, goal?.goalInstanceId);
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(Page)); });
+  context.after(() => act(async () => ui.unmount()));
+  await act(async () => pending[0].send(core('first')));
+  await act(async () => pending[1].send({ goals: [] }));
+  assert.deepEqual(ui.root.findByType('span').children, ['first']);
+  await act(async () => context.mock.timers.tick(15000));
+  await act(async () => pending[2].send(core('second')));
+  assert.match(pending[3].path, /goal-surfaces/);
+  assert.deepEqual(ui.root.findByType('span').children, ['second']);
+  await act(async () => pending[3].send({ goals: [] }));
+  assert.deepEqual(ui.root.findByType('span').children, ['second']);
+});
+
 test('polls and retries apply Core changes while optional activity is still pending', async context => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = holdRequests(context);

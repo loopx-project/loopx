@@ -12,6 +12,7 @@ import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalPr
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import type { Thread } from '../api';
 import { t } from '../i18n';
+import { sidebarGoalLink } from '../sidebar';
 import { Dialog } from './Dialog';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconCrab, IconPanelRight } from './icons';
@@ -25,8 +26,8 @@ import { IconCrab, IconPanelRight } from './icons';
 export function LoopxGoalGroup({
   token,
   thread,
-  goal,
-  attention,
+  goal: currentGoal,
+  attention: currentAttention,
   onChanged,
   detailOpen = false,
   onOpenDetail,
@@ -51,8 +52,11 @@ export function LoopxGoalGroup({
   onActivateUncertain?: (message: string) => void;
 }) {
   const info = thread.loopxInfo;
+  const { goalMissing, isolated, goalTitle } = sidebarGoalLink(thread);
+  const goal = isolated ? undefined : currentGoal;
+  const attention = isolated ? undefined : currentAttention;
   const binding = goalOf(thread);
-  const bound = Boolean(binding);
+  const bound = Boolean(binding) && !isolated;
   const [read, setRead] = useState<GoalBarRead | null>(null);
   const [revision, setRevision] = useState(0);
   const [activating, setActivating] = useState(false);
@@ -61,20 +65,21 @@ export function LoopxGoalGroup({
   const [activateNotice, setActivateNotice] = useState<string | null>(null);
   const activatingRef = useRef(false);
   const activeThreadRef = useRef<string | null>(thread.id);
-  activeThreadRef.current = thread.id;
-  // Reset per-thread activation state on thread switch and clear active ref on unmount.
+
+  // The same conversation can lose its verified link while a confirmation is open.
   useEffect(() => {
+    activeThreadRef.current = isolated ? null : thread.id;
     activatingRef.current = false;
     setActivating(false);
     setConfirmReviewed(null);
     setActivateError(null);
     setActivateNotice(null);
     return () => { activeThreadRef.current = null; };
-  }, [thread.id]);
+  }, [thread.id, isolated]);
   // A scoped effect rejects late reads from a previous conversation or lifecycle refresh.
   useEffect(() => {
     setRead(null);
-    if (!info || info.missing || !bound) return;
+    if (!info?.goalId || !bound) return;
     let active = true;
     const load = () => {
       void fetchGoalBar(token, thread.id, revision > 0).then(
@@ -85,35 +90,37 @@ export function LoopxGoalGroup({
     load();
     const timer = setInterval(load, 20000);
     return () => { active = false; clearInterval(timer); };
-  }, [thread.id, token, info?.goalId, info?.missing, bound, revision]);
+  }, [thread.id, token, info?.goalId, bound, revision]);
   const wasRunning = useRef({ id: thread.id, running: thread.status === 'running' });
   useEffect(() => {
-    if (wasRunning.current.id === thread.id && wasRunning.current.running && thread.status !== 'running' && bound && !info?.missing) {
+    if (wasRunning.current.id === thread.id && wasRunning.current.running && thread.status !== 'running' && bound) {
       setRevision((value) => value + 1);
     }
     wasRunning.current = { id: thread.id, running: thread.status === 'running' };
-  }, [thread.id, thread.status, bound, info?.missing]);
+  }, [thread.id, thread.status, bound]);
   if (!info?.goalId) return null;
 
-  const state = read?.state ?? null;
-  const title = goal?.title ?? (state && state.title !== info.goalId ? state.title : info.goalTitle);
+  const state = isolated ? null : read?.state ?? null;
+  const title = isolated
+    ? goalTitle ?? info.goalId
+    : goal?.title ?? (state && state.title !== info.goalId ? state.title : info.goalTitle);
   const statusBadge = goalStatusInfo({
-    missing: info.missing,
+    missing: goalMissing,
     goal,
     state,
     attention,
-    freshness: read?.freshness ?? null,
+    freshness: isolated ? 'unavailable' : read?.freshness ?? null,
   });
   const hint = selectGoalSummary(title, [goal?.latestOutcome, state?.summary, attention?.topTodo?.text, attention?.nextAction]);
   const progress = goalTodoProgress(state, attention);
   const changed = () => { setRevision((value) => value + 1); onChanged(); };
-  const upgrade = info.missing
+  const upgrade = isolated
     ? null
     : coreAutoContinueUpgrade(binding, thread.agent, goal?.activationState, goalCaps, ownerView);
   const activateBusy = thread.status === 'running' || activating;
 
   const runActivate = async (unrestrictedExecutor?: string) => {
-    if (activatingRef.current) return;
+    if (isolated || activatingRef.current) return;
     const targetThreadId = thread.id;
     activatingRef.current = true;
     setActivating(true);
@@ -167,8 +174,8 @@ export function LoopxGoalGroup({
             </span>
           )}
         </div>
-        <strong className={`loopx-group-name${info.missing ? ' gone' : ''}`} title={title}>{title && goalDisplayTitle(title)}</strong>
-        {!info.missing && (
+        <strong className={`loopx-group-name${goalMissing ? ' gone' : ''}`} title={title}>{title && goalDisplayTitle(title)}</strong>
+        {!isolated && (
           <div className="loopx-group-body">
             {hint && <div className="loopx-card-hint" title={hint}>{hint}</div>}
             {hasMeaningfulGoalProgress(progress) && (
@@ -227,7 +234,7 @@ export function LoopxGoalGroup({
           </div>
         )}
       </div>
-      {confirmReviewed && (
+      {!isolated && confirmReviewed && (
         <Dialog
           title={t('loopx.goal.activateAutoContinue')}
           confirmLabel={activating ? t('loopx.goal.activatingAutoContinue') : t('loopx.goal.activateAutoContinue')}

@@ -16,6 +16,7 @@ import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 import { mapCodexItemEnd, mapCodexItemStart } from '../src/adapters/codex.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
+import { ManagedSessions } from '../src/adapters/loopx/managed-sessions.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
@@ -3082,7 +3083,7 @@ test('auto_short reopens a clipped diagnostic through the real pinned provider o
   } finally { await h.close(); }
 });
 
-test('the adapter receives the same frozen boundary for both fork anchor and auto_short evidence', async () => {
+test('the adapter receives the same frozen boundary for both fork anchor and auto_short evidence', async ctx => {
   const h = await makeControllerHarness();
   try {
     const { store, manager, loopx } = h;
@@ -3095,6 +3096,18 @@ test('the adapter receives the same frozen boundary for both fork anchor and aut
     loopx.bindings.set(child, { ...loopx.binding('origin')! });
     const todos = { items: [], total: 0, open: 0, complete: true };
     Object.assign(loopx.states, { get: async () => ({ title: 'Example', status: 'active', agentTodos: todos, userTodos: todos }) });
+    // Status alone cannot establish the lifetime of a restored binding.
+    let instance: string | null = null;
+    ctx.mock.method(ManagedSessions.prototype, 'goalInstanceId', async (goal: string, member: string) =>
+      goal === 'goal' && member === 'codex' ? instance : null);
+    const pending = await loopx.context(child, 'Check the build');
+    assert.doesNotMatch(pending, /trusted:turn|known result/);
+    assert.equal(loopx.info(child)?.instanceUnverified, true);
+    instance = 'life';
+    // A new binding must wait for its own read even if the lifetime is unchanged.
+    const inFlight = loopx.context(child, 'Check the build');
+    loopx.bindings.set(child, { ...loopx.binding(child)!, goalTitle: 'Renamed' });
+    assert.doesNotMatch(await inFlight, /trusted:turn/);
     let delivered = '';
     h.adapters.get('pi')!.start = async () => ({
       agentSessionId: 'example', async cancel() {}, async close() {},

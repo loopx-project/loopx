@@ -7,7 +7,7 @@ import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { ThreadManager, ThreadView } from '../../threads.js';
-import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, managedReceiver, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
+import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, managedReceiver, permissionAvailable, type GoalAdapter, type GoalTitle, type LoopxBinding, type LoopxPermission } from './binding.js';
 import type { ChildTaskReport } from '../../events.js';
 import { AttachmentStore, imagePathNote } from '../../attachments.js';
 import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
@@ -21,7 +21,7 @@ import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
 import { isValidManagedSubagentId, ManagedSessionSubagents } from './managed-subagents.js';
 import { attachedHandoff, coreUrl, localCore } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, GoalUnregistered, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -231,10 +231,16 @@ export class LoopxService implements LoopxHooks {
   }>();
   private readonly runningControllerLaunches = new Set<string>();
 
+  // Even an intact binding can outlive the registered instance while the hub is offline.
+  private readonly pendingInstances = new Set<string>();
+
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
+    for (const [id, binding] of this.bindings.entries()) {
+      if (binding.goalInstanceId && !binding.goalMissing) this.pendingInstances.add(id);
+    }
     const cli = this.cli = deps.cli ?? cliFromEnv();
-    this.states = new GoalStateCache((goalId) => readGoalState(goalId, cli));
+    this.states = new GoalStateCache((goalId, instance) => readGoalState(goalId, cli, undefined, instance));
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
     // Staging ids are client supplied. They must never resolve to a conversation's files.
@@ -264,19 +270,19 @@ export class LoopxService implements LoopxHooks {
     const renamed = new Set<string>();
     this.pendingTitleReads.add(renamed);
     res.once('close', () => this.pendingTitleReads.delete(renamed));
-    return (titles: Map<string, string>) => {
+    return (titles: Map<string, GoalTitle>) => {
       for (const id of renamed) titles.delete(id);
       if (titles.size) this.syncGoalTitles(titles);
     };
   }
 
-  syncGoalTitle(goalId: string, title: string): void {
+  syncGoalTitle(goalId: string, title: string, verifiedInstance?: string): void {
     for (const pending of this.pendingTitleReads) pending.add(goalId);
-    this.syncGoalTitles(new Map([[goalId, title]]));
+    this.syncGoalTitles(new Map([[goalId, { title, instance: verifiedInstance }]]));
   }
 
-  private syncGoalTitles(titles: ReadonlyMap<string, string>): void {
-    for (const [goalId, title] of titles) this.states.syncTitle(goalId, title);
+  private syncGoalTitles(titles: ReadonlyMap<string, GoalTitle>): void {
+    for (const [goalId, { title, instance }] of titles) this.states.syncTitle(goalId, title, instance);
     for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
   }
 
@@ -303,6 +309,7 @@ export class LoopxService implements LoopxHooks {
     if (!b) return scanned ?? null;
     return {
       goalId: b.goalId, goalTitle: b.goalTitle || b.goalId, ...(b.goalMissing ? { missing: true } : {}),
+      ...(!b.goalMissing && b.goalInstanceId && this.pendingInstances.has(threadId) ? { instanceUnverified: true } : {}),
       basis: b.basis ?? 'workbench', source: b.source ?? (b.proposalId ? 'launch' : 'join'),
     };
   }
@@ -361,14 +368,57 @@ export class LoopxService implements LoopxHooks {
         return this.bindingsRead;
       },
       managedUpstreamIds: () => this.managedUpstream,
-      goal: async (goalId) => {
-        try { return { title: (await this.states.get(goalId)).title }; }
-        catch (err) {
-          if (err instanceof GoalStatusUnavailable) return err.goalTitle ? { title: err.goalTitle } : null;
-          return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
-        }
-      },
+      goal: goalId => this.lookupGoal(goalId),
     };
+  }
+
+  // Losing directory access invalidates earlier proof without retiring the binding.
+  private suspendInstance(threadId: string, binding: LoopxBinding) {
+    if (this.bindings.get(threadId) !== binding || this.pendingInstances.has(threadId)) return;
+    this.pendingInstances.add(threadId);
+    this.manager?.announceLoopx(threadId);
+  }
+
+  private instanceKey(binding: LoopxBinding) {
+    return JSON.stringify([binding.goalId, binding.managedAgentId ?? binding.goalAgentId]);
+  }
+
+  // A Goal can be replaced between two successful scans. A failed directory
+  // read proves neither replacement of a live binding nor recovery of a missing one.
+  private async sameInstance(binding: LoopxBinding, scan?: Map<string, string | null>) {
+    if (!binding.goalInstanceId) return;
+    const { goalId, goalInstanceId } = binding;
+    const member = binding.managedAgentId ?? binding.goalAgentId;
+    const key = this.instanceKey(binding);
+    let instance = scan?.get(key);
+    if (instance === undefined) {
+      instance = await this.sessions.goalInstanceId(goalId, member, 2_000).catch(() => null);
+      scan?.set(key, instance);
+    }
+    if (instance === goalInstanceId) return true;
+    // A sibling must not reuse status from an unconfirmed or different instance.
+    this.states.discardValue(goalId, goalInstanceId);
+    return instance ? false : undefined;
+  }
+
+  private async lookupGoal(goalId: string, binding?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
+    const missing = binding?.goalMissing ? binding : undefined;
+    // A cached status may belong to a temporary same-ID replacement. Only refresh
+    // for a matching recovery, and check that the instance survived the CLI read.
+    if (missing?.goalInstanceId && !await this.sameInstance(missing)) return null;
+    let title: string;
+    try { title = (await this.states.get(goalId, Boolean(missing?.goalInstanceId), binding?.goalInstanceId)).title; }
+    catch (err) {
+      if (!(err instanceof GoalStatusUnavailable)) {
+        return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
+      }
+      if (!err.goalTitle) return null;
+      title = err.goalTitle;
+      // Older unversioned scans misclassified registered, stopped Goals as deleted.
+      if (err.stopped && !missing?.goalInstanceId && !missing?.managedAgentId) return { title };
+    }
+    if (missing && !await this.sameInstance(missing)) return null;
+    return { title };
   }
 
   private syncing: Promise<void> | null = null;
@@ -398,17 +448,46 @@ export class LoopxService implements LoopxHooks {
     for (const session of sessions) {
       if (session.loopx || !isSessionLoopxCleared(session) || this.bindings.get(session.sessionId)) continue;
       const thread = manager.threadOfSession(session.agent, session.sessionId);
-      if (thread && this.bindings.get(thread.id)?.basis === 'content') {
+      if (thread && !this.bindings.degraded && this.bindings.get(thread.id)?.basis === 'content') {
         this.bindings.delete(thread.id);
         manager.announceLoopx(thread.id);
       }
     }
+    const instances = new Map<string, string | null>();
+    // Failed status reads leave no cache entry. Avoid spawning the same CLI once
+    // per sibling, but retry on the next scan and always recheck missing bindings.
+    const unavailable = new Set<string>();
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
-      const found = await this.lookup().goal(binding.goalId);
+      // Once this scan has identified a replacement, skip its status for other old threads.
+      const pinned = !binding.goalMissing && binding.goalInstanceId;
+      const known = pinned ? instances.get(this.instanceKey(binding)) : undefined;
+      if (known !== undefined && !known) {
+        this.suspendInstance(threadId, binding);
+        continue;
+      }
+      const key = pinned ? JSON.stringify([binding.goalId, pinned]) : undefined;
+      let found = known && known !== pinned ? 'missing' as const
+        : key && unavailable.has(key) ? null : await this.lookupGoal(binding.goalId, binding);
+      if (key && found !== 'missing') {
+        if (!found) unavailable.add(key);
+        const matches = await this.sameInstance(binding, instances);
+        if (matches === undefined) {
+          this.suspendInstance(threadId, binding);
+          continue;
+        }
+        if (!matches) found = 'missing';
+        else if (found === null) {
+          // An older CLI cannot prove status ownership. The directory can still
+          // confirm a live receiver without changing its saved title.
+          if (this.bindings.get(threadId) === binding && this.pendingInstances.delete(threadId)) manager.announceLoopx(threadId);
+          continue;
+        }
+      }
       if (found === null || this.bindings.get(threadId) !== binding) continue;
-      const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
-      if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
+      const title = found === 'missing' ? null : found.title;
+      const resolved = this.pendingInstances.delete(threadId);
+      if (this.bindings.observeGoal(threadId, title) || resolved) manager.announceLoopx(threadId);
     }
     const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
@@ -416,6 +495,8 @@ export class LoopxService implements LoopxHooks {
       if (!info || info.missing || info.source === 'workbench' || reserved(session.sessionId)) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
+        // Never import new Goal sessions as unbound threads while the binding store cannot be persisted.
+        if (this.bindings.degraded) continue;
         // An incomplete Core scan cannot establish that this upstream is free to import.
         if (!this.managedUpstreamComplete) continue;
         // A conversation that is still being written to by its host is left until it has been quiet a while.
@@ -444,6 +525,7 @@ export class LoopxService implements LoopxHooks {
       try { if (root) registered = realpathSync(root); } catch { /* no verified project */ }
       if (registered && !isWithinWorkdirs(registered, this.deps.dirs.all())) registered = undefined;
       const workspace = registered ?? thread.cwd;
+      if (this.bindings.degraded) continue;
       const defaults = this.bindings.joinDefaults(info.goalId);
       const earlier = defaults?.workspace === registered ? defaults : undefined;
       // A fallback directory is enough to show history, never to inherit write access.
@@ -509,9 +591,45 @@ export class LoopxService implements LoopxHooks {
     }
   }
 
+  private async boundState(threadId: string, binding: LoopxBinding, refresh = false) {
+    let state: GoalState | null = null;
+    let error: string | undefined;
+    let unregistered = false;
+    if (!binding.goalMissing) {
+      try { state = await this.states.get(binding.goalId, refresh, binding.goalInstanceId); }
+      catch (err) {
+        // Background context reads must not retire a worker's binding.
+        unregistered = refresh && !!binding.goalInstanceId && err instanceof GoalUnregistered;
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const matches = !binding.goalMissing ? await this.sameInstance(binding) : undefined;
+    // A later directory read can already confirm recovery of the original instance.
+    if (matches === false || (unregistered && matches !== true)) {
+      if (this.bindings.get(threadId) === binding && this.bindings.observeGoal(threadId, null)) {
+        this.manager?.announceLoopx(threadId);
+      }
+      return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
+    }
+    // A scan can retire or replace the binding while the shared status read is pending.
+    const current = this.bindings.get(threadId);
+    if (binding.goalMissing || !current || current.goalMissing || current.goalId !== binding.goalId
+        || current.goalInstanceId !== binding.goalInstanceId) {
+      return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
+    }
+    if (binding.goalInstanceId && matches === undefined) {
+      this.suspendInstance(threadId, binding);
+      return { binding: current, state: null, error: error ?? 'goal_status_unavailable' };
+    }
+    if (matches && current === binding && this.pendingInstances.delete(threadId)) this.manager?.announceLoopx(threadId);
+    return { binding: current, state, error, verifiedInstance: binding.goalInstanceId };
+  }
+
   async context(threadId: string, question?: string, report?: ChildTaskReport): Promise<string> {
-    const binding = this.bindings.get(threadId);
-    if (!binding) return '';
+    const original = this.bindings.get(threadId);
+    if (!original) return '';
+    const { binding, state, error } = await this.boundState(threadId, original);
+    if (binding.goalMissing) return goalContextBlock(binding, null, error);
     const refs = this.manager?.references;
     const sessionRetrievalEnabled = refs?.isSessionRetrievalEnabled() === true;
     const sessionRetrievalPromptMode = sessionRetrievalEnabled ? (refs?.sessionRetrievalPromptMode() ?? 'off') : 'off';
@@ -522,16 +640,12 @@ export class LoopxService implements LoopxHooks {
         ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
         : {}),
     };
-    try {
-      const state = await this.states.get(binding.goalId);
-      if (sessionRetrievalPromptMode === 'auto_short' && question && this.bindings.get(threadId) === binding) {
-        return goalContextBlock(binding, state, undefined, {
-          ...opts, sessionRetrievalEvidence: refs?.autoShortRetrieval(threadId, binding, question, report),
-        });
-      }
-      return goalContextBlock(binding, state, undefined, opts);
+    if (state && sessionRetrievalPromptMode === 'auto_short' && question && this.bindings.get(threadId) === original) {
+      return goalContextBlock(binding, state, undefined, {
+        ...opts, sessionRetrievalEvidence: refs?.autoShortRetrieval(threadId, binding, question, report),
+      });
     }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), opts); }
+    return goalContextBlock(binding, state, error, opts);
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {
@@ -841,53 +955,56 @@ export class LoopxService implements LoopxHooks {
     return { asked, adapter, selected };
   }
 
-  private async confirmLaunch(
-    binding: LoopxBinding, input: Record<string, unknown>, unrestrictedExecutor?: string,
+  private async checkSavedLaunch(
+    threadId: string, binding: LoopxBinding, input: Record<string, unknown>, unrestrictedExecutor?: string,
     continueGoal = true, subscriptionSlot?: string,
   ) {
     const { managedAgentId, managedLaunch } = binding;
-    if (!managedLaunch?.confirmed || !managedLaunch.sessionId || !managedAgentId) return false;
-    // A saved acknowledgment cannot confirm current permissions or undo a pause.
-    return this.sessions.matchesLaunch({
+    if (!managedLaunch?.sessionId || !managedAgentId) return;
+    // A valid but paused receiver is distinct from an unverifiable saved id.
+    // A directory lookup alone cannot confirm a lost activation receipt.
+    const matches = await this.sessions.matchesLaunch({
       source: { goalId: binding.goalId, agentId: managedAgentId, goalInstanceId: binding.goalInstanceId },
       sessionId: managedLaunch.sessionId, unrestrictedExecutor, continueGoal, subscriptionSlot,
       permissionMode: managedPermissionMode(binding.permission), ...launchSelection(input),
-    }).catch(() => false);
+    }).catch(() => undefined);
+    if (matches === undefined || this.bindings.get(threadId) !== binding) return;
+    return { sessionId: managedLaunch.sessionId, confirmed: managedLaunch.confirmed === true && matches };
   }
 
   /**
    * Reconcile a binding whose first launch failed before persisting a receiver id.
    * The empty marker means the daemon never learned the session id, not that Core
    * has no receiver: the create call may have succeeded and only its response was
-   * lost. Claim the single matching managed receiver when present; otherwise report
-   * that a new start is safe. Never start a second receiver without this check.
+   * lost. Only an empty directory for the same Goal permits a fresh start
+   * (undefined). Never record a receiver from a different Goal lifetime.
    */
   private async reconcileUnconfirmedLaunch(
     threadId: string,
     binding: LoopxBinding,
     input: Record<string, unknown>,
     unrestrictedExecutor?: string,
-  ): Promise<{ sessionId?: string; exists: boolean; confirmed: boolean }> {
+  ): Promise<{ sessionId?: string; confirmed: boolean } | undefined> {
     const agentId = binding.managedAgentId ?? binding.goalAgentId;
     const directory = await this.sessions.listSessions(binding.goalId, agentId);
-    // Presence is keyed by Goal + executor only. An instance mismatch is an
-    // unsafe state to reconcile, but it must never authorize creating a second
-    // receiver; confirmation below simply reports it as unconfirmed.
+    const instanceId = directory.goal_instance_id;
+    if (this.bindings.get(threadId) !== binding) return { confirmed: false };
+    if (binding.goalInstanceId != null && binding.goalInstanceId !== instanceId) {
+      this.states.discardValue(binding.goalId, binding.goalInstanceId);
+      this.suspendInstance(threadId, binding);
+      return { confirmed: false };
+    }
     const candidates = directory.sessions.filter(row =>
       row.goal_id === binding.goalId
       && row.managed_agent_id === agentId
       && row.session_mode === 'managed_runtime');
-    if (candidates.length > 1) {
-      // Ambiguous Core state: do not guess or create a competing writer.
-      return { exists: true, confirmed: false };
+    if (!candidates.length) return;
+    const [existing] = candidates;
+    if (candidates.length !== 1 || !existing || (existing.goal_instance_id ?? null) !== instanceId
+      || typeof existing.session_id !== 'string' || !existing.session_id.trim()) {
+      return { confirmed: false };
     }
-    const existing = candidates[0];
-    if (!existing) return { exists: false, confirmed: false };
-    const sessionId = String(existing.session_id);
-    const instanceId = binding.goalInstanceId ?? existing.goal_instance_id ?? null;
-    if (binding.goalInstanceId === null && typeof existing.goal_instance_id === 'string' && existing.goal_instance_id) {
-      this.bindings.update(threadId, { goalInstanceId: existing.goal_instance_id });
-    }
+    const sessionId = existing.session_id;
     const source = { goalId: binding.goalId, agentId, goalInstanceId: instanceId };
     const matches = await this.sessions.matchesLaunch({
       source,
@@ -898,8 +1015,9 @@ export class LoopxService implements LoopxHooks {
       permissionMode: managedPermissionMode(binding.permission),
       ...launchSelection(input),
     }).catch(() => false);
-    this.bindings.update(threadId, { managedLaunch: { sessionId, confirmed: matches } });
-    return { sessionId, exists: true, confirmed: matches };
+    if (this.bindings.get(threadId) !== binding) return { confirmed: false };
+    this.bindings.update(threadId, { goalInstanceId: instanceId, managedLaunch: { sessionId, confirmed: matches } });
+    return { sessionId, confirmed: matches };
   }
 
   private async startManaged(
@@ -978,7 +1096,7 @@ export class LoopxService implements LoopxHooks {
         const reconciled = await this.reconcileUnconfirmedLaunch(
           threadId, binding, input, unrestrictedExecutor,
         );
-        if (reconciled.exists) {
+        if (reconciled) {
           return {
             threadId,
             goalId: binding.goalId,
@@ -1006,14 +1124,14 @@ export class LoopxService implements LoopxHooks {
           reused: true,
         };
       }
-      const confirmed = await this.confirmLaunch(binding, input, unrestrictedExecutor);
+      const saved = await this.checkSavedLaunch(threadId, binding, input, unrestrictedExecutor);
       return {
         threadId,
         goalId: binding.goalId,
         ...(binding.managedAgentId ? { managedAgentId: binding.managedAgentId } : {}),
-        sessionId: existingSessionId,
+        ...(saved && { sessionId: saved.sessionId }),
         reused: true as const,
-        ...(confirmed ? {} : { delivery: 'uncertain' as const }),
+        ...(saved?.confirmed ? {} : { delivery: 'uncertain' as const }),
       };
     }
 
@@ -1251,14 +1369,16 @@ export class LoopxService implements LoopxHooks {
         return { threadId: known, goalId: bound.goalId, reused: true, delivery: 'uncertain' as const };
       }
       this.releaseUploads(this.parseStagedUploads(input.stagedUploads));
-      const confirmed = await this.confirmLaunch(bound, input, boundReviewedAgent ? bound.goalAgentId : undefined,
-        input.continueGoal !== false, input.subscriptionSlot);
+      const saved = bound.managedLaunch.confirmed
+        ? await this.checkSavedLaunch(known, bound, input, boundReviewedAgent ? bound.goalAgentId : undefined,
+          input.continueGoal !== false, input.subscriptionSlot)
+        : undefined;
       return {
         threadId: known,
         goalId: bound.goalId,
         reused: true,
         ...(input.managedAgentId && { managedAgentId: bound.managedAgentId }),
-        ...(!confirmed ? { delivery: 'uncertain' as const } : {}),
+        ...(!saved?.confirmed ? { delivery: 'uncertain' as const } : {}),
       };
     }
     const { asked, adapter, selected } = await this.launchSettings(proposalId, input);
@@ -2223,15 +2343,13 @@ export class LoopxService implements LoopxHooks {
   }
 
   async goal(threadId: string, refresh: boolean) {
-    const binding = this.bindings.get(threadId);
-    if (!binding) throw new HttpError(404, 'not a LoopX Goal conversation');
+    const original = this.bindings.get(threadId);
+    if (!original) throw new HttpError(404, 'not a LoopX Goal conversation');
     const observedAt = new Date().toISOString();
-    try {
-      const state = await this.states.get(binding.goalId, refresh);
-      if (state.title !== binding.goalTitle) this.syncGoalTitle(binding.goalId, state.title);
-      return { binding: { ...binding, goalTitle: state.title }, state, freshness: 'fresh', observedAt };
-    }
-    catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
+    const { binding, state, error, verifiedInstance } = await this.boundState(threadId, original, refresh);
+    if (!state) return { binding, state, freshness: 'unavailable', observedAt, error };
+    if (state.title !== binding.goalTitle) this.syncGoalTitle(binding.goalId, state.title, verifiedInstance ?? undefined);
+    return { binding: { ...binding, goalTitle: state.title }, state, freshness: 'fresh', observedAt };
   }
 
   /** Best-effort native Goal fields for the local A2UI surface; Core failure is not a UI error. */

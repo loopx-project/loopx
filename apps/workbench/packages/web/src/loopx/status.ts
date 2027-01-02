@@ -82,6 +82,7 @@ export interface MonitorQueueSummary {
 
 /** One goal as the sidebar and the work page's overview show it. */
 export interface LoopxGoal extends GoalActivity {
+  goalInstanceId?: string;
   goalId: string;
   parentId: string | null;
   title: string;
@@ -264,6 +265,7 @@ function latestOutcome(goal: RawGoal): Pick<LoopxGoal, 'updatedAt' | 'latestOutc
 }
 
 interface RawGoal {
+  goal_instance_id?: unknown;
   active_run?: RawRun;
   latest_status_run?: RawRun;
   latest_runs?: RawRun[];
@@ -465,6 +467,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
   // registry entry). Those are ghosts of the deletion, not Goals the person can work — leave them out.
   const goals: LoopxGoal[] = rawGoals.map(goal => ({
     goalId: String(goal.id ?? ''),
+    ...(text(goal.goal_instance_id) ? { goalInstanceId: String(goal.goal_instance_id).trim() } : {}),
     parentId: goal.parent_goal_id != null && rawGoals.some(g => g.id === goal.parent_goal_id) ? String(goal.parent_goal_id) : null,
     title: String(goal.display_name ?? goal.title ?? goal.id ?? '').trim(),
     objective: text(goal.goal_objective),

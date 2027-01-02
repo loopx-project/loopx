@@ -9,8 +9,10 @@ import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
 import { Api, type Thread } from '../src/api.js';
+import { isWritableCadenceThread } from '../src/loopx/automation-cadence.js';
+import { useGoalThreadView } from '../src/loopx/use-managed-sidebar.js';
 import type { GoalSection } from '../src/loopx/goal-navigation.js';
-import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
+import { parseLoopxStatus, type LoopxAttention, type LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -52,6 +54,94 @@ test('a bound Goal has compact progress and its real lifecycle, while a missing 
     assert.equal(renderer!.root.findAllByType(GoalLifecycle).length, 0);
     assert.equal(renderer!.root.findAllByType('button').length, 0);
   } finally { await act(async () => renderer?.unmount()); }
+});
+
+test('a directory refresh isolates the selected conversation before the next thread scan', async () => {
+  const binding: NonNullable<Thread['loopx']> = { goalAgentId: 'codex', managedAgentId: 'writer', workspace: 'field', goalId: 'river', goalTitle: 'Saved', goalInstanceId: 'old', basis: 'workbench', permission: 'workspace_auto' };
+  const cached = { id: 'chat', status: 'idle', loopx: binding, loopxInfo: { goalId: 'river', goalTitle: 'Saved', basis: 'workbench', source: 'test' } } as Thread;
+  const source = [cached];
+  function Overview({ current }: { current: LoopxGoal }) {
+    const { threads, selected } = useGoalThreadView(source, [current], cached.id);
+    assert.equal(selected, threads[0]);
+    assert.equal(isWritableCadenceThread(selected!, 'river'), current.goalInstanceId === 'old');
+    return createElement(LoopxGoalGroup, {
+      thread: selected!, goal: current, attention: attention('river', 1), token: undefined, onChanged() {},
+    });
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    for (const [instance, title] of [
+      ['old', 'Renamed'], [undefined, 'Preview'], ['new', 'Renamed'], ['new', 'Replacement'], ['old', 'Restored'],
+    ] as const) {
+      const [current] = parseLoopxStatus({ run_history: { goals: [
+        { id: 'river', display_name: title, goal_instance_id: instance, activation_state: 'active' },
+      ] } }).goals;
+      const card = createElement(Overview, { current: current! });
+      await act(async () => {
+        if (renderer) renderer.update(card);
+        else renderer = create(card);
+        await tick();
+      });
+      const output = JSON.stringify(renderer!.toJSON());
+      assert.ok(output.includes(instance === 'old' ? title : 'Saved'));
+      assert.equal(renderer!.root.findAllByType(GoalLifecycle).length, instance === 'old' ? 1 : 0);
+      assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-expand' }).length, instance === 'old' ? 1 : 0);
+      if (instance !== 'old') {
+        assert.ok(!output.includes(title));
+        assert.equal(renderer!.root.findAllByType('button').length, 0);
+      }
+      assert.equal(cached.loopxInfo?.instanceUnverified, undefined);
+    }
+  } finally { await act(async () => renderer?.unmount()); }
+});
+
+test('the overview keeps the saved title and drops live Goal data until the same conversation is verified again', async context => {
+  const current = goal('river');
+  const binding = { goalId: current.goalId, goalTitle: 'Willow refuge', goalInstanceId: 'old', basis: 'workbench' };
+  const info = { goalId: current.goalId, goalTitle: 'Willow refuge', basis: 'workbench', source: 'test' };
+  const thread = { id: 'river-thread', status: 'idle', loopx: binding, loopxInfo: info } as Thread;
+  const card = (selected: Thread) => createElement(LoopxGoalGroup, {
+    token: undefined, thread: selected, goal: current, attention: attention('river', 1), onChanged() {},
+  });
+  for (const [name, link, summary, badge] of [
+    ['missing summary', binding, { ...info, missing: true }, 'sidebar.loopxDeleted'],
+    ['missing binding', { ...binding, goalMissing: true }, { ...info, goalTitle: current.title }, 'sidebar.loopxDeleted'],
+    ['unverified instance', binding, { ...info, instanceUnverified: true }, 'loopx.goal.status.unknown'],
+  ] as const) {
+    await context.test(name, async () => {
+      const saved = globalThis.fetch;
+      let reads = 0;
+      globalThis.fetch = async () => { reads++; return Response.json({ binding, state: null, freshness: 'fresh' }); };
+      let renderer: ReactTestRenderer | undefined;
+      try {
+        await act(async () => { renderer = create(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
+        const isolated = (expected: typeof badge = badge) => {
+          const view = JSON.stringify(renderer!.toJSON());
+          assert.match(view, /Willow refuge/);
+          assert.doesNotMatch(view, /Goal river|Choose the approach|Prepare the next step|3\/5/);
+          assert.equal(renderer!.root.findByProps({ className: 'loopx-status-text' }).children[0], t(expected));
+          assert.equal(renderer!.root.findAllByType('button').length, 0);
+        };
+        isolated();
+        assert.equal(reads, 0);
+        await act(async () => { renderer!.update(card(thread)); await tick(); });
+        assert.equal(reads, 1);
+        assert.match(JSON.stringify(renderer!.toJSON()), /Goal river/);
+        assert.equal(renderer!.root.findByType(GoalLifecycle).props.goal, current);
+        await act(async () => { renderer!.update(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
+        isolated();
+        if (name === 'unverified instance') {
+          // A successful scan may retire this link instead of restoring it.
+          await act(async () => { renderer!.update(card({ ...thread,
+            loopx: { ...thread.loopx!, goalMissing: true },
+            loopxInfo: { ...thread.loopxInfo!, missing: true },
+          })); await tick(); });
+          isolated('sidebar.loopxDeleted');
+        }
+        assert.equal(reads, 1);
+      } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+    });
+  }
 });
 
 test('the steward groups owner work separately, folds stopped Goals, and preserves folding on refresh', async () => {

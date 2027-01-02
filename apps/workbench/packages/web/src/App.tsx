@@ -144,7 +144,7 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useGoalThreadView, useManagedSidebar, verifiedSidebarReceiver } from './loopx/use-managed-sidebar';
 import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations, RecentReplies } from './components/OriginalConversations';
@@ -189,7 +189,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canLaunchManagedGoal, canLaunchManagedGoalPermission, confirmedFullAccessDefault, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, launchGoalCapability, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canLaunchManagedGoal, canLaunchManagedGoalPermission, confirmedFullAccessDefault, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, isIsolatedGoalLink, launchGoalCapability, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -448,7 +448,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   }, []);
   // The list last read from this machine stands in until the live one arrives: switching machines
   // must not flash an empty sidebar.
-  const [threads, setThreads] = useState<Thread[]>(() => (keepThreads ? cachedThreads(hostId)?.threads ?? [] : []));
+  const [sourceThreads, setThreads] = useState<Thread[]>(() => (keepThreads ? cachedThreads(hostId)?.threads ?? [] : []));
   /** Whether there is any list to show yet, cached or live: until then an empty one means "not read", not "none". */
   const [threadsKnown, setThreadsKnown] = useState(() => !keepThreads || cachedThreads(hostId) !== null);
   const [sections, setSections] = useState<Section[]>([]);
@@ -1070,11 +1070,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
     return null;
   }, [timeline.items]);
-  const selected = threads.find((t) => t.id === selectedId) ?? null;
-  const selectedAdapter = selected ? agents.find(agent => agent.id === selected.agent)?.adapter ?? selected.agent : null;
-  const controller = useControllerTurn(token, !api.demo && !hostId && selectedAdapter === 'codex' ? selected?.id ?? null : null, selected?.agentSessionId);
-  const threadPending = !selected && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
-  const binding = selected?.loopx;
+  // Opening the original session must not wait for the board it defers.
+  const openingThread = sourceThreads.find(thread => thread.id === selectedId);
+  const selectedAdapter = openingThread ? agents.find(agent => agent.id === openingThread.agent)?.adapter ?? openingThread.agent : null;
+  const controller = useControllerTurn(token, !api.demo && !hostId && selectedAdapter === 'codex' ? openingThread?.id ?? null : null, openingThread?.agentSessionId);
+  const threadPending = !openingThread && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
+  const binding = openingThread?.loopx;
   const managed = binding?.handoff?.phase === 'completed' ? binding.handoff : null;
   const localView = Boolean(token && !hostId && !demo);
   const receiverId = managed?.sessionId ?? binding?.managedLaunch?.sessionId;
@@ -1084,6 +1085,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
   const loopxRead = useLoopxStatus(hostUp ? token : undefined, 15000, hostId, opening.pending);
   const loopxStatus = loopxRead.status;
+  const goalReaderAvailable = Boolean(token && !api.demo && !showcase);
+  const ownerView = localView && authKind?.kind === 'permanent';
+  const linkView = localView && authKind?.kind === 'link';
+  const sidebarGoalsRef = useRef<{ key: string; goals: readonly LoopxGoal[] } | null>(null);
+  const sidebarGoals = useMemo(() => {
+    sidebarGoalsRef.current = stabilizeSidebarGoals(sidebarGoalsRef.current, loopxStatus?.goals);
+    return sidebarGoalsRef.current?.goals;
+  }, [loopxStatus?.goals]);
+  // Existing local links need only their own Core receipt. Defer discovery
+  // and subagent requests until the workspace status has settled.
+  const sidebarToken = ownerView && goalReaderAvailable && !merging ? token : undefined;
+  const directoryPending = loopxRead.loading && !loopxStatus;
+  const directoryPreview = useDirectoryPreview(directoryPending ? sidebarToken : undefined);
+  // Keep the daemon cache intact. Every Goal surface reads the same lifetime.
+  const { threads, selected } = useGoalThreadView(sourceThreads, sidebarGoals ?? directoryPreview, selectedId);
+  const isolatedSelection = !!selected && isIsolatedGoalLink(selected);
   const [observed, setObserved] = useState<{ api: Api; byGoal: Map<string, ManagerDelegation[]> }>();
   const delegationsByGoal = observed?.api === api ? observed.byGoal : undefined;
   const onDelegationsObserved = useCallback((rows: ManagerDelegation[]) => {
@@ -1101,7 +1118,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     const grouped = new Map<string, Thread[]>();
     for (const thread of threads) {
       const id = goalOf(thread)?.goalId ?? thread.loopxInfo?.goalId;
-      if (!id || thread.archivedAt) continue;
+      if (!id || thread.archivedAt || isIsolatedGoalLink(thread)) continue;
       if (!grouped.has(id)) grouped.set(id, []);
       grouped.get(id)!.push(thread);
     }
@@ -1211,7 +1228,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   }, [api, selectedId, threads]);
   useEffect(() => { setAgentsOpen(false); setDraftCollaboration(false); setCollaborationDirectories([]); }, [selectedId, hostId]);
   const onSettings = view === 'settings';
-  const goalReaderAvailable = Boolean(token && !api.demo && !showcase);
   // The managed conversation directory is scoped by Core Goal and employee. A host thread
   // can share that Goal while retaining an entirely different transcript.
   const readerGoalId = !selectedId && goalReaderAvailable && goalRequest?.goalId
@@ -1567,18 +1583,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   const [originalRecord, setOriginalRecord] = useState<string | null>(null);
   const [localRecord, setLocalRecord] = useState<string | null>(null);
-  const ownerView = localView && authKind?.kind === 'permanent';
-  const linkView = localView && authKind?.kind === 'link';
-  const sidebarGoalsRef = useRef<{ key: string; goals: readonly LoopxGoal[] } | null>(null);
-  const sidebarGoals = useMemo(() => {
-    sidebarGoalsRef.current = stabilizeSidebarGoals(sidebarGoalsRef.current, loopxStatus?.goals);
-    return sidebarGoalsRef.current?.goals;
-  }, [loopxStatus?.goals]);
-  // Existing local links need only their own Core receipt. Defer discovery
-  // and subagent requests until the workspace status has settled.
-  const sidebarToken = ownerView && goalReaderAvailable && !merging ? token : undefined;
-  const directoryPending = loopxRead.loading && !loopxStatus;
-  const directoryPreview = useDirectoryPreview(directoryPending ? sidebarToken : undefined);
   const displayGoals = loopxStatus?.goals ?? directoryPreview ?? [];
   const { originals, managedSessions, observe } = useManagedSidebar(
     sidebarToken, directoryPending ? null : sidebarGoals, listedThreads,
@@ -1591,10 +1595,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       }
     }
     if (!directoryPending && managedSessions) {
-      for (const row of managedSessions.values()) seen.set(row.sessionId, row);
+      for (const thread of listedThreads) {
+        const row = verifiedSidebarReceiver(thread, managedSessions);
+        if (row) seen.set(row.sessionId, row);
+      }
     }
     return [...seen.values()];
-  }, [originals, managedSessions, directoryPending]);
+  }, [originals, managedSessions, directoryPending, listedThreads]);
   const managedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
   const managedSubagentsByGoal = useMemo(
     () => buildManagedSubagentEntries(managedSubagents.data, allManagedSidebarSessions),
@@ -2488,7 +2495,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   }, [onSteward, api, workerOverviewRequest]);
   const [goalPanel, setGoalPanel] = useState<{ cadenceThreadId?: string | null; api: Api; threadId: string | null; goalId: string; section: GoalSection | null; reportId: string | null } | null>(null);
   const activeGoalPanel = goalPanel && goalPanel.api === api && (
-    goalPanel.threadId === null ? onSteward : (!onPage && goalPanel.threadId === selectedId)
+    goalPanel.threadId === null ? onSteward : (!onPage && !isolatedSelection && goalPanel.threadId === selectedId)
   ) ? goalPanel : null;
   const toggleGoalPanel = useCallback((opts: { threadId: string | null; goalId: string; section?: GoalSection | null; reportId?: string | null }) => {
     setEntityDetail(null);
@@ -3410,7 +3417,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setGoalPanel({ api, cadenceThreadId: thread.id, threadId: thread.id, goalId, section: 'governance', reportId: null });
   });
   const goalItemActions = (goalId: string | null, thread?: Thread | null) =>
-    goalId && thread && !thread.archivedAt && !thread.loopxInfo?.missing && hostUp ? {
+    goalId && thread && !thread.archivedAt && !isIsolatedGoalLink(thread) && hostUp ? {
       discuss: (prefix: string) => openGoalBoundThread(goalId, thread, prefix),
       openFile: async (path: string) => {
         await openFileLink(path, { threadId: thread.id });
@@ -4157,7 +4164,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const composerPermission = (text: string, hasMedia: boolean, sending: boolean) => (<>
     {currentGoal && selected ? (
       <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
-        openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
+        openSignal={permissionSignal} disabled={isolatedSelection || running || changingGoalPermission} onChange={next => {
           if (next === currentGoal.permission) return;
           setChangingGoalPermission(true);
           void api.changeGoalPermission(selected.id, currentGoal.permission, next, currentGoal.goalInstanceId ?? null, currentGoal.goalId)
@@ -4321,14 +4328,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   useEffect(() => { setBackStripDismissed(false); }, [selectedId]);
   const controllerSuppressed = suppressOrdinaryActionSheet(controller);
   const selectedMainGoalId = useMemo(() => {
-    if (!selected || isOptimisticThreadId(selected.id) || api?.demo) return null;
-    const binding = goalOf(selected);
-    const candidateGoalId = binding?.goalId
-      ?? (selected.loopxInfo && !selected.loopxInfo.missing && selected.loopxInfo.goalId
-        ? selected.loopxInfo.goalId
-        : null);
-    return resolveMainConversationGoalId(controller, candidateGoalId);
-  }, [selected, api, controllerSuppressed]);
+    if (!selected || isolatedSelection || isOptimisticThreadId(selected.id) || api?.demo) return null;
+    return resolveMainConversationGoalId(controller, selected.loopx?.goalId ?? selected.loopxInfo?.goalId ?? null);
+  }, [selected, isolatedSelection, api, controllerSuppressed]);
   const goalMainThreadIds = useMemo(() => {
     const ids = new Set<string>(baseGoalMainThreadIds);
     for (const item of stewardLedger?.items ?? []) {
@@ -4346,7 +4348,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     selected && !api?.demo && !dispatchedParentByChild.has(selected.id) &&
     (selectedMainGoalId || isGoalMainConversationThread(selected, goalMainThreadIds)),
   );
-  const messageGoalId = isSelectedGoalMain && !voice.state.active && !loopxRead.failure && !selected?.loopxInfo?.missing
+  const messageGoalId = isSelectedGoalMain && !voice.state.active && !loopxRead.failure
     ? selectedMainGoalId : null;
   const messageGoal = messageGoalId ? loopxStatus?.goals.find(goal => goal.goalId === messageGoalId) : undefined;
   // A newly joined loop can arrive ahead of the directory. Refresh once on entry, never guess a Goal.
@@ -4438,7 +4440,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     () => (selectedMainGoalId ? loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId) : undefined),
     [loopxStatus, selectedMainGoalId],
   );
-  const selectedBoundGoalId = selected && !onPage && !selected.loopxInfo?.missing
+  const selectedBoundGoalId = selected && !onPage && !isolatedSelection
     ? (goalOf(selected)?.goalId ?? selected.loopxInfo?.goalId ?? null)
     : null;
   const selectedBoundGoalUserTodoCount = selectedBoundGoalId

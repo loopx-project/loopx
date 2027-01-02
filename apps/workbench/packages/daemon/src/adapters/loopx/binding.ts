@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { HandoffCheckpoint } from './handoff-core.js';
 import type { PermissionMode } from '../types.js';
@@ -20,6 +20,11 @@ const CORE_PERMISSION: Record<LoopxPermission, string> = { read_only: 'read_only
 export const corePermission = (p: LoopxPermission): string => CORE_PERMISSION[p];
 export const fromCorePermission = (p: unknown): LoopxPermission | null =>
   p === CORE_PERMISSION.workspace_auto ? 'workspace_auto' : p === CORE_PERMISSION.read_only ? 'read_only' : null;
+
+export interface GoalTitle {
+  title: string;
+  instance?: string;
+}
 
 /**
  * The part of a thread that makes it a LoopX Goal conversation. A thread without a binding is an
@@ -79,17 +84,27 @@ export function managedReceiver(binding: LoopxBinding) {
 export class LoopxBindings {
   private map = new Map<string, LoopxBinding>();
   private generation = Symbol();
+  /** Never write a scan back over a file that could not be fully loaded. */
+  readonly degraded: boolean = false;
 
   /** Changes only when the replacement map becomes visible, including a same-size rebind. */
   get revision(): symbol { return this.generation; }
 
   constructor(private readonly file: string) {
-    if (!existsSync(file)) return;
     try {
-      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, LoopxBinding>;
-      for (const [id, binding] of Object.entries(raw)) if (isBinding(binding)) this.map.set(id, binding);
+      // A dangling link is an existing store, not a new profile.
+      if (!lstatSync(file, { throwIfNoEntry: false })) return;
+      const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        this.degraded = true;
+        return;
+      }
+      for (const [id, binding] of Object.entries(raw)) {
+        if (isBinding(binding)) this.map.set(id, binding);
+        else this.degraded = true;
+      }
     } catch {
-      // An unreadable file is treated as no bindings rather than blocking every thread.
+      this.degraded = true;
     }
   }
 
@@ -127,19 +142,45 @@ export class LoopxBindings {
       managedAgentId: sameAgent ? first.managedAgentId : null };
   }
 
-  /** A directory refresh changes only titles. Persist once before readers see any changes. */
-  syncTitles(titles: ReadonlyMap<string, string>): string[] {
+  /** Publish a directory refresh as one change, even if the file was only partially loaded. */
+  syncTitles(titles: ReadonlyMap<string, GoalTitle>): string[] {
     const changed: string[] = [];
     let next: Map<string, LoopxBinding> | undefined;
     for (const [id, binding] of this.map) {
-      const title = titles.get(binding.goalId);
-      if (title === undefined || title === binding.goalTitle) continue;
+      // A directory or rename receipt can arrive before a scan detects ID reuse.
+      const update = titles.get(binding.goalId);
+      if (!update || binding.goalMissing || binding.goalTitle === update.title) continue;
+      if (binding.goalInstanceId && binding.goalInstanceId !== update.instance) continue;
       next ??= new Map(this.map);
-      next.set(id, { ...binding, goalTitle: title });
+      next.set(id, { ...binding, goalTitle: update.title });
       changed.push(id);
     }
-    if (next) this.save(next);
+    if (next) this.observe(next);
     return changed;
+  }
+
+  /** A read must not rewrite a partial file and lose another thread's rejected row. */
+  private observe(next: Map<string, LoopxBinding>): void {
+    if (!this.degraded) return this.save(next);
+    this.publish(next);
+  }
+
+  private publish(next: Map<string, LoopxBinding>): void {
+    this.map = next;
+    this.generation = Symbol();
+  }
+
+  observeGoal(threadId: string, title: string | null): boolean {
+    const binding = this.map.get(threadId);
+    if (!binding || (title === null ? binding.goalMissing : !binding.goalMissing && binding.goalTitle === title)) return false;
+    const next = { ...binding };
+    if (title === null) next.goalMissing = true;
+    else {
+      delete next.goalMissing;
+      next.goalTitle = title;
+    }
+    this.observe(new Map(this.map).set(threadId, next));
+    return true;
   }
 
   byProposal(proposalId: string): string | null {
@@ -170,8 +211,7 @@ export class LoopxBindings {
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
-    this.map = next;
-    this.generation = Symbol();
+    this.publish(next);
   }
 }
 

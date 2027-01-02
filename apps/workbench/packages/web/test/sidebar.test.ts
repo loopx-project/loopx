@@ -635,6 +635,72 @@ test('partitionLoopGoalGroups folds explicitly stopped Goals away from active an
   assert.equal(partitioned.stopped[0]?.available, true);
 });
 
+test('missing conversations keep their own Goal instance when an ID is reused', () => {
+  const goalId = 'river';
+  const item = (id: string, goalInstanceId: string | null, goalTitle: string, missing = true) => ({
+    hostId: null,
+    thread: thread(id, {
+      loopx: { goalId, goalTitle, goalAgentId: 'codex', managedAgentId: null, goalInstanceId, goalMissing: missing,
+        workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench' },
+    }),
+  });
+  const first = item('a', 'first', 'Willow');
+  const second = item('b', 'second', 'Reeds');
+  const third = item('c', 'first', 'Willow');
+  const directory = [{ goalId, title: 'Current' }];
+  const originals = new Map([[goalId, 'Inbox']]);
+  for (const order of [[first, second, third], [second, first, third]]) {
+    const groups = groupLoopsByGoal([...order, item('live', 'third', 'Draft', false)], directory, originals);
+    assert.equal(groups.length, 3);
+    assert.deepEqual(Object.fromEntries(groups.map(g => [g.title, {
+      available: g.available, originals: g.hasOriginals, threads: g.items.map(i => i.thread.id),
+    }])), {
+      Current: { available: true, originals: true, threads: ['live'] },
+      Reeds: { available: false, originals: false, threads: ['b'] },
+      Willow: { available: false, originals: false, threads: ['a', 'c'] },
+    });
+  }
+  // A saved chat and a replacement can have both the same display name and the same ID.
+  for (const title of ['Willow', goalId]) {
+    const saved = item('old', 'first', title);
+    const live = item('live', 'second', title, false);
+    for (const rows of [[saved, live], [live, saved], [saved]]) {
+      const groups = groupLoopsByGoal(rows, [{ goalId, title }], originals);
+      const prior = groups.find(g => g.isolated)!;
+      const current = groups.find(g => !g.isolated)!;
+      assert.notEqual(prior.title, current.title);
+      assert.equal(current.title, title);
+      assert.ok(prior.title.endsWith(title));
+      assert.equal(prior.editableTitle, title);
+      assert.equal(current.editableTitle, title);
+      assert.equal(prior.available, false);
+      assert.equal(current.hasOriginals, true);
+    }
+  }
+  const unknown = groupLoopsByGoal([item('first', null, 'Willow'), item('y', null, 'Willow'), first]);
+  assert.equal(unknown.length, 3, 'neither a title nor an absent instance proves a shared historical binding');
+});
+
+test('missing Goal rows ignore replacement attention without losing their own waiting state', () => {
+  const goalId = 'river';
+  const current = thread('current', {
+    loopxInfo: { goalId, goalTitle: 'Replacement', basis: 'workbench', source: 'binding' },
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'old', workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench' },
+  });
+  const opts = { selectedId: null, needsYouGoals: new Set([goalId]), label: (cwd: string) => cwd };
+  for (const stale of [
+    { ...current, loopx: { ...current.loopx!, goalMissing: true } },
+    { ...current, loopxInfo: { ...current.loopxInfo!, missing: true, goalTitle: 'Historical' } },
+  ]) {
+    for (const [row, expected] of [[stale, false], [{ ...stale, waiting: true }, true], [current, true]] as const) {
+      assert.equal(buildWorkspaceChips([row], opts)[0]?.waiting, expected);
+      assert.equal(partitionSidebarStatusGroups([row], opts).need.length, Number(expected));
+    }
+    const [group] = groupLoopsByGoal([{ thread: stale, hostId: null }], [{ goalId, title: 'Replacement' }]);
+    assert.equal(group!.title, stale.loopxInfo?.missing ? 'Historical' : goalId);
+  }
+});
+
 test('classifySidebarSession distinguishes Managed, Attached, and Ordinary strictly from authoritative binding/runtime data', () => {
   // Negative case: titles naming Managed/Attached/LoopX never promote an ordinary thread without authoritative binding.
   const fakeManagedTitle = thread('ordinary-fake-title', {
@@ -696,6 +762,11 @@ test('classifySidebarSession distinguishes Managed, Attached, and Ordinary stric
     { ...managedLaunch, loopx: { ...managedLaunch.loopx!, goalMissing: true } },
     { ...managedLaunch, loopxInfo: { ...managedLaunch.loopxInfo!, missing: true } },
   ]) {
+    const groups = groupLoopsByGoal(
+      [{ thread: stale, hostId: null }, { thread: managedLaunch, hostId: null }],
+      [{ goalId: 'g-1', title: 'Current' }], new Map([['g-1', 'Originals']]),
+    );
+    assert.deepEqual(groups.map(g => [g.available, g.hasOriginals, g.items.length]), [[false, false, 1], [true, true, 1]]);
     const result = classifySidebarSession(stale, { receiver: { goalId: 'g-1', continueGoal: true }, canContinue: true });
     assert.equal(result.bindingStatus, 'goal_missing');
     assert.equal(result.mode, 'attached');
@@ -793,4 +864,93 @@ test('classifySidebarSession distinguishes Managed, Attached, and Ordinary stric
   assert.equal(classifySidebarOriginal({ activeTurnId: null, continueGoal: true }, { canContinue: true }).stateTone, 'autocontinue');
   assert.equal(classifySidebarOriginal({ activeTurnId: null, continueGoal: true }, { canContinue: false }).stateTone, 'idle');
   assert.equal(classifySidebarOriginal({ activeTurnId: null, status: 'failed' }, { canContinue: true }).stateTone, 'error');
+});
+
+test('unverified reloaded rows keep local activity without borrowing same-ID Goal controls', async () => {
+  const { sidebarReceiver } = await import('../src/loopx/use-managed-sidebar.js');
+  const goalId = 'river';
+  const row = thread('old', {
+    loopxInfo: { goalId, goalTitle: 'Willow', basis: 'workbench', source: 'launch', instanceUnverified: true },
+    loopx: { goalId, goalTitle: 'Willow', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'old',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench', managedLaunch: { sessionId: 'a', confirmed: true } },
+  });
+  const current = { ...row, id: 'new', loopx: { ...row.loopx!, goalInstanceId: 'new' }, loopxInfo: null };
+  const groups = groupLoopsByGoal([row, current].map(thread => ({ thread, hostId: null })),
+    [{ goalId, title: 'Renewal' }], new Map([[goalId, 'Inbox']]));
+  assert.deepEqual(groups.map(g => [g.title, g.available, g.hasOriginals]), [['Willow', false, false], ['Renewal', true, true]]);
+  const opts = { selectedId: null, needsYouGoals: new Set([goalId]), label: (cwd: string) => cwd };
+  assert.deepEqual(partitionSidebarStatusGroups([row, current], opts).need, [current]);
+  assert.equal(buildWorkspaceChips([row], opts)[0]?.waiting, false);
+  assert.equal(buildWorkspaceChips([{ ...row, waiting: true }], opts)[0]?.waiting, true);
+  const runtime = { receiver: { goalId, continueGoal: true }, canContinue: true };
+  assert.equal(classifySidebarSession(row, runtime).bindingStatus, 'attached_unverified');
+  assert.equal(classifySidebarSession(row, runtime).autoContinue, false);
+  assert.equal(sidebarReceiver(row), undefined);
+  const restored = { ...row, loopxInfo: { ...row.loopxInfo!, instanceUnverified: undefined } };
+  assert.equal(sidebarReceiver(restored)?.instance, 'old');
+  assert.equal(classifySidebarSession(restored, runtime).autoContinue, true);
+});
+
+test('sidebar activity requires a current receiver even when a directory refresh stalls', async () => {
+  const { verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar.js');
+  const binding = { goalId: 'river', goalTitle: 'Willow', goalAgentId: 'codex', managedAgentId: 'writer',
+    goalInstanceId: 'old', workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench',
+    managedLaunch: { sessionId: 'a', confirmed: true } } satisfies NonNullable<Thread['loopx']>;
+  const cached = { sessionId: 'a', agentId: 'writer', instance: 'old', goalId: 'river', updatedAt: null, continueGoal: true };
+  const sessions = new Map([['a', cached]]);
+  const current = thread('linked', { loopx: binding });
+  assert.equal(verifiedSidebarReceiver(current, sessions), cached);
+  for (const patch of [{ goalMissing: true }, { goalInstanceId: 'new' }, { managedAgentId: 'editor' },
+    { goalId: 'lake' }, { managedLaunch: { sessionId: 'a', confirmed: false } }]) {
+    assert.equal(verifiedSidebarReceiver({ ...current, loopx: { ...binding, ...patch } }, sessions), undefined);
+  }
+  for (const state of [{ missing: true }, { instanceUnverified: true }]) {
+    assert.equal(verifiedSidebarReceiver({ ...current, loopxInfo: {
+      goalId: 'river', goalTitle: 'Willow', basis: 'workbench', source: 'launch', ...state,
+    } }, sessions), undefined);
+  }
+  assert.equal(verifiedSidebarReceiver(current, sessions), cached);
+});
+
+test('a Goal directory and its threads can change instances in either order', async () => {
+  const { parseLoopxStatus } = await import('../src/loopx/status.js');
+  const { alignSidebarThreads, sidebarReceiver, stabilizeSidebarGoals } = await import('../src/loopx/use-managed-sidebar.js');
+  const directory = (instance: string | undefined, title: string) => parseLoopxStatus({
+    run_history: { goals: [{ id: 'river', goal_instance_id: instance, display_name: title }] },
+  }).goals;
+  const pinned = (instance: string, title: string) => thread(instance, {
+    loopx: { goalId: 'river', goalTitle: title, goalAgentId: 'codex', managedAgentId: 'writer',
+      goalInstanceId: instance, workspace: 'field', permission: 'workspace_auto', basis: 'workbench',
+      managedLaunch: { sessionId: instance, confirmed: true } },
+  });
+  const old = pinned('old', 'Willow');
+  const fresh = pinned('new', 'Reeds');
+  const first = stabilizeSidebarGoals(null, directory('old', 'Willow'));
+  assert.notEqual(stabilizeSidebarGoals(first, directory('new', 'Willow')), first);
+  for (const [a, b] of [[old, fresh], [fresh, old]] as const) {
+    const goals = directory(a.id, 'Renamed');
+    for (const rows of [[a, b], [b, a]]) {
+      const aligned = alignSidebarThreads(rows, goals);
+      const groups = groupLoopsByGoal(aligned.map(thread => ({ hostId: null, thread })), goals);
+      assert.equal(groups.length, 2);
+      const live = groups.find(group => group.available)!;
+      const waiting = groups.find(group => group.isolated)!;
+      assert.equal(live.title, 'Renamed');
+      assert.deepEqual(live.items.map(item => item.thread.id), [a.id]);
+      assert.equal(waiting.title, b.loopx!.goalTitle);
+      assert.equal(waiting.available, false);
+      const isolated = waiting.items[0]!.thread;
+      assert.equal(sidebarReceiver(isolated), undefined);
+      assert.equal(buildWorkspaceChips([isolated], { needsYouGoals: new Set(['river']), label: () => 'field' })[0]?.waiting, false);
+      assert.equal(buildWorkspaceChips([{ ...isolated, waiting: true }], { label: () => 'field' })[0]?.waiting, true);
+    }
+    assert.equal(sidebarReceiver(b)?.sessionId, b.id);
+    assert.equal(alignSidebarThreads([b], directory(b.id, 'Restored'))[0], b);
+    const preview = directory(undefined, 'Preview');
+    assert.equal(alignSidebarThreads([b], preview)[0]?.loopxInfo?.instanceUnverified, true);
+    const legacy = { ...b, loopx: { ...b.loopx!, goalInstanceId: null } };
+    assert.equal(alignSidebarThreads([legacy], preview)[0], legacy);
+    const missing = { ...a, loopx: { ...a.loopx!, goalMissing: true } };
+    assert.equal(alignSidebarThreads([missing], goals)[0], missing);
+  }
 });
