@@ -34,7 +34,10 @@ def _pack_environment(home: Path) -> dict[str, str]:
     cache = Path(os.environ.get("TIKTOKEN_CACHE_DIR") or Path.home() / ".cache" / "tiktoken").expanduser()
     if cache.is_dir():
         env["TIKTOKEN_CACHE_DIR"] = str(cache.resolve())
+    # A clean checkout may contain timestamp bytecode from a different revision.
+    # Isolate reads as well as writes for each pack invocation.
     env.update(HOME=str(home), USERPROFILE=str(home), PYTHONNOUSERSITE="1", PYTHONUTF8="1",
+               PYTHONPYCACHEPREFIX=str(home / "pycache"),
                LOOPX_USAGE_PING="0", UV_OFFLINE="1")
     return env
 
