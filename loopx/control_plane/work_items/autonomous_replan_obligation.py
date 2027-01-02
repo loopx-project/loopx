@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from typing import cast
 
+from ..effect_runtime import effect_runtime_projection_result
 from .autonomous_replan_policy import (
     AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION as AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
     AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID as AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
@@ -21,12 +22,8 @@ from .autonomous_replan_policy import (
     build_autonomous_replan_cli_actions as build_autonomous_replan_cli_actions,
     build_replan_novelty_policy as build_replan_novelty_policy,
     ensure_replan_novelty_policy as ensure_replan_novelty_policy,
-    extra_fields_for_summary,
     project_todo_lifecycle_settlement_reentry as project_todo_lifecycle_settlement_reentry,
-    recommended_action_for_summary,
     replan_obligation_id_from_packet as replan_obligation_id_from_packet,
-    summarize_trigger_evidence,
-    todo_actions_for_summary,
     todo_lifecycle_settlement_obligation as todo_lifecycle_settlement_obligation,
     with_replan_novelty_guidance as with_replan_novelty_guidance,
 )
@@ -34,6 +31,19 @@ from .external_progress_review import external_progress_review_obligation
 from .replan_history_codec import project_replan_history
 
 AckRecorded = Callable[[dict[str, object]], bool]
+
+_OBLIGATION_POLICY_METHOD = "work_item.autonomous_replan_obligation.evaluate"
+_OBLIGATION_REQUEST_SCHEMA = "work_item_autonomous_replan_obligation_request_v0"
+
+
+def _to_plain_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(k): _to_plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_json(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 def _single_public_agent_id(items: Sequence[PayloadView]) -> str | None:
@@ -63,23 +73,42 @@ def _external_review_agent_runs(
 ) -> list[Payload]:
     """Scope receipt joins to the same newest attributable lane as history."""
 
-    runs = latest_runs or ()
-    accountable_agent_id = str(agent_id or "").strip()
-    if not accountable_agent_id:
-        for run in runs:
-            if not isinstance(run, Mapping):
-                continue
-            if str(run.get("classification") or "").strip() in neutral_classifications:
-                continue
-            if candidate := run_history_agent_id(run):
-                accountable_agent_id = candidate
-                break
-    return [
-        cast(Payload, run) if isinstance(run, dict) else dict(run)
-        for run in runs
+    runs = list(latest_runs or ())
+    if not runs:
+        return []
+    rows = [
+        {
+            "index": idx,
+            "classification": str(run.get("classification") or ""),
+            "owner": run_history_agent_id(run),
+        }
+        for idx, run in enumerate(runs)
         if isinstance(run, Mapping)
-        and (not accountable_agent_id or run_history_agent_id(run) in {None, accountable_agent_id})
     ]
+    if not rows:
+        return []
+    response = effect_runtime_projection_result(
+        _OBLIGATION_POLICY_METHOD,
+        {
+            "schema_version": _OBLIGATION_REQUEST_SCHEMA,
+            "operation": "select_external_review_indices",
+            "rows": rows,
+            "neutral_classifications": sorted(neutral_classifications),
+            "agent_id": agent_id,
+        },
+    )
+    raw_indices = response.get("indices")
+    if not isinstance(raw_indices, list):
+        raise RuntimeError(
+            "work_item.autonomous_replan_obligation.evaluate(select_external_review_indices) "
+            "returned non-list indices"
+        )
+    selected: list[Payload] = []
+    for raw_idx in raw_indices:
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(runs):
+            run = runs[raw_idx]
+            selected.append(cast(Payload, run) if isinstance(run, dict) else dict(run))
+    return selected
 
 
 def run_history_monitor_target(run: PayloadView) -> Payload | None:
@@ -104,19 +133,38 @@ def run_history_monitor_wait_already_acknowledged(
     """Return true when newer monitor-poll stalls already have a compact ack run behind them."""
 
     runs = list(latest_runs or ())
-    for run in runs[signal_count:]:
+    tail = runs[signal_count:]
+    if not tail:
+        return False
+    rows: list[dict[str, object]] = []
+    for run in tail:
         if not isinstance(run, Mapping):
             continue
         run_dict = cast(Payload, run) if isinstance(run, dict) else dict(run)
-        if autonomous_replan_ack_recorded(run_dict):
-            return True
-        classification = str(run.get("classification") or "").strip()
-        if not classification or classification in neutral_classifications:
-            continue
-        if classification == "quota_monitor_poll":
-            continue
+        rows.append(
+            {
+                "ack_recorded": bool(autonomous_replan_ack_recorded(run_dict)),
+                "classification": str(run.get("classification") or ""),
+            }
+        )
+    if not rows:
         return False
-    return False
+    response = effect_runtime_projection_result(
+        _OBLIGATION_POLICY_METHOD,
+        {
+            "schema_version": _OBLIGATION_REQUEST_SCHEMA,
+            "operation": "monitor_wait_acknowledged",
+            "rows": rows,
+            "neutral_classifications": sorted(neutral_classifications),
+        },
+    )
+    acknowledged = response.get("acknowledged")
+    if not isinstance(acknowledged, bool):
+        raise RuntimeError(
+            "work_item.autonomous_replan_obligation.evaluate(monitor_wait_acknowledged) "
+            "returned non-boolean acknowledged"
+        )
+    return acknowledged
 
 
 def autonomous_replan_periodic_review_from_runs(
@@ -170,73 +218,40 @@ def build_autonomous_replan_obligation(
     if not resolved_evidence:
         return None
 
-    summary = summarize_trigger_evidence(resolved_evidence)
     first_open: PayloadView = {}
     if isinstance(agent_todos, Mapping):
         open_items = agent_todos.get("first_open_items")
         if isinstance(open_items, list) and open_items and isinstance(open_items[0], Mapping):
             first_open = open_items[0]
 
-    replan_agent_id = (
-        next(iter(summary.agent_ids)) if len(summary.agent_ids) == 1 else None
+    first_open_text = public_safe_compact_text(first_open.get("text"), limit=140)
+    raw_priority = first_open.get("priority")
+    raw_claimed_by = first_open.get("claimed_by")
+    response = effect_runtime_projection_result(
+        _OBLIGATION_POLICY_METHOD,
+        {
+            "schema_version": _OBLIGATION_REQUEST_SCHEMA,
+            "operation": "build_obligation",
+            "evidence": [_to_plain_json(item) for item in resolved_evidence],
+            "first_open_text": first_open_text,
+            "first_open_priority": _to_plain_json(raw_priority) if raw_priority else None,
+            "first_open_claimed_by": (
+                str(raw_claimed_by) if raw_claimed_by else None
+            ),
+            "autonomous_replan_schema_version": autonomous_replan_schema_version,
+            "autonomous_replan_stall_threshold": autonomous_replan_stall_threshold,
+            "dead_monitor_repeat_threshold": dead_monitor_repeat_threshold,
+            "dead_monitor_repeat_schema_version": dead_monitor_repeat_schema_version,
+            "stop_condition": AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        },
     )
-    if replan_agent_id is None and not summary.has_agent_attribution:
-        replan_agent_id = str(first_open.get("claimed_by") or "").strip() or None
-
-    guidance_actions = (
-        ["set_watch_expiry", "write_blocker", "supersede_monitor", "create_successor"]
-        if summary.dead_monitor
-        else [
-            "discover_safe_successor",
-            "create_successor",
-            "write_blocker",
-            "record_coverage_terminal",
-        ]
-        if summary.blocked_successor
-        else ["keep", "split", "add", "retire", "ask_decision"]
-    )
-    raw_threshold = (
-        summary.dead_monitor.get("threshold") if summary.dead_monitor else None
-    )
-    stall_threshold = (
-        (
-            int(raw_threshold)
-            if isinstance(raw_threshold, (int, float, str)) and raw_threshold
-            else dead_monitor_repeat_threshold
+    obligation = response.get("obligation")
+    if not isinstance(obligation, dict):
+        raise RuntimeError(
+            "work_item.autonomous_replan_obligation.evaluate(build_obligation) "
+            "returned non-object obligation"
         )
-        if summary.dead_monitor
-        else autonomous_replan_stall_threshold
-    )
-    result = build_autonomous_replan_obligation_payload(
-        schema_version=autonomous_replan_schema_version,
-        stall_threshold=stall_threshold,
-        trigger_count=len(resolved_evidence),
-        triggers=resolved_evidence,
-        guidance_actions=guidance_actions,
-        todo_actions=todo_actions_for_summary(
-            summary,
-            first_open=first_open,
-            public_safe_compact_text=public_safe_compact_text,
-        ),
-        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
-        recommended_action=recommended_action_for_summary(summary),
-        agent_id=replan_agent_id,
-        extra_fields=extra_fields_for_summary(summary),
-    )
-    if summary.dead_monitor:
-        result["dead_monitor_detector"] = {
-            "schema_version": dead_monitor_repeat_schema_version,
-            "monitor_target_id": summary.dead_monitor.get("monitor_target_id"),
-            "run_count": summary.dead_monitor.get("run_count"),
-            "threshold": summary.dead_monitor.get("threshold"),
-            "required_resolution": [
-                "watch_lane_expiry",
-                "blocker",
-                "todo_supersede",
-                "successor_runnable_todo",
-            ],
-        }
-    return result
+    return cast(Payload, obligation)
 
 
 def build_autonomous_replan_obligation_payload(
@@ -254,26 +269,34 @@ def build_autonomous_replan_obligation_payload(
     rearmed_after_obligation_id: str | None = None,
     extra_fields: PayloadView | None = None,
 ) -> Payload:
-    payload: Payload = {
-        "schema_version": schema_version,
-        "required": True,
-        "stall_threshold": stall_threshold,
-        "trigger_count": trigger_count,
-        "triggers": triggers if isinstance(triggers, list) else list(triggers),
-        "guidance_actions": (
-            guidance_actions if isinstance(guidance_actions, list) else list(guidance_actions)
-        ),
-        "todo_actions": todo_actions if isinstance(todo_actions, list) else list(todo_actions),
-        "stop_condition": stop_condition,
-        "recommended_action": recommended_action,
-    }
-    if include_agent_id or agent_id is not None:
-        payload["agent_id"] = agent_id
-    if extra_fields:
-        payload.update(extra_fields)
-    if rearmed_after_obligation_id is not None:
-        payload["rearmed_after_obligation_id"] = rearmed_after_obligation_id
-    return ensure_replan_novelty_policy(payload)
+    response = effect_runtime_projection_result(
+        _OBLIGATION_POLICY_METHOD,
+        {
+            "schema_version": _OBLIGATION_REQUEST_SCHEMA,
+            "operation": "build_payload",
+            "schema_version_value": schema_version,
+            "stall_threshold": stall_threshold,
+            "trigger_count": trigger_count,
+            "triggers": [_to_plain_json(item) for item in triggers],
+            "guidance_actions": list(guidance_actions),
+            "todo_actions": [_to_plain_json(item) for item in todo_actions],
+            "stop_condition": stop_condition,
+            "recommended_action": recommended_action,
+            "agent_id": agent_id,
+            "include_agent_id": include_agent_id,
+            "rearmed_after_obligation_id": rearmed_after_obligation_id,
+            "extra_fields": (
+                _to_plain_json(extra_fields) if extra_fields is not None else None
+            ),
+        },
+    )
+    obligation = response.get("obligation")
+    if not isinstance(obligation, dict):
+        raise RuntimeError(
+            "work_item.autonomous_replan_obligation.evaluate(build_payload) "
+            "returned non-object obligation"
+        )
+    return cast(Payload, obligation)
 
 
 def autonomous_replan_obligation_from_runs(

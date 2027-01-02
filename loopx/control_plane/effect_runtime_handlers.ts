@@ -1013,6 +1013,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/autonomous_replan_policy_rules.ts"), ({evaluateAutonomousReplanPolicy}) => evaluateAutonomousReplanPolicy),
     ],
     [
+      "work_item.autonomous_replan_obligation.evaluate",
+      lazyHandler(() => import("./work_items/autonomous_replan_obligation_policy.ts"), ({evaluateAutonomousReplanObligationPolicy}) => evaluateAutonomousReplanObligationPolicy),
+    ],
+    [
       "work_item.progress_observation.evaluate",
       lazyHandler(() => import("./work_items/progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
     ],
