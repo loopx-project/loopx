@@ -891,7 +891,21 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     cases["test_1.py"] += "def value(): return 1\n"
     cases["test_4.py"] += "from test_1 import value as shared\n"
     cases["test_7.py"] = "def test_7():\n    from test_4 import shared\n    assert shared() == 1\n"
-    cases["conftest.py"] = "def shared_input():\n    import test_3\n    return test_3\n"
+    cases["collection_helper.py"] = "VALUE = 1"
+    cases["conftest.py"] = """from pathlib import Path
+
+def shared_input():
+    import test_3
+    return test_3
+
+def pytest_collection_finish(session):
+    if session.config.option.collectonly:
+        import collection_helper
+        assert collection_helper.VALUE == 1
+        from importlib.util import cache_from_source
+        marker = Path(__file__).parents[2] / "collection-cache"
+        marker.write_text(str(Path(cache_from_source(collection_helper.__file__)).exists()))
+"""
     repo = _clean_release_repo(tmp_path, cases)
     out = tmp_path / "results"
     args = ["--repo-root", str(repo), "--output-dir", str(out)]
@@ -906,6 +920,7 @@ def test_release_rechecks_only_affected_partitions(tmp_path: Path) -> None:
     (repo / "tests/test_0.py").write_text("def test_0(): assert 1\n", encoding="utf-8")
     _git(repo, "commit", "-am", "single test fix")
     after = run()
+    assert (tmp_path / "collection-cache").read_text() == "False"
     assert len(before) == 4 and sum(row["resumed"] for row in after) == 3
     assert all(row["source"] == old for row in after if row["resumed"])
     assert all(row["resumed"] for row in run())
@@ -1068,6 +1083,47 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert receipt["status"] == "passed"
     assert receipt["summary"] == {"passed_count": 1, "failed_count": 0, "skipped_count": 1}
     assert str(tmp_path) not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("caller_cache", [False, True])
+def test_release_checks_current_source_despite_stale_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_cache: bool,
+) -> None:
+    import py_compile
+
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "values.py": "def value(): return 1\n",
+        "test_value.py": "from values import value\ndef test_value(): assert value() == 1\n",
+    })
+    helper = repo / "tests/values.py"
+    # A checkout can replace a file within one second without changing its size.
+    stamp = int(helper.stat().st_mtime)
+    prefix = str(tmp_path / "caller") if caller_cache else None
+    if prefix:
+        monkeypatch.setenv("PYTHONPYCACHEPREFIX", prefix)
+    else:
+        monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    with monkeypatch.context() as compiler:
+        compiler.setattr(sys, "pycache_prefix", prefix)
+        cache = Path(py_compile.compile(
+            str(helper), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        ))
+    original = cache.read_bytes()
+    helper.write_text("def value(): return 2\n", encoding="utf-8")
+    os.utime(helper, (stamp, stamp))
+    _git(repo, "commit", "-am", "break imported helper")
+
+    out = tmp_path / "out"
+    assert main([
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--no-resume", "--no-keep-failed-namespaces",
+    ]) == 1
+    assert cache.read_bytes() == original
+    receipt = json.loads((out / "receipt-pytest.json").read_bytes())
+    assert receipt["status"] == "failed" and receipt["summary"]["failed_count"] == 1
+    assert "assert 2 == 1" in (out / "pytest-shard-1.xml").read_text(encoding="utf-8")
 
 
 def test_release_cannot_drop_a_collected_failure_before_splitting(
