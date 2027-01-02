@@ -42,6 +42,44 @@ from .context_usage import context_usage_from_oar_result
 EventSink = Callable[[str, dict[str, Any]], None]
 
 
+_OAR_TIMEOUT_PUBLIC_SUMMARIES: dict[str, str] = {
+    "oar_host_startup_timeout": "turn timed out while starting the runtime host.",
+    "oar_open_timeout": "turn timed out while opening the runtime session.",
+    "oar_prompt_timeout": "turn timed out waiting for the runtime.",
+    "oar_host_startup_failed": "runtime host failed to start.",
+}
+
+
+def public_oar_startup_summary(label: str, exc: OarHostError | OSError) -> str:
+    """Return a user-safe startup summary without daemon stderr details.
+
+    Startup failures can embed local paths and tracebacks in ``exc.message``;
+    only the typed code and an allow-listed public sentence are surfaced.
+    """
+    code = getattr(exc, "code", None)
+    reason = _OAR_TIMEOUT_PUBLIC_SUMMARIES.get(code or "")
+    if reason:
+        return f"{label} OAR session could not start: {reason}"
+    if isinstance(exc, OSError):
+        return f"{label} OAR session could not start: {type(exc).__name__}."
+    return f"{label} OAR session could not start: {code or 'provider_error'}."
+
+
+def classify_oar_timeout(
+    exc: OarHostError,
+    *,
+    label: str,
+    hard_expired: bool,
+) -> tuple[str, str]:
+    """Classify an OAR timeout without misreporting non-idle timeouts or leaking internals."""
+    if exc.code == "oar_idle_timeout":
+        return "idle_timeout", f"{label} turn stopped producing activity."
+    if hard_expired:
+        return "hard_timeout", f"{label} turn reached its hard time limit."
+    reason = _OAR_TIMEOUT_PUBLIC_SUMMARIES.get(exc.code, "turn timed out.")
+    return "executor_timeout", f"{label} {reason}"
+
+
 def _oar_chat_error(
     label: str,
     summary: str,
@@ -353,7 +391,7 @@ class OarChatAdapter:
                 self._unhealthy = True
                 raise _oar_chat_error(
                     self.display_name,
-                    f"{self.display_name} OAR session could not start: {exc}",
+                    public_oar_startup_summary(self.display_name, exc),
                     error_code=exc.failure_kind or exc.code,
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
@@ -681,6 +719,11 @@ class OarChatAdapter:
         idle_timeout = self.idle_timeout_sec
         if idle_timeout is None and self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit":
             idle_timeout = _agy_idle_override()
+        hard_deadline = (
+            time.monotonic() + self.hard_timeout_sec
+            if self.hard_timeout_sec is not None
+            else None
+        )
         try:
             prompt_result = turn.prompt(
                 client,
@@ -702,6 +745,7 @@ class OarChatAdapter:
                 self._unhealthy = True
                 raise self._unconfirmed_timeout_error(turn.id, cause=exc)
             if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                timeout_observed_at = time.monotonic()
                 if not self._confirm_session_turn_stopped(client, session_key):
                     turn.mark_unconfirmed(client, session_key)
                     self._unhealthy = True
@@ -712,12 +756,15 @@ class OarChatAdapter:
                     self._unhealthy = True
                 # Cancellation/terminal state is confirmed; keep the persistent
                 # OAR session healthy for subsequent turns.
-                hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
-                error_code = "hard_timeout" if hard_expired else "idle_timeout"
-                summary = (
-                    f"{self.display_name} turn reached its hard time limit."
-                    if hard_expired
-                    else f"{self.display_name} turn stopped producing activity."
+                hard_expired = (
+                    exc.code != "oar_idle_timeout"
+                    and hard_deadline is not None
+                    and timeout_observed_at >= hard_deadline
+                )
+                error_code, summary = classify_oar_timeout(
+                    exc,
+                    label=self.display_name,
+                    hard_expired=hard_expired,
                 )
                 raise CodexChatTimeoutError(
                     summary,
