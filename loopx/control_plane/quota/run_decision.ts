@@ -231,6 +231,7 @@ export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: num
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
   priorDelegation?: unknown; pendingDelegation?: unknown; retryAfterSeconds?: number;
+  strideValidationFailed?: boolean;
 } | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
@@ -249,7 +250,13 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
     // Its Goal digest excludes receiver-local requests. Compare the same
     // scoped inbox projection from both grants, without minting a new obligation.
     if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) {
-      if (rejected.retryAfterSeconds === undefined) return {};
+      if (rejected.retryAfterSeconds === undefined) {
+        // A stride validation mismatch is the model's malformed review, not
+        // stale evidence: honor one bounded self-correction wake carrying the
+        // recovery stride_hint before the quiet-wait backoff resumes.
+        if (rejected.strideValidationFailed === true && attempt === 1) return {recheck_after_seconds: 0};
+        return {};
+      }
       minDelaySeconds = rejected.retryAfterSeconds;
     } else if (attempt === 1) {
       // Honor fresh evidence once. Subsequent reviews still back off.

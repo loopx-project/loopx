@@ -94,6 +94,20 @@ test("another Todo's activity cannot establish execution or benefit of the decla
     planned_work: [{todo_id: "todo-experiment", current: {status: "open"}, observation_refs: []}]}}), null);
 });
 
+test("a delivered Todo-less work-lane observation resolves the review", () => {
+  const previous = "replan-decision-" + "b".repeat(24);
+  // Managed inbox work-lane turns deliver observations with no linked Todo.
+  const context = {decision_followthrough: {previous_decision: {evidence_ref: previous, todo_id: "todo-retained"},
+    observations: [{evidence_ref: "evidence:inbox"}],
+    periodic_retention: {todo_ids: ["todo-retained"]}}};
+  const review = {reference_decision_ref: previous, adoption: "not_executed", information_gain: "unknown",
+    goal_gain: "unknown", evidence_refs: ["evidence:inbox"], lesson: "The inbox lane consumed the window."};
+  const decision = {...proposal, previous_review: review};
+  // The control plane delivered this observation; citing it must not wedge
+  // the session with a self-contradicting resolution demand.
+  assert.equal(strideReviewMismatch(decision, context), null);
+});
+
 test("Explore review keeps bare lowercase digest revisions and unavailable null distinct", () => {
   const explore = {disposition: "deferred", considered_refs: [], reason: "Scoped later."};
   for (const revision of ["0123456789abcdef".repeat(4), null]) {

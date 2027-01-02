@@ -1238,6 +1238,9 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
       context: observed.context, deliveredContext: observed.delivered,
       priorDelegation: observed.pending_delegation, pendingDelegation, retryAfterSeconds,
+      strideValidationFailed: result.error_code === "stride_review_basis_mismatch"
+        || String(result.error ?? "").includes("stride_review_basis_mismatch")
+        || String(result.reason ?? "").includes("stride_review_basis_mismatch"),
     });
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null) return {};
