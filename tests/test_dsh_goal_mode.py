@@ -517,6 +517,22 @@ def test_parse_model_json_ignores_incidental_prose_json_and_picks_last_turn_resu
     )
 
 
+def test_prose_result_cannot_settle_after_an_incomplete_replacement() -> None:
+    parse = turn_host_adapter.parse_model_json
+    done = '{"result_kind":"validated_completion","summary":"ready"}'
+    draft = "Checking readiness.\n" + done
+    wait = '{"result_kind":"wait","next_action":"Check again."}'
+    for prefix in (draft, "Checking readiness.\n```json\n" + done[:-1] + ",}\n```\n"):
+        for tail in (wait[:-1], '\n```json\n' + wait[:22], '{ "summary": "later", "result_kind":', wait + "}}}"):
+            candidate = parse(prefix + tail)
+            assert candidate is None
+            result = turn_host_adapter.build_result(_signed_request(), candidate)
+            assert (result["result_kind"], result["classification"]) == ("wait", "no_typed_host_result")
+
+    assert parse(draft + wait) == json.loads(wait)
+    assert parse(draft + ' Status {"ok":true}. Example `{"result_kind":`') == json.loads(done)
+
+
 def test_parse_model_json_collapses_only_identical_whole_turn_echoes() -> None:
     parse = turn_host_adapter.parse_model_json
     result = {"result_kind": "validated_progress", "summary": 'same }{ "quoted"', "work_evidence": ["one"]}
