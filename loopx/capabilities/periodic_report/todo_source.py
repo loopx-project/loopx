@@ -17,6 +17,7 @@ from ...control_plane.todos.active_state_todo_parser import parse_active_state_t
 from ...history import load_index_snapshot, load_registry
 from ...paths import resolve_runtime_root
 from ...registry import find_registry_goal, resolve_state_file
+from .periodic_report_regular_file_io import read_regular_text
 
 
 def read_report_source_history(
@@ -74,7 +75,7 @@ def read_report_todo_source(
     if state_path is None:
         raise ValueError("periodic-report active state is unavailable")
     fields = parse_active_state_todos(
-        state_path.read_text(encoding="utf-8"),
+        read_regular_text(state_path, encoding="utf-8", reject_hardlinks=False),
         goal=dict(goal),
         state_path=state_path,
         item_limit=None,

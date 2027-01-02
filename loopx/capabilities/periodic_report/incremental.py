@@ -9,8 +9,9 @@ from typing import Any
 
 from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock
-from ...registry import atomic_write_json, read_json
+from ...registry import atomic_write_json
 from ...control_plane.digest_envelope import sha256_envelope
+from .periodic_report_regular_file_io import read_regular_json
 
 
 PUBLICATION_CANDIDATE_SCHEMA = "periodic_report_publication_candidate_v0"
@@ -236,9 +237,10 @@ def read_periodic_report_goal_publication_cursors(
 def _read_periodic_report_publication_cursor_path(
     *, path: Path, goal_id: str, agent_id: str
 ) -> dict[str, Any] | None:
-    if not path.is_file():
+    try:
+        value = read_regular_json(path)
+    except FileNotFoundError:
         return None
-    value = read_json(path)
     if not isinstance(value, Mapping):
         raise ValueError("periodic-report publication cursor must be an object")
     cursor = normalize_periodic_report_publication_cursor(value)
@@ -410,7 +412,7 @@ def find_periodic_report_publication_candidate(
     if not root.is_dir():
         return None
     for path in root.glob("**/publication-candidate.json"):
-        value = read_json(path)
+        value = read_regular_json(path)
         if not isinstance(value, Mapping):
             raise ValueError("periodic-report publication candidate must be an object")
         if (

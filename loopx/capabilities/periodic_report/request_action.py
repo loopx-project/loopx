@@ -19,6 +19,10 @@ from ...registry import atomic_write_json, find_registry_goal
 from .field_shapes import REPORT_IDENTITY_PATTERN
 from .machine_defaults import resolve_goal_periodic_report_subscription
 from .machine_store import read_periodic_report_machine_defaults
+from .periodic_report_regular_file_io import (
+    read_regular_json,
+    reject_symlink_or_non_regular_if_exists,
+)
 from .presets import build_periodic_report_preset_activation
 
 
@@ -339,7 +343,7 @@ def _request_profile(
 
 def _load_request_entry(path: Path) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = read_regular_json(path)
     except (OSError, json.JSONDecodeError):
         return None
     if (
@@ -367,7 +371,7 @@ def _matching_request_entries(
         return []
     matches: list[dict[str, Any]] = []
     for path in sorted(directory.iterdir()):
-        if not path.is_file() or not _REQUEST_FILE_RE.fullmatch(path.name):
+        if not _REQUEST_FILE_RE.fullmatch(path.name):
             continue
         entry = _load_request_entry(path)
         source_receipt = entry.get("source_receipt") if entry is not None else None
@@ -445,8 +449,12 @@ def record_periodic_report_request(
         source_ref=opaque_ref,
     )
     path = _request_path(runtime_root, goal_id, request_id)
-    existing = existing or (_load_request_entry(path) if path.is_file() else None)
-    if path.is_file() and existing is None:
+    try:
+        path_present = reject_symlink_or_non_regular_if_exists(path, reject_hardlinks=True) is not None
+    except OSError as exc:
+        raise ValueError("periodic-report request journal entry is invalid") from exc
+    existing = existing or (_load_request_entry(path) if path_present else None)
+    if path_present and existing is None:
         raise ValueError("periodic-report request journal entry is invalid")
     if existing is not None:
         _validate_request_replay(
@@ -506,8 +514,15 @@ def record_periodic_report_request(
     journal_status = "pending"
     if execute:
         with exclusive_file_lock(path, operation="periodic_report_request"):
-            concurrent = _load_request_entry(path) if path.is_file() else None
-            if path.is_file() and concurrent is None:
+            try:
+                concurrent_present = (
+                    reject_symlink_or_non_regular_if_exists(path, reject_hardlinks=True)
+                    is not None
+                )
+            except OSError as exc:
+                raise ValueError("periodic-report request journal entry is invalid") from exc
+            concurrent = _load_request_entry(path) if concurrent_present else None
+            if concurrent_present and concurrent is None:
                 raise ValueError("periodic-report request journal entry is invalid")
             if concurrent is None:
                 atomic_write_json(path, entry)
@@ -548,7 +563,7 @@ def periodic_report_request_intents(
         return []
     intents: list[dict[str, Any]] = []
     for path in sorted(directory.iterdir()):
-        if not path.is_file() or not _REQUEST_FILE_RE.fullmatch(path.name):
+        if not _REQUEST_FILE_RE.fullmatch(path.name):
             continue
         entry = _load_request_entry(path)
         if (

@@ -5,11 +5,10 @@ it never acknowledges, accepts, executes a model, or advances a delivery cursor.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
-import os
 import re
-import stat
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -26,6 +25,7 @@ from ...control_plane.todos.mutation_api import add_goal_todo
 from ...file_lock import exclusive_file_lock
 from ...registry import atomic_write_json
 from .bindings import build_periodic_report_generation_bundle
+from .periodic_report_regular_file_io import read_regular_bytes, read_regular_json
 
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024
 
@@ -215,12 +215,14 @@ def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
         raise ValueError("This Todo does not own a report review")
     row = rows[0]
     path = _path(runtime_root, goal_id, row["bundle_sha256"])
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("Report bundle must be a regular file")
-        data = handle.read(MAX_BUNDLE_BYTES + 1)
-    if len(data) > MAX_BUNDLE_BYTES:
-        raise ValueError("Report bundle exceeds its reading bound")
+    try:
+        data = read_regular_bytes(path, max_bytes=MAX_BUNDLE_BYTES)
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError("Report bundle exceeds its reading bound") from exc
+        if exc.errno == errno.EINVAL:
+            raise ValueError("Report bundle must be a regular file") from exc
+        raise
     material = json.loads(data)
     if hashlib.sha256(_encoded(material)).hexdigest() != row["bundle_sha256"]:
         raise ValueError("Report edition changed; original review cannot be reused")
@@ -322,7 +324,10 @@ def _publish_steward_review(*, runtime_root: Path, goal_ref: dict[str, str], row
     if not session or not isinstance(session.get("steward_context"), dict):
         raise ValueError("The authorized Steward conversation is unavailable")
     with exclusive_file_lock(receipt, operation="publish_steward_report_review"):
-        prior = json.loads(receipt.read_bytes()) if receipt.exists() else None
+        try:
+            prior = read_regular_json(receipt)
+        except FileNotFoundError:
+            prior = None
         if prior is not None and prior.get("identity") != identity:
             raise ValueError("A previous report delivery is bound to another authorization")
         with bindings.input_context(session["steward_context"], origin="web", session=session, store=store) as resolved:

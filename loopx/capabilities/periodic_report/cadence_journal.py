@@ -16,6 +16,7 @@ from .field_shapes import REPORT_IDENTITY_PATTERN
 from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock, try_exclusive_file_lock
 from ...registry import atomic_write_json
 from .cadence import report_cadence_next_due_at, report_cadence_window
+from .periodic_report_regular_file_io import read_regular_json
 from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 from ...control_plane.digest_envelope import sha256_envelope
 
@@ -90,11 +91,12 @@ def read_cadence_journal(*, runtime_root: Path, goal_id: str) -> dict[str, Any] 
 
 
 def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
     # Invalid durable state must surface a failure, never look like an empty
     # journal: treating corruption as absence would create a second report.
-    value = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        value = read_regular_json(path)
+    except FileNotFoundError:
+        return None
     fields = {
         "schema_version", "goal_id", "window", "admitted_at", "publication",
     }
@@ -440,11 +442,13 @@ def _admission_archive_id(entry: Mapping[str, object]) -> str:
 def _archive_predecessor(path: Path, previous: dict[str, Any]) -> str:
     identity = _admission_archive_id(previous)
     archive = path.parent / "superseded-cadence" / (identity + ".json")
-    if archive.exists():
-        if json.loads(archive.read_text(encoding="utf-8")) != previous:
-            raise ValueError("cadence predecessor archive conflicts with active window")
-    else:
+    try:
+        existing = read_regular_json(archive)
+    except FileNotFoundError:
         atomic_write_json(archive, previous)
+    else:
+        if existing != previous:
+            raise ValueError("cadence predecessor archive conflicts with active window")
     return identity
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from .blocker_digest import (
     render_blocker_digest_markdown,
 )
 from .core import TRIGGER_DECISION_SCHEMA, build_periodic_report_run
+from .periodic_report_regular_file_io import read_regular_bytes
 from .machine_defaults import (
     SUBSCRIPTION_ERROR_SCHEMA,
     PeriodicReportSubscriptionConfigurationError,
@@ -113,10 +115,16 @@ def _load_json_object(path_text: str, limit: int) -> dict[str, Any]:
     if path_text == "-":
         text = _read_stdin_text(limit, label)
     else:
-        with Path(path_text).expanduser().open("rb") as source:
-            raw = source.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError(f"{label} exceeds the {limit}-byte limit")
+        try:
+            raw = read_regular_bytes(
+                Path(path_text).expanduser(),
+                max_bytes=limit,
+                reject_hardlinks=False,
+            )
+        except OSError as exc:
+            if exc.errno == errno.EFBIG:
+                raise ValueError(f"{label} exceeds the {limit}-byte limit") from exc
+            raise
         text = raw.decode("utf-8")
     payload = json.loads(text)
     if not isinstance(payload, dict):
