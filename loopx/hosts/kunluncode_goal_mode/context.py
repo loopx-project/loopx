@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from loopx.file_lock import exclusive_file_lock
-from loopx.goal_mode_context import find_registry, resolve_goal_context
+from loopx.hosts.goal_mode_context import find_registry, resolve_goal_context
 from loopx.registry import atomic_write_json
 
 

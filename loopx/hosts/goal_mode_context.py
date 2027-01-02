@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
-    "load_registry": (".history", "load_registry"),
+    "load_registry": ("..history", "load_registry"),
 }
 
 

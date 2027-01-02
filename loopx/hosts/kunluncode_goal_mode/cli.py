@@ -17,7 +17,7 @@ from loopx.control_plane.projects.registry_codec import (
     mutate_project_registry,
     require_runtime_compatible_project_registry,
 )
-from loopx.goal_mode_context import registered_agent_ids
+from loopx.hosts.goal_mode_context import registered_agent_ids
 from loopx.hosts.kunluncode_goal_mode import DEFAULT_AGENT_ID, MCP_SERVER_NAME
 from loopx.hosts.kunluncode_goal_mode.app_server import build_app_server_command
 from loopx.hosts.kunluncode_goal_mode.context import goal_context, write_binding
