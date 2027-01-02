@@ -175,3 +175,71 @@ with open(os.environ["FIXTURE_TRACE"], "a") as trace:
         "login_matches": True,
     })
     assert result["accounts"][0]["availability"] == expected
+
+
+@pytest.mark.parametrize(
+    "change,eligible",
+    [
+        pytest.param({"rateLimitsByLimitId": ["discard-this"]}, False, id="invalid-bucket-map"),
+        pytest.param({"rateLimitsByLimitId": False}, False, id="invalid-false-bucket-map"),
+        pytest.param({"rateLimitsByLimitId": {"codex": {
+            "primary": {"usedPercent": 1}, "secondary": "discard-this",
+        }}}, False, id="invalid-secondary"),
+        pytest.param({"rate_limit": {"primary_window": [], "secondary_window": {"used_percent": 1}}},
+                     False, id="invalid-wham-primary"),
+        pytest.param({"rateLimitsByLimitId": None}, True, id="legacy-null-map"),
+        pytest.param({"rate_limit": {"primary_window": {"used_percent": 1}, "secondary_window": None}},
+                     True, id="wham-single-window"),
+    ],
+)
+def test_malformed_quota_cannot_win_desktop_or_saved_conversation_failover(change, eligible) -> None:
+    import json
+
+    # A valid legacy snapshot must not mask a broken multi-bucket response.
+    payload = {} if "rate_limit" in change else {"rateLimits": {"primary": {"usedPercent": 1}}}
+    usage = native_host.quota_fields({**payload, **change})
+    assert "discard-this" not in json.dumps(usage)
+    policy = {"enabled": True, "slots": ["current", "candidate", "reserve"], "cooldown_seconds": 0,
+              "managed_subscription_failover": True}
+
+    def sample(slot, usage):
+        return {"slot": slot, "observed_at": 1000, "status": "ok", "usage": usage}
+
+    decision = native.policy({
+        "now": 1000, "policy": policy, "active": "current", "last_switch_at": None,
+        "login_matches": True, "recovery_required": False,
+        "observations": [
+            sample("current", {"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 2000},
+                                               "credits": {"hasCredits": False}}}),
+            sample("candidate", usage),
+            sample("reserve", {"rateLimits": {"primary": {"usedPercent": 40}}}),
+        ],
+    })
+    route = native.policy({
+        "operation": "conversation-subscriptions", "now": 1000, "preferred": "current",
+        "native": {"policy": policy, "slots": policy["slots"], "accounts": decision["accounts"],
+                   "observer": {"state": "healthy"}, "action": "client_changed", "api_active": False,
+                   "login_matches": True, "recovery_required": False},
+    })
+    target = "candidate" if eligible else "reserve"
+    assert decision["accounts"][1]["availability"] == ("available" if eligible else "unknown")
+    assert (decision["action"], decision["target"]) == ("switch", target)
+    assert route == {"slots": ["candidate", "reserve"] if eligible else ["reserve"], "fallback": target}
+
+
+@pytest.mark.parametrize("change", [{"rateLimitsByLimitId": []}, {"rateLimits": {"secondary": False}}])
+def test_malformed_quota_cannot_authorize_api_fallback(change) -> None:
+    exhausted = {"primary": {"usedPercent": 100, "resetsAt": 2000}, "credits": {"hasCredits": False}}
+    for response, expected in [
+        ({"rateLimits": exhausted}, ("exhausted", "switch", "openai-api")),
+        ({"rateLimits": {**exhausted, **change.get("rateLimits", {})},
+          "rateLimitsByLimitId": change.get("rateLimitsByLimitId")}, ("unknown", "quota_unknown", None)),
+    ]:
+        result = native.policy({
+            "now": 1000, "active": "current", "last_switch_at": None, "login_matches": True,
+            "recovery_required": False, "api": {"slot": "openai-api", "ready": True},
+            "policy": {"enabled": True, "slots": ["current"], "cooldown_seconds": 0, "api_fallback": True},
+            "observations": [{"slot": "current", "status": "ok", "observed_at": 995,
+                              "usage": native_host.quota_fields(response)}],
+        })
+        assert (result["accounts"][0]["availability"], result["action"], result["target"]) == expected

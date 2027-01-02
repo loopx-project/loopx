@@ -975,8 +975,11 @@ def quota_fields(value: dict, *, plan_type: object = None) -> dict:
         result = {k: raw[k] for k in ("allowed", "limit_reached") if k in raw}
         for key in ("primary", "secondary", "primary_window", "secondary_window"):
             item = raw.get(key)
-            if isinstance(item, dict):
-                result[key] = {k: item[k] for k in ("usedPercent", "resetsAt", "used_percent", "reset_at") if k in item}
+            if item is None:
+                continue
+            # Preserve a malformed window as an unmeasured one without forwarding its contents.
+            window = item if isinstance(item, dict) else {}
+            result[key] = {k: window[k] for k in ("usedPercent", "resetsAt", "used_percent", "reset_at") if k in window}
         if isinstance(raw.get("credits"), dict):
             result["credits"] = {k: raw["credits"][k] for k in
                                  ("hasCredits", "has_credits", "balance", "unlimited") if k in raw["credits"]}
@@ -985,8 +988,9 @@ def quota_fields(value: dict, *, plan_type: object = None) -> dict:
     result = {k: limits(value[k]) for k in ("rateLimits", "rate_limit") if k in value}
     envelope_plans = (value.get("plan_type"), value.get("planType"))
     buckets = value.get("rateLimitsByLimitId")
-    if isinstance(buckets, dict):
-        codex = buckets.get("codex")
+    if buckets is not None:
+        # An invalid bucket map cannot establish capacity through the legacy snapshot.
+        codex = buckets.get("codex") if isinstance(buckets, dict) else None
         result["rateLimitsByLimitId"] = {"codex": limits(codex)}
         # Keep entitlement tied to the same bucket as the selected quota windows.
         codex_plan = codex.get("planType") if isinstance(codex, dict) else None
