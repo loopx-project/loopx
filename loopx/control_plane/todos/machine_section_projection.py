@@ -8,7 +8,7 @@ readable Markdown syntax is regenerated and then parsed back for parity.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, cast
+from typing import Any
 
 import hashlib
 import json
@@ -50,6 +50,7 @@ from .projection_document import (
     _compact_record_for_bounded_active_view as _compact_record_for_bounded_active_view,
     _compact_record_for_bounded_active_view_with_omissions as _compact_record_for_bounded_active_view_with_omissions,
     _extract_frontmatter_goal_id as _extract_frontmatter_goal_id,
+    _project_bounded_active_role_records as _project_bounded_active_role_records,
     _select_bounded_active_role_records as _select_bounded_active_role_records,
     format_sqlite_active_omission_pointer_comment as format_sqlite_active_omission_pointer_comment,
     format_sqlite_archive_pointer_comment as format_sqlite_archive_pointer_comment,
@@ -536,40 +537,33 @@ def render_canonical_todo_sections(
         if isinstance(goal_id, str) and goal_id.strip()
         else _extract_frontmatter_goal_id(markdown)
     )
-    query_goal_id = resolved_goal_id or "<goal-id>"
     omitted_done_total = 0
     by_role: dict[str, list[dict[str, object]]] = {}
     omitted_active_by_role: dict[str, list[dict[str, object]]] = {
+        role: [] for role in TODO_SECTION_HEADINGS
+    }
+    role_pointer_comments_by_role: dict[str, list[str]] = {
         role: [] for role in TODO_SECTION_HEADINGS
     }
     omitted_active_records: list[dict[str, object]] = []
     for role in TODO_SECTION_HEADINGS:
         role_records = raw_active_by_role[role]
         if bounded_active_view:
-            selected_role_records, omitted_count = _select_bounded_active_role_records(
+            (
+                compacted_role_records,
+                omitted_count,
+                role_omitted_entries,
+                role_pointers,
+            ) = _project_bounded_active_role_records(
                 role_records,
                 referenced_ids=referenced_active_ids,
+                goal_id=resolved_goal_id,
+                role=role,
             )
             omitted_done_total += omitted_count
-            compacted_role_records: list[dict[str, object]] = []
-            for record in selected_role_records:
-                compacted, omitted_fields = (
-                    _compact_record_for_bounded_active_view_with_omissions(record)
-                )
-                compacted_role_records.append(compacted)
-                if omitted_fields:
-                    todo_id = str(record.get("todo_id") or "")
-                    entry: dict[str, object] = {
-                        "todo_id": todo_id,
-                        "role": role,
-                        "omitted_fields": list(omitted_fields),
-                        "query": (
-                            f"loopx todo list --goal-id {query_goal_id} "
-                            f"--todo-id {todo_id}"
-                        ),
-                    }
-                    omitted_active_by_role[role].append(entry)
-                    omitted_active_records.append(entry)
+            omitted_active_by_role[role].extend(role_omitted_entries)
+            omitted_active_records.extend(role_omitted_entries)
+            role_pointer_comments_by_role[role].extend(role_pointers)
             by_role[role] = compacted_role_records
         else:
             by_role[role] = role_records
@@ -587,15 +581,7 @@ def render_canonical_todo_sections(
     section_digests: dict[str, str] = {}
     for role in TODO_SECTION_HEADINGS:
         role_pointer_comments = (
-            [
-                format_sqlite_active_omission_pointer_comment(
-                    goal_id=resolved_goal_id,
-                    role=role,
-                    todo_id=str(item["todo_id"]),
-                    omitted_fields=tuple(str(f) for f in cast(Iterable[object], item["omitted_fields"])),
-                )
-                for item in omitted_active_by_role[role]
-            ]
+            role_pointer_comments_by_role[role]
             if bounded_active_view
             else []
         )
