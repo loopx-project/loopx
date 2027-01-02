@@ -18,10 +18,13 @@ export const percentLabel = (value: number): string => `${(Math.floor(value * 10
 /** 1407594 ms -> 23m 28s, in the shared duration wording. */
 export function durationMsLabel(msValue: number): string {
   const secs = msValue / 1000;
-  if (secs < 60) return t('duration.seconds', secs < 10 ? secs.toFixed(1) : String(Math.round(secs)));
-  const minutes = Math.floor(secs / 60);
-  if (minutes < 60) return t('duration.minutes', minutes, Math.round(secs % 60));
-  return t('duration.hours', Math.floor(minutes / 60), minutes % 60, Math.round(secs % 60));
+  if (secs < 10) return t('duration.seconds', secs.toFixed(1));
+  // Round once, before splitting, so 119.7 s reads 2m 0s rather than 1m 60s.
+  const whole = Math.round(secs);
+  if (whole < 60) return t('duration.seconds', String(whole));
+  const minutes = Math.floor(whole / 60);
+  if (minutes < 60) return t('duration.minutes', minutes, whole % 60);
+  return t('duration.hours', Math.floor(minutes / 60), minutes % 60, whole % 60);
 }
 
 export const speedLabel = (tokPerSec: number, approx: boolean): string => {
