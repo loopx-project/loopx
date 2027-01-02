@@ -111,13 +111,81 @@ _MANAGED_RESULT_LABELS: dict[str, dict[str, str]] = {
 }
 
 
+_QUOTE_PAIRS: dict[str, str] = {
+    "`": "`",
+    '"': '"',
+    "\u201c": "\u201d",
+    "\u2018": "\u2019",
+    "\u300c": "\u300d",
+    "\u300e": "\u300f",
+}
+
+
+def _strip_quoted_spans(text: str) -> str:
+    """Remove inline quoted/code spans line-by-line so foreign quoted tokens do not hijack locale."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        buf: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            closer = _QUOTE_PAIRS.get(ch)
+            if closer is None and ch == "'" and (i == 0 or not line[i - 1].isascii() or not line[i - 1].isalpha()):
+                closer = "'"
+            if closer is not None:
+                end = line.find(closer, i + 1)
+                while closer == "'" and end != -1 and end + 1 < n and line[end + 1].isascii() and line[end + 1].isalpha():
+                    end = line.find(closer, end + 1)
+                if end != -1:
+                    buf.append(" ")
+                    i = end + 1
+                    continue
+            buf.append(ch)
+            i += 1
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
+def _has_script_char(text: str) -> bool:
+    return any(
+        (ch.isascii() and ch.isalpha()) or ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+        for ch in text
+    )
+
+
+def _count_ascii_words(text: str) -> int:
+    words = 0
+    run = 0
+    for ch in text:
+        if ch.isascii() and ch.isalpha():
+            run += 1
+        else:
+            if run >= 2:
+                words += 1
+            run = 0
+    if run >= 2:
+        words += 1
+    return words
+
+
 def _detect_display_locale(*texts: str) -> str:
     combined = "\n".join(t for t in texts if t)
-    if any("\u3040" <= ch <= "\u30ff" for ch in combined):
-        return "ja"
-    if any("\u4e00" <= ch <= "\u9fff" for ch in combined):
+    if not combined.strip():
         return "zh"
-    return "en" if combined.strip() else "zh"
+    unquoted = _strip_quoted_spans(combined)
+    active = unquoted if _has_script_char(unquoted) else combined
+    kana = sum(1 for ch in active if "\u3040" <= ch <= "\u30ff")
+    han = sum(1 for ch in active if "\u4e00" <= ch <= "\u9fff")
+    cjk = kana + han
+    if cjk == 0:
+        return "en"
+    latin_words = _count_ascii_words(active)
+    if latin_words >= 4 and latin_words > cjk * 2:
+        return "en"
+    if kana > 0 and (han == 0 or kana * 5 >= cjk):
+        return "ja"
+    return "zh"
 
 
 def _request_language_hint(

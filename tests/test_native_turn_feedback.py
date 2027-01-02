@@ -533,6 +533,32 @@ def test_request_language_hint_reads_real_authority_model_input_and_ignores_engl
     }
     assert _request_language_hint(v1_native_request, authority=replan_auth) == "持续打磨 Loop Workbench 移动端首屏体验"
 
+    # Quoted foreign tokens inside an English or Chinese Goal objective must not hijack display headings.
+    en_quoting_zh = 'Translate the user\'s button label “确认” and "取消" into English across the settings dialog'
+    en_quoting_ja = "Replace legacy 「進捗あり」 badge text in the English release checklist"
+    for en_hint in (en_quoting_zh, en_quoting_ja):
+        en_rendered = _managed_answer(
+            {"result_kind": "validated_progress", "summary": "Updated dialog copy.", "next_action": "Run smoke checks."},
+            context_text=en_hint,
+        )
+        assert en_rendered.startswith("**Progress**\n\nUpdated dialog copy."), en_rendered
+        assert "**Next step**\nRun smoke checks." in en_rendered
+
+    zh_quoting_ja = "把日文词条「進捗あり」和 `カタカナ` 校验收敛到统一多语言字典并补齐单测"
+    zh_rendered = _managed_answer(
+        {"result_kind": "validated_progress", "summary": "已完成字典收敛。", "next_action": "继续回归测试。"},
+        context_text=zh_quoting_ja,
+    )
+    assert zh_rendered.startswith("**已推进**\n\n已完成字典收敛。"), zh_rendered
+    assert "**下一步**\n继续回归测试。" in zh_rendered
+
+    ja_with_en = "Loop Workbench のモバイル画面で「Progress」表示の状態を確認する"
+    ja_rendered = _managed_answer(
+        {"result_kind": "validated_progress", "summary": "表示を確認しました。", "next_action": "レビュー待ち。"},
+        context_text=ja_with_en,
+    )
+    assert ja_rendered.startswith("**進捗あり**\n\n表示を確認しました。"), ja_rendered
+
 
 def test_original_progress_summary_is_a_bounded_typed_host_field():
     from loopx.capabilities.native_chat.managed_progress import _original_summary
