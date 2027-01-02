@@ -13,7 +13,6 @@ from tests.control_plane.test_dated_vision_wait_cli import (
     TODO,
     cli,
     fixture,
-    isolated_effect as isolated_effect,
 )
 
 
@@ -21,7 +20,6 @@ from tests.control_plane.test_dated_vision_wait_cli import (
 @pytest.mark.parametrize("advancement_policy", [None, "repeat_until_closed", "as_needed"])
 def test_cli_pr_merged_wait_triggers_vision_replan_instead_of_idle_spin(
     tmp_path: Path,
-    isolated_effect: object,
     provider: str,
     advancement_policy: str | None,
 ) -> None:
@@ -29,46 +27,14 @@ def test_cli_pr_merged_wait_triggers_vision_replan_instead_of_idle_spin(
         tmp_path,
         resume="pr_merged:loopx-project/loopx#9549",
     )
-    runs = runtime / f"goals/{GOAL}/runs"
-    saved_vision = runs / "vision.json"
-    run = json.loads(saved_vision.read_text(encoding="utf-8"))
-    patch = run["agent_vision"]["vision_patch"]
-    if advancement_policy is None:
-        patch.pop("advancement_policy", None)
-    else:
-        patch["advancement_policy"] = advancement_policy
-    saved_vision.write_text(json.dumps(run), encoding="utf-8")
-    (runs / "index.jsonl").write_text(
-        json.dumps({**run, "json_path": str(saved_vision)}) + "\n",
-        encoding="utf-8",
+    _assert_vision_replan(
+        registry, runtime, state, provider, advancement_policy, f"pr-wait-replan-{provider}-{advancement_policy}",
     )
-    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
-
-    rc, guard = cli(
-        registry,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL,
-        "--agent-id",
-        AGENT,
-        "--turn-instance-id",
-        f"pr-wait-replan-{provider}-{advancement_policy}",
-    )
-    assert rc == 0, guard
-    assert guard["effective_action"] == "autonomous_replan_required"
-    assert guard["should_run"] is True
-    assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert "vision_wait_state" not in guard["goal_frontier_projection"]
-    assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_cli_same_agent_blocked_prerequisite_does_not_park_ongoing_vision_via_successor(
     tmp_path: Path,
-    isolated_effect: object,
     provider: str,
 ) -> None:
     registry, runtime, state = fixture(tmp_path)
@@ -86,10 +52,23 @@ def test_cli_same_agent_blocked_prerequisite_does_not_park_ongoing_vision_via_su
         + "resume_when=todo_done:todo_blocked_prereq -->\n",
         encoding="utf-8",
     )
+    guard = _assert_vision_replan(
+        registry, runtime, state, provider, "repeat_until_closed", f"self-blocked-prereq-{provider}",
+    )
+    assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
+
+
+def _assert_vision_replan(
+    registry: Path, runtime: Path, state: Path, provider: str, advancement_policy: str | None, turn: str,
+) -> dict:
     runs = runtime / f"goals/{GOAL}/runs"
     saved_vision = runs / "vision.json"
     run = json.loads(saved_vision.read_text(encoding="utf-8"))
-    run["agent_vision"]["vision_patch"]["advancement_policy"] = "repeat_until_closed"
+    patch = run["agent_vision"]["vision_patch"]
+    if advancement_policy is None:
+        patch.pop("advancement_policy", None)
+    else:
+        patch["advancement_policy"] = advancement_policy
     saved_vision.write_text(json.dumps(run), encoding="utf-8")
     (runs / "index.jsonl").write_text(
         json.dumps({**run, "json_path": str(saved_vision)}) + "\n",
@@ -98,22 +77,22 @@ def test_cli_same_agent_blocked_prerequisite_does_not_park_ongoing_vision_via_su
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
 
     rc, guard = cli(
-        registry,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL,
-        "--agent-id",
-        AGENT,
-        "--turn-instance-id",
-        f"self-blocked-prereq-{provider}",
+        registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
+        "--agent-id", AGENT, "--turn-instance-id", turn,
     )
     assert rc == 0, guard
     assert guard["effective_action"] == "autonomous_replan_required"
     assert guard["should_run"] is True
     assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert "vision_wait_state" not in guard["goal_frontier_projection"]
-    assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
-    assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+    frontier = guard["goal_frontier_projection"]
+    assert "vision_wait_state" not in frontier
+    gap, = frontier["acceptance_gaps"]
+    assert gap["replan_trigger_source"] == "explicit_vision_trigger"
+    obligation = guard["autonomous_replan_obligation"]
+    trigger = obligation["triggers"][0]
+    assert trigger["kind"] == "vision_acceptance_gap"
+    assert trigger["agent_id"] == AGENT
+    assert trigger["vision_todo_ids"] == [TODO]
+    assert trigger.get("advancement_policy") == advancement_policy
+    assert guard["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"] == obligation["obligation_id"]
+    return guard
