@@ -14,6 +14,7 @@ import pytest
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
 from loopx.entrypoint import main
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
 from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
@@ -33,25 +34,33 @@ STOPPED_ACTIVATION = {"schema_version": "loopx_goal_activation_v1", "state": "st
 steward = steward_fixture
 
 
-def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
-                    validation_argv=None, legacy_command=None, candidate=None, read_only=False):
+@effect_runtime_request_scope()
+def _prepare_actor(steward, provider):
+    """Pin the fixture source only during setup. Each test still exercises fresh requests."""
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
     actor = managed.prepare(binding["binding_id"], session_id=sid,
         expected_plan_id=plan["plan_id"], execute=True)["actor"]
+    return sid, actor
+
+
+def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
+                    validation_argv=None, legacy_command=None, candidate=None, read_only=False):
+    _, actor = _prepare_actor(steward, provider)
     store, runtime, _, _, _, capture, _ = steward
     from loopx.agent_registry import load_goal_from_registry
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
     workspace = Path(goal["repo"])
-    session, _ = runtime.open_session(goal_id=actor["goal_id"], agent_id="codex", work_dir=workspace,
-        objective="Observe the original task", channel_id=f"goal.{actor['goal_id']}", mode="new",
-        managed_agent_id=actor["agent_id"])
-    turn, _ = runtime.submit_turn(session_id=session["session_id"], client_turn_id="original-question",
-        message="Inspect this source and retain our original conversation.", work_dir=workspace, objective="Observe the original task")
-    assert finish(runtime, turn)["status"] == "completed"
+    with effect_runtime_request_scope():
+        session, _ = runtime.open_session(goal_id=actor["goal_id"], agent_id="codex", work_dir=workspace,
+            objective="Observe the original task", channel_id=f"goal.{actor['goal_id']}", mode="new",
+            managed_agent_id=actor["agent_id"])
+        turn, _ = runtime.submit_turn(session_id=session["session_id"], client_turn_id="original-question",
+            message="Inspect this source and retain our original conversation.", work_dir=workspace, objective="Observe the original task")
+        assert finish(runtime, turn)["status"] == "completed"
     observation = workspace / "managed-source.txt"
     observation.write_text("ready")
     declaration = validation_argv or [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
@@ -1261,12 +1270,8 @@ def cli(runtime, *args):
 
 
 def prepare(steward, provider, tmp_path, monkeypatch):
-    store, runtime, _, transport, binding, capture, _ = steward
-    sid, managed = original(steward)
-    storage(runtime, provider)
-    plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(binding["binding_id"], session_id=sid,
-        expected_plan_id=plan["plan_id"], execute=True)["actor"]
+    sid, actor = _prepare_actor(steward, provider)
+    runtime = steward[1]
     added = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
         "--text", "Inspect the synthetic monitor source and retain its evidence.",
         "--claimed-by", "steward", "--action-kind", "observe",
