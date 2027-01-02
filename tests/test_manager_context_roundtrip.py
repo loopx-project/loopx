@@ -1453,6 +1453,91 @@ def test_return_commit_refreshes_session_hint_without_rewriting_original_message
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_external_progress_keeps_receipts_without_repeated_notifications(flow, native):
+    root, registry, store, create = flow
+    sent = []
+
+    def publish(route, session, turn, text):
+        sent.append(text.splitlines()[0])
+        return {"ok": True, "reply_verified": True}
+
+    def flush():
+        drain(root, registry, ChatSessionStore(root), publish)
+
+    for i in range(2):
+        session, _, receipt = create(True, native=native)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
+
+        def send(text, **options):
+            return report(root, "research", "worker", rid, "conclusion", text, **options)
+
+        work = {"summary": "Check on restart", "resume_when": "Runner available"}
+        send("Finding", remaining_work=work)
+        flush()
+        for step in range(2):
+            next_work = {"summary": f"Test {step}", "resume_when": f"Run {step} finishes"}
+            args = dict(update_id=f"sample-{step}", remaining_work=next_work)
+            assert send(f"Sample {step}", **args)["status"] == "progress_recorded"
+            assert send(f"Sample {step}", **args)["status"] == "progress_recorded"
+            flush()
+        assert sent == ["Finding", "Decision", "Changed", "Done"] * i + ["Finding"]
+        assert [s["status"] for s in reply_status(root, receipt)] == ["delivered", "superseded", "superseded"]
+        folder = _root(root) / "replies" / rid
+        last = json.loads((folder / "conclusion-00000002.json").read_text())
+        assert last["text"] == "Sample 1" and last["remaining_work"] == next_work
+        from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
+
+        tool = ManagerInspection(context={"goals": [{"goal_id": "research"}]},
+            registry_path=registry, runtime_root=root, owner_scope=False,
+            channel_id=session["channel_id"], scope_valid=lambda: True, record=lambda _: None)
+        [item] = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})["rows"]
+        assert item["inbox_state"] == "awaiting_conclusion" and item["remaining_work"] == next_work
+        for label, event in [("Decision", "decision_required"), ("Changed", "conclusion_changed")]:
+            send(label, update_id=event, remaining_work={**work, "owner_event": event})
+            flush()
+        send("Done", update_id="done")
+        flush()
+        flush()
+        assert sent == ["Finding", "Decision", "Changed", "Done"] * (i + 1)
+
+
+def test_progress_cannot_overtake_an_uncertain_return_or_another_worker(flow):
+    root, registry, store, create = flow
+    _, _, receipt = create(True)
+    rid = receipt["request_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
+    work = {"summary": "Check recovery", "resume_when": "After restart"}
+    report(root, "research", "worker", rid, "conclusion", "Finding", remaining_work=work)
+
+    def update(sample):
+        try:
+            return report(root, "research", "worker", rid, "conclusion", f"Run {sample}",
+                          remaining_work=work, expected_previous_result_key="conclusion")["status"]
+        except ValueError as error:
+            assert "partial result changed" in str(error)
+            return "stale"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(update, (1, 2))) == ["progress_recorded", "stale"]
+
+    with pytest.raises(ValueError):
+        report(root, "research", "worker", rid, "conclusion", "More", update_id="bad",
+               remaining_work={**work, "owner_event": "anything"})
+    report(root, "research", "worker", rid, "conclusion", "Done", update_id="done")
+    calls = []
+
+    def uncertain(*args):
+        calls.append(args[-1])
+        return {"ok": False, "external_write_performed": True, "reply_verified": False}
+
+    drain(root, registry, store, uncertain)
+    drain(root, registry, ChatSessionStore(root), uncertain)
+    assert len(calls) == 1 and calls[0].startswith("Finding")
+    assert [r["status"] for r in reply_status(root, receipt)][1:] == ["queued", "queued"]
+
+
 def test_result_update_does_not_overtake_unknown_external_delivery(flow, capsys):
     from loopx.cli import main
 

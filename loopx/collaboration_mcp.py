@@ -311,7 +311,8 @@ def register_collaboration_tools(server: FastMCP, root: Path, registry: Path, go
         "relative Goal-workspace files; a filename in text does not attach a file. "
         "Neither a blocker nor a returned result certifies completion of the work. "
         "For a partial result, supply remaining_work with summary and resume_when; "
-        "it stays visible for the receiver without creating a Todo or wakeup. "
+        "external follow-ups are recorded quietly unless remaining_work.owner_event is "
+        "conclusion_changed or decision_required for a changed conclusion or new owner decision. "
         "For a brief requiring repository_delivery, report the matching repository, full head "
         "and pr number (omit pr for current main) or the private patch handoff described in the request. "
         + conversation_answer_instruction()

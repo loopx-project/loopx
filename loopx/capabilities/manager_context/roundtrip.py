@@ -297,30 +297,15 @@ def report(
 
         decide_collaboration_lifecycle(scope, operation="result_publish", record=row, route=route)
         attachments = snapshot_result_files(root, scope, attachment_refs, workspace=workspace)
-    return {
-        **record_result(
-            root,
-            row,
-            phase,
-            text,
-            scope=scope,
-            route=route,
-            update_id=update_id,
-            attachments=attachments,
-            checked_output=checked_output,
-            request_revision=request_revision,
-            remaining_work=remaining_work,
-            expected_previous_result_key=expected_previous_result_key,
-            repository_delivery=repository_delivery,
-            repository_reader=_public_repository_read,
-            include_replay=private_return_only,
-        ),
-        "status": (
-            "queued_for_requester"
-            if route.get("kind") == "peer"
-            else "queued_for_original_conversation"
-        ),
-    }
+    result = record_result(
+        root, row, phase, text, scope=scope, route=route, update_id=update_id,
+        attachments=attachments, checked_output=checked_output, request_revision=request_revision,
+        remaining_work=remaining_work, expected_previous_result_key=expected_previous_result_key,
+        repository_delivery=repository_delivery, repository_reader=_public_repository_read,
+        include_replay=private_return_only,
+    )
+    status = "queued_for_requester" if route.get("kind") == "peer" else "queued_for_original_conversation"
+    return {**result, "status": "progress_recorded" if result.get("progress_only") else status}
 
 
 def _chat_return_files(root, route, path, reply, message, store, registry):

@@ -1011,6 +1011,21 @@ schedule execution or create a second completion state. The receiver retains the
 remainder under its existing authority; linked Todo status cannot resolve it.
 `resume_when` here describes a condition, unlike a typed Todo scheduler rule.
 
+For external manager conversations, the first partial conclusion on each request
+revision is sent. Later routine observations are retained with their full text
+and remaining work. The sender sees `progress_recorded`. After the predecessor
+is confirmed, the notification is marked `superseded` without a send or delivery
+claim. Use `--owner-event conclusion_changed` for a material change or
+`--owner-event decision_required` for a new owner decision. Managed and MCP
+callers set the same value in `remaining_work.owner_event`. Attachments,
+repository submissions, patch handoffs and final answers retain their delivery
+path. Peer results and existing queued publications keep their original behavior.
+
+外部管家对话按委托版本发送首次阶段结论。后续常规验证记录保留在收件箱，
+不逐条提醒。实质结论改变时使用 `--owner-event conclusion_changed`，出现新的
+用户决策时使用 `--owner-event decision_required`。托管和 MCP 调用填写
+`remaining_work.owner_event`。已记录不代表已送达，最终答复仍须回传。
+
 The pending Inbox, Turn agenda and App delegation reader retain this request
 after the partial reply is delivered or consumed. The original conversation and
 provider reply also show the remainder and continuation condition. Queued replies

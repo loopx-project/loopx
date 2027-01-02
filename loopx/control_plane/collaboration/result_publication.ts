@@ -31,10 +31,13 @@ export function returnMessageId(requestId: string, resultKey: string): string {
 export function resultRemainingWork(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const work = requireJsonObject(value, "remaining work");
-  if (Object.keys(work).sort().join(",") !== "resume_when,summary") {
-    throw new EffectRuntimeRequestError("remaining work needs a summary and resume_when only");
+  if (Object.keys(work).some(k => !["summary", "resume_when", "owner_event"].includes(k))) {
+    throw new EffectRuntimeRequestError("unknown remaining work field");
   }
   const result: JsonObject = {};
+  if (Object.hasOwn(work, "owner_event")) {
+    result.owner_event = requireStringLiteral(work.owner_event, ["conclusion_changed", "decision_required"], "owner event");
+  }
   for (const key of ["summary", "resume_when"]) {
     const text = work[key];
     if (typeof text !== "string" || !text.trim() || [...text].length > 600
@@ -384,6 +387,21 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
     remainingWork = resultRemainingWork(delivery.work);
   }
   if (remainingWork) value.remaining_work = remainingWork;
+  // A result id deduplicates writes, not notifications. Preserve every observation
+  // and the original send policy on replay, including pre-upgrade queued replies.
+  if (!old || old.value.progress_only !== undefined) {
+    const before = old ? results.filter(r => r.key === "conclusion" || (UPDATE_KEY.test(r.key) && r.key < old.key)) : results;
+    const last = isUpdate && remainingWork ? latestReceiverResult(before, revision) : null;
+    const claim = delivery.receipt?.claim;
+    const internal = last?.remainingWork && decision === "adopt" && !remainingWork?.owner_event
+      && typeof request.source_channel === "string" && request.source_channel.startsWith("manager.external.")
+      && request.source_kind !== "peer" && !attachments.length && !params.checked_output
+      && (!claim || claim.unfinished);
+    if (old && (!internal || old.value.progress_only !== true)) {
+      throw new EffectRuntimeRequestError("invalid progress-only result");
+    }
+    if (internal) value.progress_only = true;
+  }
   if ([...collaborationResultText(value)].length > 20000) {
     throw new EffectRuntimeRequestError("reply and remaining work must fit the existing 20000-character result budget");
   }
@@ -423,6 +441,9 @@ export function collaborationResultDeliveryReady(params: JsonObject): JsonObject
   }
   const delivery = params.previous_delivery === null ? null
     : requireJsonObject(params.previous_delivery, "previous result delivery");
-  return { ready: delivery?.status === "delivered"
-    && (previous === "conclusion" || delivery.result_key === previous) };
+  const recorded = delivery?.status === "superseded" && delivery.reason === "progress_recorded"
+    && typeof reply.request_id === "string" && delivery.request_id === reply.request_id
+    && previous !== "conclusion" && delivery.attempt == null && delivery.result_key === previous;
+  return { ready: recorded || (delivery?.status === "delivered"
+    && (previous === "conclusion" || delivery.result_key === previous)) };
 }

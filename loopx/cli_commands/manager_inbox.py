@@ -332,6 +332,7 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--repository-delivery", type=json.loads,
                         help="Report public repository evidence as JSON with repository, head and pr (omit pr for main), or a private blocked patch handoff.")
     parser.add_argument("--remaining-work", help="For report: accepted work still owed after this partial conclusion; pair with --resume-when. No Todo or execution is created.")
+    parser.add_argument("--owner-event", help="For a changed partial conclusion or new owner decision, pass conclusion_changed or decision_required. Routine follow-ups are recorded without another external notification.")
     parser.add_argument("--resume-when", help="For report: concrete continuation condition for --remaining-work; descriptive only, not a scheduler rule.")
     parser.add_argument("--checked-output", action="append", nargs=5,
                         metavar=("TODO", "OPERATION", "CRITERION", "REF", "SHA256"),
@@ -452,7 +453,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             raise ValueError("--escalate-after-seconds requires reconciliation")
         if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
             raise ValueError("--attention-only requires read without --request-id")
-        if remainder is not None or resume is not None:
+        event = getattr(args, "owner_event", None)
+        if remainder is not None or resume is not None or event is not None:
             if args.manager_inbox_action != "report" or remainder is None or resume is None:
                 raise ValueError("--remaining-work and --resume-when require report and each other")
         if args.manager_inbox_action == "original-conversation":
@@ -718,7 +720,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                                         outputs[0], strict=True)) if outputs else None,
                 request_revision=getattr(args, "request_revision", None),
                 repository_delivery=delivery,
-                remaining_work={"summary": remainder, "resume_when": resume} if remainder is not None else None,
+                remaining_work={"summary": remainder, "resume_when": resume,
+                                **({"owner_event": event} if event is not None else {})} if remainder is not None else None,
                 workspace=Path.cwd(),
                 registry=registry_path,
             )
