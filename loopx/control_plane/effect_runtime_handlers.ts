@@ -1048,6 +1048,10 @@ export function createEffectRuntimeHandlers(
       "todo.supervise.plan",
       lazyHandler(() => import("./todos/supervise_plan.ts"), ({evaluateTodoSupervisionPlan}) => evaluateTodoSupervisionPlan),
     ],
+    [
+      "work_item.capability_monitor_fallback.evaluate",
+      lazyHandler(() => import("./work_items/capability_monitor_fallback_policy.ts"), ({evaluateCapabilityMonitorFallbackPolicy}) => evaluateCapabilityMonitorFallbackPolicy),
+    ],
   ]);
 }
 
