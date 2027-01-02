@@ -1047,6 +1047,7 @@ def build_canary_smoke_suite_run(
     selected: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     plan: dict[str, Any] | None = None
+    catalog_checks: list[dict[str, object]] = []
     if suite_requested:
         suite_checks, suite_warnings = _discover_smoke_suite_checks(
             suite=normalized_suite,
@@ -1081,7 +1082,10 @@ def build_canary_smoke_suite_run(
     normalized_offset = max(0, int(offset or 0))
     if normalized_offset:
         selected = selected[normalized_offset:]
+    limited_out: list[str] = []
     if limit and limit > 0:
+        if normalized_suite == "catalog-plan":
+            limited_out = [check["command"] for check in selected[limit:]]
         selected = selected[:limit]
     normalized = [_planned_check(check, repo_root, timeout_seconds) for check in selected]
 
@@ -1437,7 +1441,8 @@ def build_canary_smoke_suite_run(
         },
         "catalog_plan": {
             "schema_version": plan.get("schema_version"),
-            "planned_check_count": len(flatten_catalog_canary_checks(plan)),
+            "planned_check_count": len(catalog_checks),
+            **({"limited_out_commands": limited_out} if limited_out else {}),
             "profiles": plan.get("profiles", []),
             "domain_profiles": plan.get("domain_profiles", []),
         } if isinstance(plan, dict) else None,
