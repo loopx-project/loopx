@@ -341,11 +341,22 @@ def test_selection_maximizes_cross_benchmark_diversity_and_enforces_sentinel_bal
     assert diag["claim_scope_recommendation"] == "diagnostic_only"
     assert diag["coverage_summary"]["regression_sentinel_included"] is False
 
-    # Smoke tier selects fast_gate without requiring regression_sentinel:
-    smoke = select_benchmark_golden_cases(seed, budget_tier="smoke", max_cases=2)
-    assert [c["case_key"] for c in smoke["selected_cases"]] == [
-        "microbench:m1_m2_m3_behavior_efficiency_gate"
-    ]
+    # Smoke tier selects fast_gate entries without requiring regression_sentinel:
+    smoke = select_benchmark_golden_cases(seed, budget_tier="smoke", max_cases=4)
+    assert set(c["case_key"] for c in smoke["selected_cases"]) == {
+        "microbench:m1_m2_m3_behavior_efficiency_gate",
+        "microbench:m4_session_retrieval_gate",
+    }
+
+    # Long-horizon tier spans at least 4 distinct benchmark families (anti-FFmpeg/Grid monotony):
+    long_wave = select_benchmark_golden_cases(seed, budget_tier="long_horizon", max_cases=4)
+    assert long_wave["coverage_summary"]["distinct_benchmark_count"] == 4
+    assert {c["benchmark_id"] for c in long_wave["selected_cases"]} == {
+        "edgebench",
+        "frontiercs2",
+        "lhtb",
+        "swe-marathon",
+    }
 
     # prefer_underexplored shifts single-benchmark EdgeBench selection away from heavily run ffmpeg/grid:
     heavy_rows = [
