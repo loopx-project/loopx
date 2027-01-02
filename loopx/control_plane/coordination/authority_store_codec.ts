@@ -388,9 +388,15 @@ export function normalizeAuthorityStoreCommit(
   ) {
     throw new AuthorityStoreProtocolError("expected provider revision is invalid");
   }
+  const operationId = requireAuthorityStoreId(commit.operation_id, "operation id");
+  // SQLite binds this key as UTF-8 TEXT. A lone surrogate would become
+  // U+FFFD while the JSON commit proof still names the original key.
+  if (/\p{Surrogate}/u.test(operationId)) {
+    throw new AuthorityStoreProtocolError("operation id contains an unpaired surrogate");
+  }
   return {
     expected_provider_revision: expectedRevision,
-    operation_id: requireAuthorityStoreId(commit.operation_id, "operation id"),
+    operation_id: operationId,
     events: canonicalAuthorityObjectList(commit.events, "events"),
     next_projection: canonicalAuthorityObject(commit.next_projection, "projection"),
     receipts: canonicalAuthorityObjectList(commit.receipts, "receipts"),
