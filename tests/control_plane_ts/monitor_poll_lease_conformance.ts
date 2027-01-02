@@ -30,11 +30,34 @@ export function registerLeasedMonitorConformance(provider: string, factory: Auth
       assert.equal(result.status, "failed", JSON.stringify(result));
       assert.deepEqual(await store.loadAuthority(), before);
     }
-    assert.equal((await executeCoordinationMonitorPoll(store, {...request, dry_run: true})).status, "planned");
+    const preview = await executeCoordinationMonitorPoll(store, {...request, dry_run: true});
+    assert.equal(preview.status, "planned");
+    const observation = request.observation;
+    const expected = {result_hash: observation.result_hash, material_change: observation.material_change,
+      last_checked_at: observation.generated_at};
+    const checkObservation = (value: unknown) => {
+      const {result_hash, material_change, last_checked_at} = value as JsonObject;
+      assert.deepEqual({result_hash, material_change, last_checked_at}, expected);
+    };
+    checkObservation(preview.writeback);
     assert.deepEqual(await store.loadAuthority(), before);
-    const first = await executeCoordinationMonitorPoll(store, request);
+    assert.equal((await contender.readReceipt(request.operation_id)).status, "missing");
+    // Observe the actual proposed Todo before the provider accepts it.
+    const decisions: JsonObject[] = [];
+    const writer: AuthorityStore = {
+      storeIdentity: () => store.storeIdentity(), loadAuthority: () => store.loadAuthority(),
+      scanCommitted: (cursor, limit) => store.scanCommitted(cursor, limit),
+      readReceipt: id => store.readReceipt(id),
+      commitAuthority: commit => {
+        const proposed = commit.next_projection.todos as JsonObject[];
+        decisions.push(structuredClone(proposed.find(todo => todo.todo_id === fixture.target)!));
+        return store.commitAuthority(commit);
+      },
+    };
+    const first = await executeCoordinationMonitorPoll(writer, request);
     assert.equal(first.status, "applied", JSON.stringify(first));
-    const after = await store.loadAuthority();
+    checkObservation(first.writeback);
+    const after = await contender.loadAuthority();
     assert.equal(after.status, "loaded");
     if (after.status !== "loaded") return;
     const rows = after.head.todos as JsonObject[];
@@ -43,7 +66,17 @@ export function registerLeasedMonitorConformance(provider: string, factory: Auth
     assert.deepEqual(rows.filter(todo => original.some(old => old.todo_id === todo.todo_id) && todo.todo_id !== fixture.target),
       original.filter(todo => todo.todo_id !== fixture.target));
     assert.equal(rows.length, original.length + 2);
-    assert.equal(rows.find(todo => todo.todo_id === fixture.target)?.material_change_generation, 5);
+    const monitor = rows.find(todo => todo.todo_id === fixture.target)!;
+    assert.deepEqual(decisions, [monitor]);
+    assert.equal(monitor.material_change_generation, 5);
+    assert.equal(monitor.material_change, "true");
+    assert.equal(monitor.result_hash, observation.result_hash);
+    assert.equal(monitor.last_checked_at, observation.generated_at);
+    const receipt = await contender.readReceipt(request.operation_id);
+    if (receipt.status !== "found") assert.fail("missing Monitor receipt");
+    assert.equal(receipt.cursor, after.cursor);
+    assert.equal(receipt.provider_revision, after.provider_revision);
+    checkObservation(receipt.receipts[0]!.writeback);
     const ready = [original, rows].map(source => {
       const result = evaluateTodoResumeConditions({schema_version: "todo_resume_evaluation_request_v0",
         items: source.filter(todo => todo.todo_id === fixture.dependent), source_items: source,
@@ -64,15 +97,43 @@ export function registerLeasedMonitorConformance(provider: string, factory: Auth
     // re-run a poll or require a new execution's proof.
     const retired = (current.head.todos as JsonObject[]).map(todo => todo.todo_id === fixture.target
       ? {...todo, archive_state: "archive", status: "done", done: true} : todo);
-    await store.commitAuthority({operation_id: "retire", expected_provider_revision: current.provider_revision,
+    const retirement = await store.commitAuthority({operation_id: "retire", expected_provider_revision: current.provider_revision,
       events: [], receipts: [], next_projection: {...current.head, todos: retired,
         todo_read_model: coordinationTodoReadModel(retired, (current.head.todo_read_model as JsonObject).schema_version),
         leases: (current.head.leases as JsonObject[]).map(lease => lease.todo_id === fixture.target
           ? {...lease, status: "released"} : lease)}});
+    assert.equal(retirement.status, "applied");
     const retiredHead = await store.loadAuthority();
     const replay = await executeCoordinationMonitorPoll(contender, {...request, now: new Date("2099-01-01T00:00:00Z")});
     assert.equal(replay.status, "replayed");
+    checkObservation(replay.writeback);
     assert.deepEqual((replay.writeback as JsonObject).next_todos, (first.writeback as JsonObject).next_todos);
+    // Keep the request digest, operation and lease proof intact. Only the
+    // readback copy changes, one observation field at a time.
+    for (const fault of [{result_hash: "previous-evidence"}, {material_change: false},
+      {last_checked_at: "2026-09-01T02:00:00Z"}]) {
+      const damaged: AuthorityStore = {
+        storeIdentity: () => contender.storeIdentity(),
+        loadAuthority: async () => assert.fail("receipt replay consulted live state"),
+        scanCommitted: (cursor, limit) => contender.scanCommitted(cursor, limit),
+        commitAuthority: async () => assert.fail("receipt replay attempted a write"),
+        readReceipt: async id => {
+          assert.equal(id, request.operation_id);
+          const copy = structuredClone(receipt);
+          Object.assign(copy.receipts[0]!.writeback as JsonObject, fault);
+          return copy;
+        },
+      };
+      for (const retry of [request, {...request, receipt_only: true}]) {
+        const refused = await executeCoordinationMonitorPoll(damaged, retry);
+        assert.equal(refused.status, "failed", JSON.stringify(fault));
+        assert.equal(refused.reason_code, "invalid_coordination_command_receipt");
+        assert.equal(refused.failure_kind, "protocol_failure");
+        assert.equal(refused.writeback, undefined);
+        assert.equal(refused.no_effect, undefined);
+      }
+    }
+    assert.deepEqual(await store.readReceipt(request.operation_id), receipt);
     assert.deepEqual(await store.loadAuthority(), retiredHead);
     assert.equal((await executeCoordinationMonitorPoll(store, {...request,
       lease_proof: {...fixture.proof, expected_version: fixture.proof.expected_version + 1}})).reason_code,
