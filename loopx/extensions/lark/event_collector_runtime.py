@@ -1172,6 +1172,20 @@ def run_lark_event_collector(
             message_id = str(enriched.get("message_id") or "")
             if not MESSAGE_ID_PATTERN.fullmatch(message_id):
                 continue
+            dynamic_joined_addressed = False
+            if route.get("dynamic_joined") is True:
+                reply_cfg = inbox.get("reply") or {}
+                dynamic_joined_addressed = bool(
+                    enriched.get("reply_to_bot") is True
+                    or lark_event_mentions_bot(
+                        enriched,
+                        bot_display_name=str(reply_cfg.get("bot_display_name") or ""),
+                        bot_app_id=str(reply_cfg.get("bot_app_id") or "") or None,
+                        bot_open_id=str(reply_cfg.get("bot_open_id") or "") or None,
+                    )
+                )
+                if not dynamic_joined_addressed:
+                    enriched.pop("thread_context", None)
             captured_tz = (
                 local_capture_create_time_tz(enriched.get("create_time"))
                 if "create_time_tz" not in enriched
@@ -1198,22 +1212,12 @@ def run_lark_event_collector(
             verified_count += int(enriched.get("reply_context_verified") is True)
             reply_to_bot_count += int(enriched.get("reply_to_bot") is True)
             if route.get("dynamic_joined") is True and joined_store_path is not None:
-                reply_cfg = inbox.get("reply") or {}
-                addressed = bool(
-                    enriched.get("reply_to_bot") is True
-                    or lark_event_mentions_bot(
-                        enriched,
-                        bot_display_name=str(reply_cfg.get("bot_display_name") or ""),
-                        bot_app_id=str(reply_cfg.get("bot_app_id") or "") or None,
-                        bot_open_id=str(reply_cfg.get("bot_open_id") or "") or None,
-                    )
-                )
                 verdict = evaluate_joined_chat_event(
                     joined_store_path,
                     chat_id=chat_id,
                     message_id=message_id,
                     sender_id=str(_sender_id or ""),
-                    addressed_to_bot=addressed,
+                    addressed_to_bot=dynamic_joined_addressed,
                     message_preview=str(enriched.get("content") or ""),
                     owner_open_ids=joined_policy.get("owner_open_ids") or (),
                     read_only_alert_chat_ids=joined_policy.get("read_only_alert_chat_ids") or (),
