@@ -152,6 +152,12 @@ def read_turn_observation_text(path: Path) -> str:
 
 MAX_HOST_RESULT_CORRECTIONS = 3
 RESULT_KIND_GUIDANCE = "Set the top-level JSON field 'result_kind' (not 'status') to a supported result_kind value."
+MISSING_EXECUTION_EVIDENCE_GUIDANCE = (
+    "Material results require the top-level JSON field 'work_evidence' "
+    "(1-8 short public-safe strings from work already completed in this turn; "
+    "'validation_evidence' is optional). Use canonical field names and keep the "
+    "intended material result_kind."
+)
 
 
 class InvalidCorrectionFormat(ValueError):

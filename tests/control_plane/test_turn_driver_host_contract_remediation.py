@@ -14,6 +14,7 @@ from loopx.control_plane.turn_driver.executor import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     _host_result_stage,
 )
+from loopx.control_plane.turn_driver.host_candidate import HostResultWithSyntheticWait
 from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
 
 
@@ -128,7 +129,10 @@ def _run_stage(
 
 
 @pytest.mark.parametrize("classification", [
-    "validated_progress", "unsupported_host_result_kind", "no_typed_host_result",
+    "validated_progress",
+    "unsupported_host_result_kind",
+    "no_typed_host_result",
+    "missing_host_execution_evidence",
 ])
 def test_local_chat_host_runner_remediates_host_result_contract_once(
     tmp_path: Path, classification: str,
@@ -498,6 +502,202 @@ def test_local_chat_host_runner_unsupported_result_kind_fails_closed_when_remedi
         assert calls == (1 if reply is None or reply["turn_key"] != turn_key else 3)
 
 
+def _missing_evidence_result(turn_key: str) -> dict[str, Any]:
+    return HostResultWithSyntheticWait(
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "missing_host_execution_evidence",
+            "next_action": (
+                "Codex app-server returned a material result without required work_evidence; "
+                "rerun with typed public-safe work evidence."
+            ),
+            "vision_unchanged_reason": "host adapter could not accept material work without typed evidence",
+        },
+        fallback_classification="missing_host_execution_evidence",
+    )
+
+
+@pytest.mark.parametrize(
+    ("expected_kind", "completion_lifecycle_configured"),
+    [
+        ("validated_progress", False),
+        ("validated_completion", True),
+    ],
+)
+def test_local_chat_host_runner_remediates_missing_host_execution_evidence(
+    tmp_path: Path,
+    expected_kind: str,
+    completion_lifecycle_configured: bool,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    calls: list[str] = []
+
+    def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+        return _missing_evidence_result(turn_key)
+
+    def remediate(
+        _req: dict[str, Any],
+        rejected: dict[str, Any],
+        remediation: str,
+    ) -> dict[str, Any]:
+        calls.append(remediation)
+        assert rejected["classification"] == "missing_host_execution_evidence"
+        assert "work_evidence" in remediation
+        assert "validation_evidence" in remediation
+        return {**_valid_result(turn_key), "result_kind": expected_kind}
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(run_host, remediate_contract=remediate),
+        completion_lifecycle_configured=completion_lifecycle_configured,
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == expected_kind
+    assert normalized["work_evidence"] == ["artifact:src/service.py"]
+    assert normalized["validation_evidence"] == ["check:pytest-service"]
+    assert phases == ["host_execute", "typed_result"]
+    assert len(calls) == 1
+
+
+def test_local_chat_host_runner_missing_evidence_fails_closed_when_remediation_rejected(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    bad_replies: list[tuple[dict[str, Any] | None, int]] = [
+        (_missing_evidence_result(turn_key), 3),
+        (None, 1),
+        (_unsupported_kind_result(turn_key), 3),
+        (_valid_result("sha256:tampered-different-turn-key"), 1),
+        ({**_valid_result(turn_key), "result_kind": "validated_completion"}, 1),
+        (_invalid_enum_result(turn_key), 3),
+    ]
+
+    for index, (reply, expected_calls) in enumerate(bad_replies):
+        calls = 0
+
+        def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+            return _missing_evidence_result(turn_key)
+
+        def remediate(
+            _req: dict[str, Any],
+            _rejected: dict[str, Any],
+            remediation: str,
+            *,
+            _reply: dict[str, Any] | None = reply,
+        ) -> dict[str, Any] | None:
+            nonlocal calls
+            calls += 1
+            if _reply is not None and _reply.get("classification") == "missing_host_execution_evidence":
+                assert "work_evidence" in remediation
+            return _reply
+
+        normalized, phases, terminal = _run_stage(
+            tmp_path / f"missing-ev-case-{index}",
+            LocalChatHostRunner(run_host, remediate_contract=remediate),
+        )
+        assert terminal is None
+        assert normalized is not None
+        assert normalized["result_kind"] == "wait"
+        assert normalized["classification"] == "missing_host_execution_evidence"
+        assert phases == ["host_execute", "typed_result"]
+        assert calls == expected_calls
+
+
+def test_local_chat_host_runner_missing_evidence_exception_fails_closed(tmp_path: Path) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    calls = 0
+
+    def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+        return _missing_evidence_result(turn_key)
+
+    def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("transient transport failure")
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(run_host, remediate_contract=remediate),
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == "wait"
+    assert normalized["classification"] == "missing_host_execution_evidence"
+    assert phases == ["host_execute", "typed_result"]
+    assert calls == 1
+
+
+def test_local_chat_host_runner_rejects_missing_evidence_wait_during_other_remediation(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    prompts: list[str] = []
+
+    def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+        return _invalid_enum_result(turn_key)
+
+    def remediate(_req: dict[str, Any], _rejected: dict[str, Any], prompt: str) -> dict[str, Any]:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return _missing_evidence_result(turn_key)
+        return _valid_result(turn_key)
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(run_host, remediate_contract=remediate),
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == "validated_progress"
+    assert phases == ["host_execute", "typed_result"]
+    assert len(prompts) == 2
+    assert "delivery_batch_scale" in prompts[0]
+    assert "work_evidence" in prompts[1]
+
+
+def test_local_chat_host_runner_preserves_intentional_missing_evidence_wait_during_remediation(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    calls = 0
+
+    def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _prompt: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "schema_version": "loopx_turn_result_v0",
+                "turn_key": turn_key,
+                "result_kind": "wait",
+                "completed_phases": ["host_execute", "typed_result"],
+                "classification": "missing_host_execution_evidence",
+                "summary": "Work is not complete yet; awaiting receipt.",
+                "next_action": "Wait for the prior execution receipt.",
+                "vision_unchanged_reason": "waiting on prior receipt",
+            }
+        return _valid_result(turn_key)
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(lambda _req: _invalid_enum_result(turn_key), remediate_contract=remediate),
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == "wait"
+    assert normalized["classification"] == "missing_host_execution_evidence"
+    assert phases == ["host_execute", "typed_result"]
+    assert calls == 1
+
+
 def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_host_result(
     tmp_path: Path,
 ) -> None:
@@ -512,6 +712,33 @@ def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_
             "classification": "wait",
             "next_action": "Waiting for external review.",
             "vision_unchanged_reason": "waiting on external dependency",
+        },
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "waiting_for_external_input",
+            "next_action": "Waiting for external input.",
+            "vision_unchanged_reason": "waiting on external input",
+        },
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "next_action": "Waiting without classification.",
+            "vision_unchanged_reason": "waiting with omitted classification",
+        },
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "missing_host_execution_evidence",
+            "summary": "Work is still pending receipt from previous host execution.",
+            "next_action": "Wait for the prior execution receipt before continuing.",
+            "vision_unchanged_reason": "waiting on previous execution receipt",
         },
         {
             "schema_version": "loopx_turn_result_v0",
@@ -542,7 +769,7 @@ def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_
         assert terminal is None
         assert normalized is not None
         assert normalized["result_kind"] == "wait"
-        assert normalized["classification"] == wait_result["classification"]
+        assert normalized.get("classification") == wait_result.get("classification")
         assert calls == 0
 
 
@@ -586,8 +813,9 @@ def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_an
 
 
 @pytest.mark.parametrize("mode", [
-    "codex", "completion", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion",
-    "initial_wrong_turn", "initial_forbidden_completion",
+    "codex", "completion", "missing_evidence", "intentional_missing_evidence_wait",
+    "oar_backend", "private_offer", "wrong_turn",
+    "forbidden_completion", "initial_wrong_turn", "initial_forbidden_completion",
 ])
 def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapter(
     tmp_path: Path,
@@ -643,6 +871,19 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                     launch_events.append(f"guard:{len(adapter_calls)}")
             adapter_calls.append({"message": message, "policy": dict(policy)})
             if len(adapter_calls) == 1:
+                if mode == "intentional_missing_evidence_wait":
+                    return {"message": json.dumps({
+                        "turn_key": key,
+                        "result_kind": "wait",
+                        "classification": "missing_host_execution_evidence",
+                        "summary": "Work is not finished yet; awaiting prior receipt.",
+                        "next_action": "Wait for the prior host execution receipt.",
+                    })}
+                if mode == "missing_evidence":
+                    drifted = _valid_result(key)
+                    drifted.pop("work_evidence")
+                    drifted["changes"] = ["src/service.py"]
+                    return {"message": json.dumps(drifted)}
                 initial = _invalid_enum_result(key)
                 if mode == "initial_wrong_turn":
                     initial["turn_key"] = "other-turn"
@@ -650,8 +891,14 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                     initial["result_kind"] = "validated_completion"
                 return {"message": json.dumps(initial)}
             if len(adapter_calls) == 2:
+                if mode == "missing_evidence":
+                    still_missing = _valid_result(key)
+                    still_missing.pop("work_evidence")
+                    return {"message": json.dumps(still_missing)}
                 return {"message": "broken JSON with private-marker"}
             if len(adapter_calls) == 3:
+                if mode == "missing_evidence":
+                    return {"message": json.dumps(_valid_result(key))}
                 if mode == "wrong_turn":
                     return {"message": json.dumps(_valid_result("other-turn"))}
                 if mode == "forbidden_completion":
@@ -705,6 +952,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 "coordination_runtime_root": tmp_path / "runtime",
                 "store": store,
                 "closed": threading.Event(),
+                "steering_writes": type("_Sw", (), {"wait": lambda self, *_a: None})(),
             },
         )()
         bindings = None
@@ -751,18 +999,25 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
             ),
             completion_lifecycle_configured=mode == "completion",
         )
+        if mode == "intentional_missing_evidence_wait":
+            assert failure is None and remediated is not None
+            assert remediated["result_kind"] == "wait"
+            assert remediated["classification"] == "missing_host_execution_evidence"
+            assert len(adapter_calls) == 1
+            return 0, json.dumps({"ok": True, "status": "stopped", "result_kind": "wait"})
         if mode in ("initial_wrong_turn", "initial_forbidden_completion"):
             assert len(adapter_calls) == 1
             assert failure is not None or (remediated and remediated["result_kind"] == "wait")
             return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
-        if mode not in ("codex", "completion"):
+        if mode not in ("codex", "completion", "missing_evidence"):
             assert remediated is None and failure is not None
             assert len(adapter_calls) == (1 if mode in ("oar_backend", "private_offer") else 3)
             return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
         assert failure is None and remediated is not None
         assert remediated["result_kind"] == ("validated_completion" if mode == "completion" else "validated_progress")
         assert remediated["delivery_batch_scale"] == "implementation"
-        assert remediate(native_request, remediated, "retry again", nullcontext) is None
+        if mode != "missing_evidence":
+            assert remediate(native_request, remediated, "retry again", nullcontext) is None
         return (
             0,
             json.dumps(
@@ -876,14 +1131,20 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         is_replan_deferral=lambda _res: False,
     )
     assert len(captured_runners) == 1
-    if mode in ("oar_backend", "private_offer", "initial_wrong_turn", "initial_forbidden_completion"):
+    if mode in ("oar_backend", "private_offer", "initial_wrong_turn", "initial_forbidden_completion", "intentional_missing_evidence_wait"):
         assert launch_events == ["guard:0"]
+        assert len(adapter_calls) == 1
         return
     assert adapter_calls[0]["policy"]["type"] == "workspaceWrite"
     for call in adapter_calls[1:]:
         assert call["policy"] == {"type": "readOnly", "networkAccess": False}
         assert "Do NOT call any tools" in call["message"]
         assert "private-marker" not in call["message"]
+    if mode == "missing_evidence":
+        assert "work_evidence" in adapter_calls[1]["message"]
+        assert "work_evidence" in adapter_calls[2]["message"]
+        assert launch_events == ["guard:0", "guard:1", "guard:2"]
+        return
     assert "delivery_batch_scale" in adapter_calls[1]["message"]
     assert "not a JSON object" in adapter_calls[2]["message"]
     if mode in ("wrong_turn", "forbidden_completion"):
