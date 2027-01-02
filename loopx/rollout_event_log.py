@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from collections import Counter, deque
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
@@ -520,30 +521,7 @@ def build_rollout_event(
 def append_rollout_event(log_path: Path, event: Mapping[str, Any]) -> dict[str, Any]:
     """Append once by event id, preserving distinct timestamped observations."""
 
-    payload = dict(event)
-    if payload.get("schema_version") != ROLLOUT_EVENT_SCHEMA_VERSION:
-        raise ValueError("unsupported rollout event schema")
-    event_id = str(payload.get("event_id") or "").strip()
-    if not event_id:
-        raise ValueError("rollout event_id is required")
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_cross_runtime_file_lock(
-        log_path, operation="append_rollout_event"
-    ):
-        for _, line in _iter_rollout_event_lines(log_path, committed_only=True):
-            if event_id not in line:
-                continue
-            try:
-                existing = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(existing, dict) or existing.get("event_id") != event_id:
-                continue
-            if _idempotency_body(existing) == _idempotency_body(payload):
-                return existing
-            raise ValueError(f"conflicting rollout event_id: {event_id}")
-        _append_rollout_event_line(log_path, payload)
-    return payload
+    return _append_unique_event(log_path, event, identity_fields=None, precondition=None)[0]
 
 
 class RolloutAppendPreconditionChanged(RuntimeError):
@@ -564,15 +542,26 @@ def _sync_existing_rollout_log(path: Path) -> None:
     # a missing log or complete a torn tail while confirming a replay.
     # Windows FlushFileBuffers requires write access even for an unchanged log.
     with _open_rollout_log(path, "r+b" if os.name == "nt" else "rb") as handle:
+        opened = os.fstat(handle.fileno())
         os.fsync(handle.fileno())
-    _sync_rollout_parent(path)
+        _sync_rollout_parent(path)
+        current = path.lstat()
+        if (not os.path.samestat(opened, current) or current.st_nlink != 1
+                or not stat.S_ISREG(current.st_mode)):
+            raise OSError(errno.EINVAL, "rollout log changed during sync", path)
 
 
-def confirm_rollout_replay(runtime_root: Path, goal_id: str) -> bool:
-    """Require fresh sync evidence for an already matched Turn receipt."""
+def confirm_rollout_replay(runtime_root: Path, goal_id: str, *, before_debit: bool = False) -> bool:
+    """Sync an already matched, newline-terminated receipt.
+
+    Appenders can discard only an unterminated suffix. Confirming the immutable
+    prefix needs no writer reservation. A new debit still waits for a writer
+    before publishing anything that would require a new rollout receipt.
+    """
     path = rollout_event_log_path(runtime_root, goal_id)
+    fence = exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay") if before_debit else nullcontext()
     try:
-        with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
+        with fence:
             _sync_existing_rollout_log(path)
     except OSError:
         return False
@@ -588,11 +577,21 @@ def append_rollout_event_once(
 ) -> tuple[dict[str, Any], bool]:
     """Append once by a stable identity; check a transition under the same lock."""
 
+    return _append_unique_event(log_path, event, identity_fields=identity_fields or (), precondition=precondition)
+
+
+def _append_unique_event(
+    log_path: Path,
+    event: Mapping[str, Any],
+    *,
+    identity_fields: Sequence[str] | None,
+    precondition: Callable[[], None] | None,
+) -> tuple[dict[str, Any], bool]:
     payload = dict(event)
     if payload.get("schema_version") != ROLLOUT_EVENT_SCHEMA_VERSION:
         raise ValueError("unsupported rollout event schema")
-    fields = tuple(str(field).strip() for field in identity_fields if str(field).strip())
-    if not fields:
+    fields = tuple(str(field).strip() for field in (identity_fields or ()) if str(field).strip())
+    if identity_fields is not None and not fields:
         raise ValueError("rollout idempotency identity_fields are required")
     missing = [
         field
@@ -607,21 +606,26 @@ def append_rollout_event_once(
     if not event_id:
         raise ValueError("rollout event_id is required")
     kind = payload.get("event_kind")
-    turn_receipt = kind in ("quota_spend", "quota_should_run") or (
-        "run_id" in fields and kind in ("refresh_state", "todo_complete")
+    turn_receipt = bool(fields) and (
+        kind in ("quota_spend", "quota_should_run") or ("run_id" in fields and kind in ("refresh_state", "todo_complete"))
     )
+    run_id = payload.get("run_id") if "run_id" in fields else None
+    operation = "append_rollout_event_once" if fields else "append_rollout_event"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_cross_runtime_file_lock(
-        log_path, operation="append_rollout_event_once"
-    ):
+    with exclusive_cross_runtime_file_lock(log_path, operation=operation):
         for _, line in _iter_rollout_event_lines(log_path, committed_only=True):
+            # Reject only impossible matches. A different Turn may still collide
+            # on event_id, and escaped JSON needs the decoder for either key.
+            if event_id not in line and "\\" not in line:
+                if not fields or (isinstance(run_id, str) and run_id not in line):
+                    continue
             try:
                 existing = json.loads(line)
             except json.JSONDecodeError:
                 continue
             if not isinstance(existing, dict):
                 continue
-            same_identity = (
+            same_identity = bool(fields) and (
                 all(existing.get(field) == payload.get(field) for field in fields)
                 and ("goal_ref" in existing) == ("goal_ref" in payload)
                 and existing.get("goal_ref") == payload.get("goal_ref")
