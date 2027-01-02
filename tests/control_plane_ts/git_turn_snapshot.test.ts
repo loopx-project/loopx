@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { type ChildProcess, execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -212,9 +213,8 @@ test("35 live worktrees prioritize turn checkout so only this turn edit is repor
   }
 });
 
-test("incomplete baseline deadline skips merge-base attribution for unscanned pre-existing worktrees", async () => {
+test("incomplete baseline deadline skips merge-base attribution for unscanned pre-existing worktrees", async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
-  const prevPath = process.env.PATH;
   try {
     const repo = initRepo(tmp);
     const slowWt = join(tmp, "slow-wt");
@@ -223,48 +223,38 @@ test("incomplete baseline deadline skips merge-base attribution for unscanned pr
     git(slowWt, "add", "preexisting.txt");
     git(slowWt, "commit", "-m", "preexisting commit");
 
-    // Wrap git so baseline status on slow-wt stalls past timeout_ms and leaves baseline incomplete.
-    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-    const binDir = join(tmp, "fake-bin");
-    mkdirSync(binDir, { recursive: true });
-    const marker = join(tmp, "slow-mode");
-    writeFileSync(marker, "1");
-    const wrapper = join(binDir, "git");
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh
-if [ -f "${marker}" ]; then
-  case "$*" in
-    *"slow-wt"*"status"*)
-      sleep 0.35
-      ;;
-  esac
-fi
-exec "${realGit}" "$@"
-`,
-    );
-    chmodSync(wrapper, 0o755);
-    process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
-
+    // Expire the scan between worktrees. Real Git still reads both trees, but
+    // shell startup and a sleep no longer decide which one misses the deadline.
+    const root = realpathSync(repo);
+    const sibling = realpathSync(slowWt);
+    const statuses = new Set<string>();
+    const spawn = channel("tracing:child_process.spawn:start");
+    const observe = (message: unknown) => {
+      const { spawnargs } = (message as { process: ChildProcess }).process;
+      if (spawnargs.includes("status") && spawnargs.includes("-C")) {
+        statuses.add(spawnargs[spawnargs.indexOf("-C") + 1]);
+      }
+    };
+    spawn.subscribe(observe);
+    t.after(() => { spawn.unsubscribe(observe); });
+    const budget = 1_000;
+    const clock = t.mock.method(Date, "now", () => statuses.has(root) ? budget : 0);
     const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
-      work_dir: repo,
-      timeout_ms: 250,
+      work_dir: repo, timeout_ms: budget,
     }) as Record<string, any>;
+    clock.mock.restore();
     assert.ok(base.baseline);
     assert.equal(base.baseline.scan_complete, false);
-    assert.ok(!(realpathSync(slowWt) in base.baseline.worktrees));
-
-    // Lift slow mode before post-turn scan so slowWt IS scanned in afterStates.
-    rmSync(marker, { force: true });
+    assert.ok(root in base.baseline.worktrees);
+    assert.ok(!(sibling in base.baseline.worktrees));
+    assert.ok(!statuses.has(sibling));
 
     const res = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
       baseline: base.baseline,
-      timeout_ms: 2000,
     }) as Record<string, any>;
+    assert.ok(statuses.has(sibling), "post-turn scan must reach the previously skipped worktree");
     assert.equal(res.git_changes, null, "unscanned pre-existing worktree commits must not be credited to this turn");
   } finally {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
     rmSync(tmp, { recursive: true, force: true });
   }
 });
