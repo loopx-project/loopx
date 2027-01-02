@@ -1,11 +1,12 @@
 /** Reviewed local-provider cutover. The canonical writer guard serializes the
  * copy/audit/publication boundary; the archive preserves domain history. */
 import {randomUUID} from "node:crypto";
-import {mkdir, open, readFile, realpath} from "node:fs/promises";
+import {mkdir, open, realpath} from "node:fs/promises";
 import {dirname, isAbsolute, join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {durableWriteJson} from "../effect_runtime_io.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
+import {ARCHIVE_MAX_ARTIFACT_BYTES, readExclusiveRegularText} from "./archive_regular_file_io.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthoritySha256 as sha256, hasExactAuthorityKeys, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {exportAuthorityArchive, restoreAuthorityArchive, verifyAuthorityArchive, type AuthorityArchiveSummary} from "./authority_archive.ts";
@@ -55,8 +56,11 @@ function absolute(value: unknown): string {
   return value;
 }
 async function optionalJson(path: string): Promise<unknown | undefined> {
-  try { return JSON.parse(await readFile(path, "utf8")); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  const raw = await readExclusiveRegularText(path, {
+    maxBytes: ARCHIVE_MAX_ARTIFACT_BYTES,
+    optional: true,
+  });
+  return raw === null ? undefined : JSON.parse(raw);
 }
 async function writePlan(path: string, plan: Plan): Promise<void> {
   // Never replace the artifact an operator already reviewed.

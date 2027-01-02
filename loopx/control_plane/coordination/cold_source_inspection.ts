@@ -1,8 +1,14 @@
 /** Read-only complete old-source inventory. This is neither a reviewed import
  * plan nor evidence of stopped Hosts, settled effects or qualified shadow. */
-import {readFile, lstat} from "node:fs/promises";
+import {lstat} from "node:fs/promises";
 import {dirname, join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {
+  ARCHIVE_MAX_ARTIFACT_BYTES,
+  ARCHIVE_MAX_METADATA_BYTES,
+  ArchiveRegularFileError,
+  readExclusiveRegularText,
+} from "./archive_regular_file_io.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256} from "./authority_store_codec.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
 import {decodeRuntimeShadowRequest, verifyShadowSourceSnapshot, withShadowSourceLocks} from "./runtime_shadow.ts";
@@ -68,8 +74,17 @@ export async function inspectColdCoordinationSource(value: unknown): Promise<Jso
         // A selector alone is not a canonical head. Reuse the provider owner
         // to verify its existing identity; never create or fall back on error.
         let selected: string | null = null;
-        try { selected = await readFile(paths.marker, "utf8"); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        try {
+          selected = await readExclusiveRegularText(paths.marker, {
+            maxBytes: ARCHIVE_MAX_METADATA_BYTES,
+            optional: true,
+          });
+        } catch (error) {
+          if (error instanceof ArchiveRegularFileError) {
+            throw new ShadowManagementError("cold_source_canonical_authority_present");
+          }
+          throw error;
+        }
         if (selected !== null) {
           let selection: ReturnType<typeof decodeLocalAuthoritySelection>;
           try { selection = decodeLocalAuthoritySelection(JSON.parse(selected), request.goal_id); }
@@ -120,8 +135,20 @@ export async function inspectColdCoordinationSource(value: unknown): Promise<Jso
           const name = String(entry.name);
           // Source verification binds every file to its Goal and filename. Keep
           // historical bytes separate from the graph's current execution edges.
-          const lease = canonicalAuthorityObject(JSON.parse(await readFile(
-            join(request.runtime_root, "goals", request.goal_id, "task-leases", name), "utf8")), "retained lease");
+          let rawLease: string | null;
+          try {
+            rawLease = await readExclusiveRegularText(
+              join(request.runtime_root, "goals", request.goal_id, "task-leases", name),
+              {maxBytes: ARCHIVE_MAX_ARTIFACT_BYTES},
+            );
+          } catch (error) {
+            if (error instanceof ArchiveRegularFileError) {
+              throw new ShadowManagementError("source_lease_inventory_invalid");
+            }
+            throw error;
+          }
+          if (rawLease === null) throw new ShadowManagementError("source_lease_inventory_invalid");
+          const lease = canonicalAuthorityObject(JSON.parse(rawLease), "retained lease");
           canonicalTaskLease(lease, request.goal_id, name.slice(0, -5));
           retainedLeases.push(lease);
         }

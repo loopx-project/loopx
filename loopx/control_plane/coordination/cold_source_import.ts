@@ -3,13 +3,19 @@
  * Host shutdown is an explicit operator attestation, never inferred from locks.
  */
 import {createHash} from "node:crypto";
-import {createReadStream} from "node:fs";
-import {lstat, readFile, readdir, statfs} from "node:fs/promises";
+import {lstat, readdir, statfs} from "node:fs/promises";
 import {join, isAbsolute, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {durableWriteJson} from "../effect_runtime_io.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {
+  ARCHIVE_MAX_ARTIFACT_BYTES,
+  ArchiveRegularFileError,
+  hashExclusiveRegularFile,
+  readExclusiveRegularFile,
+  readExclusiveRegularText,
+} from "./archive_regular_file_io.ts";
 import {canonicalAuthorityBytes, canonicalAuthorityObject, canonicalAuthoritySha256,
   hasExactAuthorityKeys, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {FileAuthorityStore} from "./file_authority_store.ts";
@@ -55,8 +61,11 @@ function sourceInventory(projection: JsonObject, goal: string): JsonObject {
     lease_count: index.leases.size, source_handoff_mode: projection.handoff_mode};
 }
 async function optionalJson(path: string): Promise<JsonObject | null> {
-  try { return canonicalAuthorityObject(JSON.parse(await readFile(path, "utf8")), "import carrier"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  const raw = await readExclusiveRegularText(path, {
+    maxBytes: ARCHIVE_MAX_ARTIFACT_BYTES,
+    optional: true,
+  });
+  return raw === null ? null : canonicalAuthorityObject(JSON.parse(raw), "import carrier");
 }
 async function names(path: string): Promise<string[]> {
   try { return (await readdir(path)).sort(); }
@@ -103,8 +112,15 @@ async function requireStoppedSource(request: ShadowRequest): Promise<void> {
     if (!name.endsWith(".json")) continue;
     if (!/^[A-Za-z0-9_.-]+\.json$/.test(name)) reject("cold_import_lease_source_unsupported");
     const path = join(directory, name);
-    if (!(await lstat(path)).isFile()) reject("cold_import_lease_source_unsafe");
-    const raw = canonicalAuthorityObject(JSON.parse(await readFile(path, "utf8")), "source lease");
+    let rawText: string | null;
+    try {
+      rawText = await readExclusiveRegularText(path, {maxBytes: ARCHIVE_MAX_ARTIFACT_BYTES});
+    } catch (error) {
+      if (error instanceof ArchiveRegularFileError) reject("cold_import_lease_source_unsafe");
+      throw error;
+    }
+    if (rawText === null) reject("cold_import_lease_source_unsafe");
+    const raw = canonicalAuthorityObject(JSON.parse(rawText), "source lease");
     const lease = canonicalTaskLease(raw, request.goal_id, name.slice(0, -5));
     if (lease.status !== "released") reject("cold_import_lease_requires_settlement");
   }
@@ -120,12 +136,21 @@ async function sourceWitness(request: ShadowRequest): Promise<JsonObject[]> {
     ...(snapshot.evidence_files as JsonObject[]),
     ...inventory.map(item => ({path: join(request.runtime_root, "goals", request.goal_id, "task-leases", String(item.name)), bytes_sha256: item.bytes_sha256})),
   ];
+  const leaseDirectory = join(request.runtime_root, "goals", request.goal_id, "task-leases");
   return Promise.all(files.map(async file => {
+    const filePath = String(file.path);
+    const isLeaseFile = filePath.startsWith(`${leaseDirectory}/`) || filePath.startsWith(`${leaseDirectory}\\`);
     let bytes: Buffer | null = null;
     try {
-      if (!(await lstat(String(file.path))).isFile()) reject("cold_import_source_unsafe");
-      bytes = await readFile(String(file.path));
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      bytes = await readExclusiveRegularFile(filePath, {
+        maxBytes: ARCHIVE_MAX_ARTIFACT_BYTES,
+        optional: true,
+        allowHardLinks: !isLeaseFile,
+      });
+    } catch (error) {
+      if (error instanceof ArchiveRegularFileError) reject("cold_import_source_unsafe");
+      throw error;
+    }
     if ((bytes === null ? null : digest(bytes)) !== file.bytes_sha256) reject("source_changed_retry");
     return {...file, bytes_base64: bytes === null ? null : bytes.toString("base64")};
   }));
@@ -159,10 +184,17 @@ async function verifySourceBackup(value: unknown, root: string, sources: JsonObj
     const expected = backup[`${kind}_sha256`];
     if (typeof path !== "string" || !isAbsolute(path) || typeof expected !== "string" ||
         !BARE_SHA256_PATTERN.test(expected)) reject("cold_import_backup_invalid");
-    if (!(await lstat(path)).isFile()) reject("cold_import_backup_unsafe");
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(path)) hash.update(chunk);
-    if (hash.digest("hex") !== expected) reject("cold_import_backup_changed");
+    let hashed: { size: number; sha256Hex: string } | null;
+    try {
+      hashed = await hashExclusiveRegularFile(path, {
+        maxBytes: kind === "manifest" ? ARCHIVE_MAX_ARTIFACT_BYTES : null,
+        allowHardLinks: true,
+      });
+    } catch (error) {
+      if (error instanceof ArchiveRegularFileError) reject("cold_import_backup_unsafe");
+      throw error;
+    }
+    if (hashed === null || hashed.sha256Hex !== expected) reject("cold_import_backup_changed");
   }
   const included = backup.included as JsonObject[];
   if (backup.backup_profile !== STREAMING_BACKUP_PROFILE
