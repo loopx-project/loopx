@@ -305,6 +305,54 @@ test("LOOPX_DISABLE_GIT_TURN_SNAPSHOT=1 returns null without spawning git", asyn
   }
 });
 
+test("Turn diffs include new untracked files even when status hides them, without claiming older files", async t => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = initRepo(tmp);
+  git(repo, "config", "status.showUntrackedFiles", "no");
+  writeFileSync(join(repo, ".git", "info", "exclude"), "ignored.txt\n");
+  writeFileSync(join(repo, "prior.txt"), "already here\n");
+  const index = join(repo, ".git", "index");
+  const original = readFileSync(index);
+  const { baseline } = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+    work_dir: repo,
+  }) as Record<string, any>;
+  const files = async () => (await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+    baseline,
+  }) as Record<string, any>).git_changes?.files;
+
+  writeFileSync(join(repo, "ignored.txt"), "excluded\n");
+  assert.equal(await files(), undefined);
+  writeFileSync(join(repo, "new.txt"), "this turn\n");
+  const added = { path: "new.txt", status: "A", added: 1, removed: 0 };
+  assert.deepEqual(await files(), [added]);
+
+  writeFileSync(join(repo, "app.txt"), "line1\nchanged\n");
+  assert.deepEqual(await files(), [{ path: "app.txt", status: "M", added: 1, removed: 1 }, added]);
+  assert.deepEqual(readFileSync(index), original);
+  assert.equal(git(repo, "config", "status.showUntrackedFiles"), "no");
+
+  // A missing baseline ref is unknown. It cannot authorize a comparison against an empty repository.
+  delete baseline.worktrees[realpathSync(repo)].tree;
+  assert.equal(await files(), undefined);
+});
+
+test("an unborn SHA-256 checkout captures its first file using the repository's own empty tree", async t => {
+  const repo = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  git(repo, "init", "-b", "main", "--object-format=sha256");
+  const { baseline } = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+    work_dir: repo,
+  }) as Record<string, any>;
+  writeFileSync(join(repo, "first.txt"), "first\n");
+  const { git_changes } = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+    baseline,
+  }) as Record<string, any>;
+  assert.deepEqual(git_changes?.files, [{ path: "first.txt", status: "A", added: 1, removed: 0 }]);
+  assert.equal(git(repo, "ls-tree", git_changes.before_ref), "");
+  assert.equal(existsSync(join(repo, ".git", "index")), false);
+});
+
 test("symlinked and trailing-slash turn_root still prioritizes the turn checkout", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
   try {

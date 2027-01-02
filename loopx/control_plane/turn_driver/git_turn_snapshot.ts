@@ -9,7 +9,6 @@ import {
   requireNonEmptyString,
 } from "../runtime_decode.ts";
 
-const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_WORKTREES = 32;
 const MAX_FILES_PER_SNAPSHOT = 100;
 const MAX_SECONDARY_FILES = 25;
@@ -28,7 +27,7 @@ interface WorktreeState {
   rel_path: string;
   branch: string | null;
   head: string | null;
-  tree: string;
+  tree: string; // Git tree-ish: the listed commit for a clean checkout, a tree for a snapshot.
 }
 
 interface GitResult {
@@ -61,7 +60,7 @@ function runGit(
   extraEnv?: Record<string, string>,
 ): Promise<GitResult | null> {
   return new Promise((resolvePromise) => {
-    execFile(
+    const child = execFile(
       "git",
       [
         "--literal-pathspecs",
@@ -93,7 +92,14 @@ function runGit(
         resolvePromise({ code: err.code, stdout });
       },
     );
+    child.stdin?.end();
   });
+}
+
+async function emptyTreeRef(wtPath: string, timeoutMs: number): Promise<string | null> {
+  // Ask Git for the repository's object format without writing an object or touching the index.
+  const result = await runGit(wtPath, ["hash-object", "-t", "tree", "--stdin"], timeoutMs);
+  return result?.code === 0 ? result.stdout.trim() || null : null;
 }
 
 function safeRealpath(target: string): string {
@@ -138,17 +144,14 @@ async function writeWorktreeSnapshot(wtPath: string, timeoutMs: number): Promise
   }
 }
 
-async function worktreeTreeSha(wtPath: string, head: string | null, timeoutMs: number): Promise<string | null> {
-  const status = await runGit(wtPath, ["status", "--porcelain", "-z"], timeoutMs);
+async function worktreeSnapshotRef(wtPath: string, head: string | null, timeoutMs: number): Promise<string | null> {
+  // Match the temporary index's add -A even when the user's status display hides untracked files.
+  const status = await runGit(wtPath, ["status", "--porcelain", "-z", "--untracked-files=normal"], timeoutMs);
   if (!status || status.code !== 0) return null;
-  if (!status.stdout.trim()) {
-    if (head) {
-      const headTree = await runGit(wtPath, ["rev-parse", `${head}^{tree}`], timeoutMs);
-      if (headTree && headTree.code === 0 && headTree.stdout.trim().length >= 40) {
-        return headTree.stdout.trim();
-      }
-    }
-    return EMPTY_TREE_SHA;
+  if (!status.stdout) {
+    // Git diff accepts the immutable commit directly. An unborn branch lists an all-zero HEAD.
+    if (!head) return null;
+    return /^0+$/.test(head) ? emptyTreeRef(wtPath, timeoutMs) : head;
   }
   return writeWorktreeSnapshot(wtPath, timeoutMs);
 }
@@ -207,7 +210,7 @@ async function scanWorktrees(
       ? rawBranch.slice("refs/heads/".length)
       : (rawBranch || null);
     const head = item.HEAD && item.HEAD.length >= 40 ? item.HEAD : null;
-    const tree = await worktreeTreeSha(resolved, head, Math.min(timeoutMs, remaining));
+    const tree = await worktreeSnapshotRef(resolved, head, Math.min(timeoutMs, remaining));
     if (!tree) {
       scanComplete = false;
       continue;
@@ -227,20 +230,22 @@ async function mergeBaseForNewWorktree(
   wtPath: string,
   head: string | null,
   timeoutMs: number,
-): Promise<string> {
-  if (head) {
+): Promise<string | null> {
+  if (head && !/^0+$/.test(head)) {
     for (const candidate of DEFAULT_BASE_CANDIDATES) {
       const mb = await runGit(wtPath, ["merge-base", candidate, head], timeoutMs);
-      if (mb && mb.code === 0 && mb.stdout.trim().length >= 40) {
+      if (!mb) return null;
+      if (mb.code === 0 && mb.stdout.trim().length >= 40) {
         return mb.stdout.trim();
       }
     }
     const parent = await runGit(wtPath, ["rev-parse", `${head}^`], timeoutMs);
-    if (parent && parent.code === 0 && parent.stdout.trim().length >= 40) {
+    if (!parent) return null;
+    if (parent.code === 0 && parent.stdout.trim().length >= 40) {
       return parent.stdout.trim();
     }
   }
-  return EMPTY_TREE_SHA;
+  return emptyTreeRef(wtPath, timeoutMs);
 }
 
 async function diffTreeSummary(
@@ -309,7 +314,7 @@ function readTimeoutMs(raw: unknown, fallback: number): number {
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, 15_000) : fallback;
 }
 
-/** Capture repository + linked worktree tree hashes before a managed turn starts. */
+/** Capture repository + linked worktree snapshot references before a managed turn starts. */
 export async function captureGitTurnBaseline(params: JsonObject): Promise<JsonObject> {
   if (process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT === "1") {
     return { baseline: null };
@@ -390,15 +395,15 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
   const candidates: CandidateSummary[] = [];
   for (const [key, after] of Object.entries(afterStates)) {
     const rawBefore = beforeWorktrees[key];
-    let beforeRef: string;
+    let beforeRef: string | null;
     if (rawBefore && typeof rawBefore === "object" && !Array.isArray(rawBefore)) {
       const before = rawBefore as JsonObject;
-      const beforeTree = typeof before.tree === "string" ? before.tree : "";
+      const beforeTree = typeof before.tree === "string" ? before.tree : null;
       const beforeHead = typeof before.head === "string" ? before.head : null;
       if (beforeTree === after.tree && beforeHead === after.head) {
         continue;
       }
-      beforeRef = beforeTree || EMPTY_TREE_SHA;
+      beforeRef = beforeTree;
     } else {
       // Only attribute merge-base diff to an unseen worktree when baseline scanned every live worktree;
       // otherwise an unscanned pre-existing worktree would falsely credit older commits to this turn.
@@ -408,6 +413,7 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
       beforeRef = await mergeBaseForNewWorktree(after.path, after.head, timeoutMs);
     }
 
+    if (!beforeRef) continue;
     const summary = await diffTreeSummary(
       after.path,
       beforeRef,
