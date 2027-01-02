@@ -82,3 +82,28 @@ test('Goal Surface hero keeps Core acceptance ahead of local completion and loca
   assert.ok(statusText.indexOf(t('loopx.accept.tree.gatesSummary', 1, 2)) < statusText.indexOf(t('loopx.delivery.failed', 1)));
   await act(async () => view.unmount());
 });
+
+test('Goal overview reads the daemon status with a stale directory when scoped detail fails and preserves display labels', async () => {
+  const value = packet('idle');
+  const detail = parseGoalDetail(value, goalId);
+  const goal = { ...parseLoopxStatus(value).goals[0]!, status: 'connected_without_run' };
+  const model = synthesizeLocalGoalSurface(detail, 'explore').dataModel;
+  const render = (status: string, loaded?: typeof detail, directory = goal) => React.createElement(GoalSurfaceOverview, {
+    reader: { goal: directory, threads: [], tree: null, onOpen() {} }, detail: loaded,
+    data: { ...model, goal: { ...model.goal, status } }, children: null,
+  });
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(render(goal.status, undefined, { ...goal, status: 'unknown' })); });
+  const label = () => view.root.findByProps({ className: 'gs-hero' }).findByProps({ role: 'status' }).children.join('');
+  try {
+    assert.equal(label(), t('loopx.goal.status.connected_without_run'));
+    await act(async () => view.update(render('active', undefined, { ...goal, status: 'active' })));
+    assert.equal(label(), t('loopx.goalsPage.filterIdle'));
+    await act(async () => view.update(render('Current_phase')));
+    assert.equal(label(), 'Current_phase');
+    await act(async () => view.update(render('Scoped_result', detail)));
+    assert.equal(label(), 'Scoped_result');
+  } finally {
+    await act(async () => view.unmount());
+  }
+});

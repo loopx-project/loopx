@@ -1498,6 +1498,11 @@ export function historyTailState(history: unknown, freshness: unknown): MetricFr
 /** How many todo rows the default checklist lists. The Tasks tab has the whole board. */
 export const DEFAULT_CHECKLIST_ROWS = 12;
 
+// An active Goal alone does not prove that a turn is running.
+export function goalSurfaceStatusWord(status: string, fallback?: string): string {
+  return status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status, fallback);
+}
+
 /**
  * Builds the surface for a Goal whose daemon has no surface to give, binding only what the
  * Goal's own status carries: its status, what it waits on, the recommended action, both todo
@@ -1551,7 +1556,7 @@ export function synthesizeLocalGoalSurface(
   const stateLabel = finished ? t('loopx.goalsPage.filterDone') : stopped ? t('loopx.stoppedShort')
     : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou')
     : observations?.latestProgress ? t('loopx.delivery.progress') : live ? t('loopx.goalsPage.filterRunning')
-    : status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status);
+    : goalSurfaceStatusWord(status);
   const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warning' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
   const recommendation = (!finished && !stopped && !waitingOnYou && !observations?.acceptanceTree?.pendingOwnerGate
     ? executionNext(execution)?.title : null) ?? selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
