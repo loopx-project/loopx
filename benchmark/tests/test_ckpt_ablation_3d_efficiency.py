@@ -132,6 +132,59 @@ def test_invalid_measurement_blocks_certification(field, value):
     ]
 
 
+def test_usage_requires_both_observations_per_metric():
+    study = _study()
+    rows = study["slot_results"]
+    rows[1].update(output_tokens=60, peak_context_tokens=200)
+    del rows[2]["cached_input_tokens"]
+    del rows[2]["cold_prefill_tokens"]
+    summary = summarize_ablation_results(**study)
+    arm = summary["arms"]["arm1_auto_fold"]
+    assert arm["cached_input_tokens"] is None
+    assert arm["uncached_input_tokens"] == 600_000
+    assert arm["cache_aware_effective_input_tokens"] is None
+    assert arm["output_tokens"] is None
+    assert arm["peak_context_tokens"] is None
+    assert arm["cold_prefill_tokens"] is None
+    cache = arm["cache_and_prefill_efficiency"]
+    assert cache["cold_prefill_tokens"] is cache["cold_prefill_ratio"] is None
+    assert cache["cache_hit_rate"] is None
+    baseline = summary["arms"]["arm0_baseline"]
+    assert baseline["cache_aware_effective_input_tokens"] == 740_000
+    assert baseline["output_tokens"] is None
+    assert "| n/a | `unknown` |" in render_ablation_markdown(summary)
+
+
+@pytest.mark.parametrize("value", [None, False, -1, 0.5, "4", float("nan")])
+def test_invalid_usage_cannot_be_coerced_to_a_count(value):
+    study = _study()
+    first, second = study["slot_results"][1:3]
+    first.update(output_tokens=4, peak_context_tokens=10)
+    second.update(output_tokens=value, peak_context_tokens=value, uncached_input_tokens=value)
+    arm = summarize_ablation_results(**study)["arms"]["arm1_auto_fold"]
+    assert arm["output_tokens"] is arm["peak_context_tokens"] is None
+    assert arm["uncached_input_tokens"] is arm["cache_aware_effective_input_tokens"] is None
+    assert arm["cached_input_tokens"] == 1_400_000
+    assert arm["cache_and_prefill_efficiency"]["cold_prefill_ratio"] is None
+
+
+def test_measured_zero_usage_and_peak_are_preserved():
+    study = _study()
+    for row in study["slot_results"]:
+        row.update(output_tokens=0, peak_context_tokens=0, cold_prefill_tokens=0)
+    first, second = study["slot_results"][1:3]
+    first.update(output_tokens=4, peak_context_tokens=10)
+    second.update(output_tokens=2, peak_context_tokens=7)
+    summary = summarize_ablation_results(**study)
+    arm = summary["arms"]["arm1_auto_fold"]
+    assert arm["output_tokens"] == 6
+    assert arm["peak_context_tokens"] == 10
+    assert arm["cache_and_prefill_efficiency"]["cold_prefill_ratio"] == 0
+    baseline = summary["arms"]["arm0_baseline"]
+    assert baseline["output_tokens"] == baseline["peak_context_tokens"] == 0
+    assert "| 0 | `unknown` |" in render_ablation_markdown(summary)
+
+
 def test_weakest_coverage_and_incomplete_schedule():
     study = _study()
     rows = study["slot_results"]
