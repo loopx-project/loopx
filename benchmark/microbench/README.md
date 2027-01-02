@@ -145,6 +145,7 @@ uv run --extra test python -m pytest -q tests/control_plane/test_turn_replan_wri
   -k 'periodic_replan_and_selected_work_share_one_effect or repeated_periodic_continuation'
 uv run --extra test python -m pytest -q tests/test_managed_replan_refresh.py tests/test_native_steward_turn_host.py \
   -k 'selected_managed_work_can_answer or without_a_todo_validator'
+uv run --extra test python -m pytest -qs tests/control_plane/test_periodic_review_followthrough.py
 ```
 
 The first command exercises the TS Quota and Replan owners. It checks ordinary,
@@ -164,4 +165,19 @@ Without a declared check, a managed selection defers to read-only review.
 A CLI Turn supplying its own check can still proceed. Scripted answers test
 the available choices and their effects. Model preference and long-horizon
 utility remain unmeasured.
+
+The fourth command freezes one disposable offer per store. For each review
+choice the next Turn consumes the approved pair (17, 25), a changed pair
+(17, 24), or a different pair with the same sum (18, 24). The validator
+checks both the inputs and the answer. After a rejection the fixture restores
+the original plan and starts a new Turn. Replaying both journals must preserve
+the old failure and the new success without another call or debit.
+
+Each row counts consumer Host attempts and all debits since the offer. A clean
+run and a corrected run each spend two slots, but correction takes a second
+consumer attempt. Times start at choice submission. `attempt_ms` ends at
+the first result and `first_verified_ms` includes any required correction.
+Both include unhinted selection and exclude setup, proposal authoring and
+replay. These scripted runs cannot establish a model benefit.
+
 The existing M5a/M5b workload and identifiers remain unchanged.
