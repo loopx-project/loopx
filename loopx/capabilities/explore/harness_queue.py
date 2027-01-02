@@ -11,6 +11,7 @@ import time
 from typing import Protocol, TypedDict, cast
 
 from .episode_runtime import item_concurrency_keys
+from .explore_regular_file_io import atomic_write_regular_bytes, read_regular_text
 
 HARNESS_ARM_SCHEMA_VERSION = "loopx_explore_harness_arm_v0"
 HARNESS_RUNTIME_POLICY_SCHEMA_VERSION = "loopx_explore_harness_runtime_policy_v0"
@@ -155,18 +156,21 @@ def _now_perf_minutes(start: float) -> float:
 
 
 def _write_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_regular_bytes(
+        path,
+        encoded,
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
     )
 
 
 def _read_json(path: Path) -> object:
-    if not path.exists():
-        return None
     try:
-        return cast(object, json.loads(path.read_text(encoding="utf-8-sig")))
-    except json.JSONDecodeError:
+        return cast(object, json.loads(read_regular_text(path, encoding="utf-8-sig")))
+    except (FileNotFoundError, json.JSONDecodeError):
         return None
 
 

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .explore_regular_file_io import open_regular_binary_read
+
 
 def read_recent_explore_findings(path: Path, *, goal_id: str) -> tuple[list[dict[str, Any]], bool]:
     """Read a bounded window of immutable evidence for the first viewport.
@@ -19,7 +21,7 @@ def read_recent_explore_findings(path: Path, *, goal_id: str) -> tuple[list[dict
     byte_limit = 256 * 1024
     record_limit = 48
     try:
-        with path.open("rb") as handle:
+        with open_regular_binary_read(path) as handle:
             size = handle.seek(0, 2)
             start = max(0, size - byte_limit)
             handle.seek(max(0, start - 1))

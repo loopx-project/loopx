@@ -32,6 +32,7 @@ from ...public_safe_text import (
 )
 from ..deep_research.runtime import load_state, state_path as deepresearch_state_path
 from ..external_research.projection import _validate_admission, validate_receipt
+from .explore_regular_file_io import append_regular_text, read_regular_bytes
 from .machine_defaults import resolve_explore_goal
 from .result_log import (
     FORBIDDEN_TEXT_MARKERS,
@@ -245,11 +246,10 @@ def _append_sanitized_findings(
             ]
             for item in validated:
                 validate_explore_result_event_attribution(item)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(
-                    "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in validated)
-                )
+            append_regular_text(
+                log_path,
+                "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in validated),
+            )
     return {
         "ok": True,
         "schema_version": BRIDGE_SCHEMA_VERSION,
@@ -394,7 +394,7 @@ def export_deepresearch_citations_to_explore(
     state = load_state(project)
     if state is None:
         raise ValueError("no deepresearch ledger exists in this project to export")
-    before_bytes = state_file.read_bytes()
+    before_bytes = read_regular_bytes(state_file, reject_hardlinks=False)
     _check_goal_match(goal_id, expected_goal_id, state, label="deepresearch ledger")
     _require_enabled_explore_goal(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
@@ -497,7 +497,7 @@ def export_deepresearch_citations_to_explore(
             "project": str(project),
             "exported_citations": exported_refs,
             "redacted_source_count": redacted_source_count,
-            "deepresearch_ledger_mutated": state_file.read_bytes() != before_bytes,
+            "deepresearch_ledger_mutated": read_regular_bytes(state_file, reject_hardlinks=False) != before_bytes,
         },
     )
     return result

@@ -19,7 +19,6 @@ from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -31,6 +30,11 @@ from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sql
 from ...file_lock import exclusive_file_lock
 from ...paths import validate_goal_id_path_segment
 from .checkpoint_ratchet import run_goal_checkpoint_ratchet
+from .explore_regular_file_io import (
+    atomic_write_regular_bytes,
+    read_regular_json,
+    reject_symlink_or_non_regular_if_exists,
+)
 
 RESEARCH_MODE_CAPABILITY_ID = "explore-research-mode"
 RESEARCH_MODE_HOOK_ID = "explore.research_mode"
@@ -83,7 +87,11 @@ def _init_sqlite_table(conn: sqlite3.Connection) -> None:
 
 
 def _read_sqlite_state(sqlite_path: Path, scope_key: str) -> tuple[dict[str, Any] | None, str | None, bool]:
-    if not sqlite_path.is_file():
+    try:
+        existing = reject_symlink_or_non_regular_if_exists(sqlite_path, reject_hardlinks=True)
+    except OSError:
+        return None, None, True
+    if existing is None:
         return None, None, False
     try:
         with closing(sqlite3.connect(str(sqlite_path), timeout=5.0)) as conn:
@@ -107,6 +115,7 @@ def _read_sqlite_state(sqlite_path: Path, scope_key: str) -> tuple[dict[str, Any
 
 def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, Any], state_sha: str) -> None:
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    reject_symlink_or_non_regular_if_exists(sqlite_path, reject_hardlinks=True)
     with closing(sqlite3.connect(str(sqlite_path), timeout=5.0)) as conn:
         _init_sqlite_table(conn)
         conn.execute(
@@ -149,15 +158,17 @@ def read_research_mode_state(
     file_state: dict[str, Any] | None = None
     file_sha: str | None = None
     file_corrupt = False
-    if file_path.is_file():
-        try:
-            loaded = json.loads(file_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                file_state = loaded
-                file_sha = _sha256_text(_stable_json(loaded))
-            else:
-                file_corrupt = True
-        except (OSError, ValueError, TypeError):
+    try:
+        loaded = read_regular_json(file_path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        file_corrupt = True
+    else:
+        if isinstance(loaded, dict):
+            file_state = loaded
+            file_sha = _sha256_text(_stable_json(loaded))
+        else:
             file_corrupt = True
 
     sqlite_state, sqlite_sha, sqlite_corrupt = _read_sqlite_state(sqlite_path, scope_key)
@@ -182,10 +193,14 @@ def _pending_state_path(file_path: Path) -> Path:
 
 
 def _write_json_file_atomic(target_path: Path, serialized: str) -> None:
-    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(serialized + "\n", encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, target_path)
+    atomic_write_regular_bytes(
+        target_path,
+        (serialized + "\n").encode("utf-8"),
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
+    )
 
 
 def _reconcile_pending_research_mode_state(
@@ -197,11 +212,11 @@ def _reconcile_pending_research_mode_state(
     """Finish a previously staged two-phase state commit after a transient write fault."""
     _rm_dir, file_path, sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
     pending_path = _pending_state_path(file_path)
-    if not pending_path.is_file():
-        return
     try:
-        loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        loaded = read_regular_json(pending_path)
+    except FileNotFoundError:
+        return
+    except (ValueError, TypeError):
         return
     if not isinstance(loaded, dict):
         return
@@ -369,10 +384,8 @@ def _load_research_profiles(
     if isinstance(raw_profiles_path, str) and raw_profiles_path.strip():
         candidate = Path(raw_profiles_path).expanduser()
         if not candidate.is_absolute():
-            candidate = (workspace_dir / candidate).resolve()
-        else:
-            candidate = candidate.resolve()
-        loaded = json.loads(candidate.read_text(encoding="utf-8"))
+            candidate = workspace_dir / candidate
+        loaded = read_regular_json(candidate, reject_hardlinks=False)
         if not isinstance(loaded, Mapping):
             raise ValueError("research_mode profiles_path must decode to a JSON object")
         file_extras = dict(loaded)

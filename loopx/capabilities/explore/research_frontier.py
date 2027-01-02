@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
+from .explore_regular_file_io import read_regular_text
 from .machine_defaults import resolve_explore_goal
 
 from collections.abc import Mapping, Sequence
@@ -37,7 +38,7 @@ def read_research_todo_history(
         path = goal_state_path(goal)
         if path is None:
             raise ValueError("research lineage requires the Goal's canonical Todo source")
-        state_text = path.read_text(encoding="utf-8")
+        state_text = read_regular_text(path, encoding="utf-8", reject_hardlinks=False)
     active = parse_active_state_todos(state_text, item_limit=None, goal=goal).get("agent_todos", {}).get("items", [])
     _, archived, _ = parse_todo_source(state_text, goal=goal)
     return [*active, *[todo for todo in archived if todo.get("role") != "user"]]
