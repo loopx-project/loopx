@@ -110,3 +110,29 @@ example : replay ⟨1, 0⟩ true [.loseReceipt, .publish ⟨2, none⟩] = none :
 example : replay ⟨1, 0⟩ true [.publish ⟨1, some 1⟩] = none := by decide
 
 end SettlementReplay
+
+namespace MonitorReplay
+
+-- One admitted Monitor effect and its independently read transaction receipt.
+-- Project the physical index in order, keeping only claims for that effect.
+-- Each bit says whether that row agrees with the receipt. Absence may require
+-- repair and is never evidence for an already indexed replay.
+def reusable (claims : List Bool) : Bool := claims == [true]
+
+theorem uniqueExact (claims : List Bool) :
+    reusable claims = true ↔ claims.length = 1 ∧ true ∈ claims := by
+  match claims with
+  | [] => simp [reusable]
+  | bit :: rest => simp [reusable]; grind
+
+theorem duplicateBlocks (before between after : List Bool) (first second : Bool) :
+    reusable (before ++ first :: (between ++ second :: after)) = false := by
+  rw [Bool.eq_false_iff, Ne, uniqueExact]
+  simp only [List.length_append, List.length_cons]
+  omega
+
+example : reusable [true] = true := by decide
+example : reusable [false, true] = false := by decide
+example : reusable [true, true] = false := by decide
+
+end MonitorReplay

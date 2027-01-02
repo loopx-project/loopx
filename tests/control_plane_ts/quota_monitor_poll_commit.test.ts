@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { linkSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   evaluateQuotaMonitorPollCommit,
@@ -557,6 +558,90 @@ test("commit owns the repairable run artifacts and exact-effect replay", async (
   });
   assert.equal(observationConflict.status, "conflict");
   assert.deepEqual(observationConflict.conflict_fields, ["result_hash"]);
+});
+
+test("Monitor replay requires one exact indexed claim for the admitted effect", async t => {
+  const root = await tempRuntime(t);
+  const effect = "quota-monitor-poll:unique";
+  const params = request({
+    phase: "commit", execute: true, runtime_root: root, effect_id: effect, turn_instance_id: "unique",
+  });
+  const written = await evaluateQuotaMonitorPollCommit(params);
+  assert.equal(written.status, "written");
+  assert.equal(written.effect_id, effect);
+
+  const runs = join(root, "goals", goalId, "runs");
+  const index = join(runs, "index.jsonl");
+  const transactions = join(runs, ".transactions", "quota-monitor-poll");
+  const name = createHash("sha256").update(effect).digest("hex").slice(0, 24) + ".json";
+  const readReceipt = async () => {
+    assert.deepEqual(await readdir(transactions), [name]);
+    return JSON.parse(await readFile(join(transactions, name), "utf8"));
+  };
+  const receipt = await readReceipt();
+  assert.equal(receipt.status, "prepared");
+  assert.equal(receipt.effect_id, effect);
+  assert.equal(receipt.request_digest, written.request_digest);
+  const exact = JSON.parse(await readFile(index, "utf8"));
+  assert.deepEqual(exact, receipt.index_record);
+  assert.equal(exact.goal_id, goalId);
+  assert.equal(exact.turn_instance_id, "unique");
+  assert.equal(exact.quota_monitor_poll_commit.effect_id, effect);
+  assert.equal(exact.quota_monitor_poll_commit.request_digest, receipt.request_digest);
+  const readRun = async () => JSON.parse(await readFile(exact.json_path, "utf8"));
+  const run = await readRun();
+  assert.deepEqual(run, receipt.record);
+  assert.equal(run.monitor_event.source, params.source);
+  assert.equal(run.material_change, false);
+
+  const other = { ...exact, quota_monitor_poll_commit: { ...exact.quota_monitor_poll_commit, effect_id: "other" } };
+  const drift = { ...exact, material_change: true };
+  const checks: string[] = [];
+  const outcomes: boolean[] = [];
+  for (const rows of [[exact], [other, exact], [drift], [drift, exact], [exact, drift], [exact, exact]]) {
+    const history = rows.map(row => JSON.stringify(row) + "\n").join("");
+    await writeFile(index, history);
+    let reused = false;
+    try {
+      const result = await evaluateQuotaMonitorPollCommit(params);
+      assert.equal(result.status, "replayed");
+      assert.equal(result.effect_id, effect);
+      assert.equal(result.payload.appended, false);
+      reused = true;
+    } catch (error) {
+      if (!(error instanceof EffectRuntimeRequestError && error.code === "artifact_conflict")) throw error;
+    }
+    const observed = await readFile(index, "utf8");
+    assert.equal(observed, history);
+    const stored = await readReceipt();
+    assert.deepEqual(stored, receipt);
+    assert.deepEqual(await readRun(), run);
+    const claims = observed.trim().split("\n").map(line => JSON.parse(line))
+      .filter(row => row.quota_monitor_poll_commit.effect_id === effect)
+      .map(row => isDeepStrictEqual(row, stored.index_record));
+    checks.push(`example : MonitorReplay.reusable [${claims}] = ${reused} := by decide`);
+    outcomes.push(reused);
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/SettlementReplay.lean", import.meta.url), "utf8");
+    const proof = spawnSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: [model, ...checks].join("\n"), encoding: "utf8", timeout: 60000,
+    });
+    assert.equal(proof.status, 0, proof.error?.message ?? proof.stdout + proof.stderr);
+  }
+  assert.deepEqual(outcomes, [true, true, false, false, false, false]);
+
+  // A duplicate must also block repair of missing content.
+  const duplicate = (JSON.stringify(exact) + "\n").repeat(2);
+  await writeFile(index, duplicate);
+  await unlink(exact.json_path);
+  await assert.rejects(() => evaluateQuotaMonitorPollCommit(params), { code: "artifact_conflict" });
+  await assert.rejects(readRun, { code: "ENOENT" });
+  assert.equal(await readFile(index, "utf8"), duplicate);
+  assert.deepEqual(await readReceipt(), receipt);
+  await writeFile(index, JSON.stringify(exact) + "\n");
+  assert.equal((await evaluateQuotaMonitorPollCommit(params)).status, "repaired");
+  assert.deepEqual(await readRun(), run);
 });
 
 test("Todo commit journals provider intent before writeback and resumes exactly once", async (t) => {
