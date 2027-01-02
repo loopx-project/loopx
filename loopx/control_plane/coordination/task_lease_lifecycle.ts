@@ -9,9 +9,10 @@ import {CoordinationCommandReceipt, commandReceiptResult} from "./command_receip
 import {indexCoordinationProjection, prepareCoordinationProjectionCommit, validateCoordinationTodoReadModel,
   type CoordinationProjectionMutation} from "./coordination_projection.ts";
 import {planLeaseClaimTransfer} from "./lease_claim_transfer.ts";
-import {decideTaskLeaseLifecycle, materializeTaskLeaseLifecycle,
+import {decideTaskLeaseLifecycle, materializeTaskLeaseLifecycle, taskLeaseLifecycleDeadline,
   type TaskLeaseLifecycleDecisionOperation, type TaskLeaseLifecycleDecisionCommand} from "../work_items/task_lease_lifecycle_decision.ts";
 import {requireStringLiteral} from "../runtime_decode.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {HANDOFF_MODES, EXECUTION_HANDOFF_MODES, retiredHandoffModeRejection, HANDOFF_MODE_RETIRED_REASON,
   type ExecutionHandoffMode} from "./handoff_mode_policy.ts";
 import {leaseEpoch, leaseIsActive, leaseVersion, normalizeGoalId,
@@ -114,6 +115,13 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
           lease.idempotency_key !== (command.new_idempotency_key ?? input.idempotency_key) ||
           leaseVersion(lease) !== input.expected_version! + (released ? 0 : 1)) {
         throw new AuthorityStoreProtocolError("canonical lease receipt does not match its intent");
+      }
+      if (!released) {
+        // Replay proves the historical term, independent of later renewals and the retry clock.
+        const at = typeof lease.updated_at === "string" ? parseIsoTimestamp(lease.updated_at) : null;
+        if (at === null || lease.expires_at !== taskLeaseLifecycleDeadline(at, command.ttl_seconds!)) {
+          throw new AuthorityStoreProtocolError("canonical lease receipt deadline does not match its TTL");
+        }
       }
       if (input.transfer_claim && (fields.transfer_claim !== true || fields.claimed_by !== command.new_owner ||
           fields.todo_id !== input.todo_id || fields.todo_changed !== (input.owner !== command.new_owner))) {

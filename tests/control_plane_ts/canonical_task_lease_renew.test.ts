@@ -328,6 +328,59 @@ for (const provider of ["file", "sqlite"] as const) {
     if (after.status === "loaded") assert.equal(after.cursor, "2");
     await assert.rejects(access(join(runtime, "goals", goal, "task-leases/todo_renew.json")));
   });
+  for (const operation of ["renew", "transfer"] as const) {
+    providerTest(`${provider} ${operation} receipt deadline must match the operation TTL`, async t => {
+      const at = new Date("2026-09-13T10:05:00.999Z");
+      for (const fault of [null, {expires_at: "2026-09-13T10:06:02Z"},
+        {expires_at: "2026-09-13T10:06:00Z"}, {updated_at: "2026-09-13T10:05:01Z"},
+        {updated_at: null}, {updated_at: "2026-02-30T10:05:00Z", expires_at: "2026-03-02T10:06:01Z"}]) {
+        const {store, request, lease, runtime, goal} = await fixture(t, provider);
+        const command = {...request, operation, ttl_seconds: 61,
+          ...(operation === "transfer" ? {schema_version: TASK_LEASE_CANONICAL_LIFECYCLE_REQUEST_SCHEMA,
+            new_owner: request.owner, new_idempotency_key: "rotated"} : {})};
+        const expected = {...lease, version: 2, updated_at: "2026-09-13T10:05:00.999Z",
+          expires_at: "2026-09-13T10:06:01Z",
+          ...(operation === "transfer" ? {lease_epoch: 8, idempotency_key: "rotated"} : {})};
+        const id = `lease-${operation}:${taskLeaseOperationIdentity({new_owner: null, new_idempotency_key: null, ...command})}`;
+        // Inject a contradictory receipt without changing the request digest or business row.
+        const writer: AuthorityStore = {storeIdentity: () => store.storeIdentity(), loadAuthority: () => store.loadAuthority(),
+          readReceipt: key => store.readReceipt(key), scanCommitted: (...args) => store.scanCommitted(...args),
+          commitAuthority: input => {
+            const receipts = structuredClone(input.receipts);
+            if (fault) Object.assign((receipts[0]!.result as JsonObject).lease as JsonObject, fault);
+            return store.commitAuthority({...input, receipts});
+          }};
+        const first = await executeCanonicalTaskLeaseLifecycle(writer, {...command, now: at,
+          registered_agents: ["agent-a", "agent-b"]}, async next => {assert.deepEqual(next, expected);});
+        const reader = provider === "sqlite"
+          ? new SqliteAuthorityStore(join(runtime, "authority/sqlite-v0"), goal)
+          : new FileAuthorityStore(join(runtime, "authority/file-v0"), goal);
+        const head = await reader.loadAuthority();
+        if (head.status !== "loaded") assert.fail("missing committed lease");
+        assert.equal(head.cursor, "2");
+        assert.deepEqual(head.head.leases, [expected]);
+        const receipt = await reader.readReceipt(id);
+        if (receipt.status !== "found") assert.fail("missing retained receipt");
+        assert.equal(receipt.cursor, head.cursor);
+        assert.equal(receipt.provider_revision, head.provider_revision);
+        assert.equal(receipt.receipts.length, 1);
+        assert.equal(receipt.receipts[0]!.operation_id, id);
+        assert.deepEqual((receipt.receipts[0]!.result as JsonObject).lease, {...expected, ...fault});
+        const retry = await executeTaskLeaseLifecycle(command, {now: () => new Date("2026-09-14T10:05:00Z")});
+        assert.deepEqual(await reader.loadAuthority(), head);
+        assert.deepEqual(await reader.readReceipt(id), receipt);
+        if (fault) {
+          assert.equal(retry.error_code, "invalid_coordination_command_receipt", JSON.stringify({fault, status: retry.status}));
+          assert.equal(retry.ok, false);
+          assert.equal(first.reason_code, "invalid_coordination_command_receipt");
+        } else {
+          assert.equal(first.status, "applied");
+          assert.equal(retry.status, "replayed");
+          assert.deepEqual(retry.lease, expected);
+        }
+      }
+    });
+  }
   providerTest(`${provider} old renewal receipt survives later renewals and expiry without extending again`, async t => {
     const {store, request, runtime, goal} = await fixture(t, provider);
     const first = await executeTaskLeaseLifecycle(request, {now: () => NOW}); assert.equal(first.ok, true);
