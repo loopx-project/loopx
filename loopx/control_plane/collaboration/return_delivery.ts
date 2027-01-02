@@ -591,8 +591,10 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     }
     if (!checkpointed) return returnResponse({source_unavailable: true});
   }
-  if (inspected.interim_superseded) {
-    await writeDeliveryState(command, state, { status: "superseded", reason: "conclusion_ready",
+  const progress = reply.progress_only === true && (state.status ?? "queued") === "queued" && state.attempt == null;
+  if (inspected.interim_superseded || progress) {
+    await writeDeliveryState(command, state, { status: "superseded",
+      ...(progress ? {reason: "progress_recorded", request_id: reply.request_id, result_key: command.key} : {reason: "conclusion_ready"}),
       ...(command.exact ? { goal_ref: reply.goal_ref } : {}) });
     return returnResponse();
   }

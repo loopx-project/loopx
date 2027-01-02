@@ -749,6 +749,7 @@ def _record_result(
                 _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
+        **({"progress_only": True} if plan["value"].get("progress_only") else {}),
         **({"replay": plan["replay"]} if include_replay else {}),
         **({"repository_verified": plan["value"]["repository_delivery"]["verified"],
             "remaining_work": plan["value"].get("remaining_work")}
@@ -817,7 +818,7 @@ def _result_observation(key, value):
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
             "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output",
-            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "repository_delivery", "return_format_version", "provider_delivery_id",
+            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "repository_delivery", "return_format_version", "provider_delivery_id", "progress_only",
         ) if field in value},
         "text_chars": len(text),
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
