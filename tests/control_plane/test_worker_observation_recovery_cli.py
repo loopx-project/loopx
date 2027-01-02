@@ -11,7 +11,7 @@ import sys
 import pytest
 
 import loopx
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from research_worker_readback_fixture import AGENT, GOAL, _write_authority
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.control_plane.quota.host_poll_receipts import (
@@ -23,8 +23,13 @@ from loopx.control_plane.quota.host_poll_receipts import (
 REPO = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "worker-obs-rec-cli-rt-"):
+        yield
+
+
 def _worker_fixture(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Subprocesses exercise this owner's installation, including wheel tests.
     monkeypatch.setenv("PYTHONPATH", str(Path(loopx.__file__).resolve().parent.parent))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "worker-state"))

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_explore_result_writeback import ATTACHMENT
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _initialize_fixture_authority,
@@ -14,8 +14,13 @@ from tests.control_plane.test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "outcome-explore-rev-rt-"):
+        yield
+
+
 def _batch_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, separate_review: bool = False):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0].update(status="active", explore_graph={"enabled": True})

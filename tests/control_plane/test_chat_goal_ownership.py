@@ -15,18 +15,22 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.todos.provider_handoff_mode import set_canonical_handoff_mode
 from loopx.todos import add_goal_todo
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-goal-ownership-rt-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def api(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def api(tmp_path, request):
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     rows = []
@@ -90,7 +94,6 @@ def api(tmp_path, monkeypatch, request):
     server.shutdown()
     thread.join(5)
     server.server_close()
-    restart_effect_runtime()
 
 
 def preview(call, mode="hard_lease"):
