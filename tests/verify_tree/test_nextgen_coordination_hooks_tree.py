@@ -1583,12 +1583,12 @@ def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
     scope = ("--local-delivery-scope", "selected", "--sender-id", "owner-ops", "--execute")
     inbox("configure-delivery-scope", "--channel-id", "ext-steward-chan", *scope, reject=True)
     assert inbox("configure-delivery-scope", *channel, *scope)["readback_verified"] is True
-    for action, changed in (
-        ("grant-delivery-target", True), ("grant-delivery-target", False),
-        ("revoke-delivery-target", True), ("revoke-delivery-target", False),
-    ):
-        receipt = inbox(action, *channel, *receiver, "--execute")
-        assert receipt["readback_verified"] is True and receipt["changed"] is changed
+    for action, granted in (("grant-delivery-target", True), ("revoke-delivery-target", False)):
+        for changed in (True, False):
+            receipt = inbox(action, *channel, *receiver, "--execute")
+            assert receipt["readback_verified"] is True and receipt["changed"] is changed
+            assert receipt["granted_after"] is granted
+            assert receipt["target"]["goal_id"] == ws.goal_id and receipt["target"]["agent_id"] == "agent-b"
 
     brief_path = root / "brief.json"
     brief_path.write_text(
@@ -1635,24 +1635,25 @@ def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
     report = (*receiver, *ref, "--phase", "conclusion")
     inbox("report", *report, "--update-id", "vt06-premature-upd", "--reply-text", "Too early", reject=True)
     milestone = "Initial milestone verified. Running the public boundary check."
+    remaining = "Run final public boundary scan"
+    resume = "Immediately in the current verification segment"
     initial = inbox(
-        "report", *report, "--reply-text", milestone, "--remaining-work", "Run final public boundary scan",
-        "--resume-when", "Immediately in the current verification segment",
+        "report", *report, "--reply-text", milestone, "--remaining-work", remaining, "--resume-when", resume,
     )
     reply_text = "Verified portable contract slice with zero boundary findings."
     update = (*report, "--update-id", "vt06-concl-1", "--reply-text", reply_text)
-    final = inbox("report", *update)
-    # The first conclusion has an implicit key. Only updates require an explicit key.
+    key = inbox("report", *update)["result_key"]
     assert initial.get("result_key", "conclusion") == "conclusion"
-    assert final["result_key"] and final["result_key"] != "conclusion"
-    assert inbox("report", *update)["result_key"] == final["result_key"]
+    assert key and key != "conclusion"
+    assert inbox("report", *update)["result_key"] == key
 
-    peer_items = inbox("read", *sender)["peer_returns"]["items"]
-    assert len(peer_items) == 2
-    assert all(item["request_id"] == request_id for item in peer_items)
-    assert {item.get("result_key", "conclusion"): item["text"] for item in peer_items} == {
-        "conclusion": milestone, final["result_key"]: reply_text,
-    }
+    first_result, last_result = inbox("read", *sender)["peer_returns"]["items"]
+    assert first_result["request_id"] == last_result["request_id"] == request_id
+    assert first_result.get("result_key", "conclusion") == "conclusion" and last_result["result_key"] == key
+    assert first_result["text"] == milestone and last_result["text"] == reply_text
+    assert first_result["remaining_work"] == {"summary": remaining, "resume_when": resume}
+    assert last_result.get("remaining_work") is None
+
     inbox(
         "acknowledge-return", *sender, *ref, "--turn-instance-id", "spoofed-unbound-turn-1",
         "--disposition", "accepted", reject=True,
@@ -1661,12 +1662,20 @@ def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
     assert status["request_id"] == request_id and status["decision"]["status"] == "adopt"
     assert [row["todo_id"] for row in status["linked_todos"]] == [todo_id]
 
+    # Delivery is independent of consumption. A refused acknowledgement must leave both results pending.
+    agenda = status["agenda"]
+    assert agenda["step"] == "consume_peer_result" and agenda["unconsumed_return_count"] == 2
+    returns = agenda["returns"]
+    result_keys = [row["result_key"] for row in returns]
+    assert result_keys == ["conclusion", key]
+    assert all(row["status"] == "delivered" and row["consumed"] is False for row in returns)
+
     # Scan only the public receipt. The negative control differs by a synthetic credential.
     receipt = {
         "decision": status["decision"]["status"],
         "linked_todo_count": len(status["linked_todos"]),
-        "result_keys": sorted(item.get("result_key", "conclusion") for item in peer_items),
-        "reply_text": reply_text,
+        "result_keys": result_keys,
+        "reply_text": last_result["text"],
     }
     scan_dir = root / "public_scan"
     scan_dir.mkdir()
@@ -1684,6 +1693,8 @@ def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
         assert (rc == 0) == clean and check["ok"] is clean, check
         assert check["public_boundary_scan"]["ok"] is clean
         assert check["public_boundary_scan"]["scanned_files"] == 1
+        if not clean:
+            assert any(d["code"] == "public_boundary_violation" for d in check["error_diagnostics"])
     return receipt
 
 
