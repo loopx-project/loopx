@@ -551,6 +551,52 @@ function autonomousReviewed(position = 0, obligation = "replan-first"): SourcedR
     autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta as JsonObject, obligation_id: obligation}}}};
 }
 
+test("inbox progress stays in history but cannot stand in for work on a bound or retained Todo", () => {
+  const lane = "work_lane-aaaaaaaaaaaaaaaa";
+  const identity = settlementIdentityPayload({goal_id: "goal-a", agent_id: "agent-a",
+    turn_instance_id: "turn-lane", work_lane_obligation_id: lane});
+  const inbox = {...row(2), work_lane_obligation_id: lane,
+    progress_observation: {...progress, work_item_id: lane, result_class: "advanced", fingerprint: "inbox"},
+    _source_facts: {...identity, history_position: 2, settlement_identity: identity}};
+  const unbound = autonomousReviewed();
+  const source = unbound._source_facts;
+  const ack = source.autonomous_replan_ack as JsonObject;
+  const vision = source.agent_vision as JsonObject;
+  const retained = {...unbound, _source_facts: {...source, planned_todo_ids: ["todo-a"],
+    agent_vision: {...vision, vision_patch: {acceptance_summary: "Keep measuring."}, todo_delta: ["retain:todo-a"],
+      path_delta: {...vision.path_delta as JsonObject, outcome: "continue"}},
+    autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta as JsonObject,
+      trigger_kinds: ["periodic_review_due"]}}}};
+  const obligation = {...request.obligation, obligation_id: "replan-aaaaaaaaaaaaaaaa"};
+  const open = projectReplanContext({...strideRequest, obligation, rows: [unbound, inbox]});
+  const ref = followthrough(open).observations[0]!.evidence_ref;
+  for (const previous of [reviewed(), retained]) {
+    const input = {...strideRequest, obligation, rows: [previous, inbox]};
+    const context = projectReplanContext(input);
+    const follow = followthrough(context);
+    assert.ok(evidenceRows(context).some(row => row.evidence_ref === ref));
+    assert.deepEqual(follow.observations, []);
+    assert.equal(follow.recorded_progress_count, 1);
+    assert.equal(follow.result_counts.advanced, 1);
+    assert.equal(follow.omitted_observation_count, 1);
+    assert.deepEqual(validateReplanContext(context), context);
+    const example = normalizeStrideDecision(strideControlContract(context, obligation.obligation_id).minimal_example)[0]!;
+    const review = example.previous_review as JsonObject;
+    assert.deepEqual(review.evidence_refs, []);
+    const replayInput = {...input, operation: "review_evidence", previous_decision_ref: follow.previous_decision.evidence_ref};
+    assert.equal(strideReviewMismatch(example, context,
+      projectReplanContext({...replayInput, evidence_refs: review.evidence_refs})), null);
+    const replay = projectReplanContext({...replayInput, evidence_refs: [ref]});
+    assert.deepEqual((replay.citations as JsonObject[])[0]!.linked_todo_ids, []);
+    assert.match(String(strideReviewMismatch({previous_review: {...review, evidence_refs: [ref]}},
+      context, replay)), /bound Todo/);
+    const mixed = projectReplanContext({...input, rows: [...input.rows, subsequent(3)]});
+    assert.deepEqual(followthrough(mixed).observations.map(row => row.coverage_ref), ["probe-3"]);
+    const mixedExample = strideControlContract(mixed, obligation.obligation_id).minimal_example;
+    assert.equal(strideReviewMismatch(normalizeStrideDecision(mixedExample)[0]!, mixed), null);
+  }
+});
+
 test("autonomous decisions return through their own binding and resolve without a fabricated Todo", () => {
   const latest = autonomousReviewed(2);
   const rows = [reviewed(), latest, subsequent(3)];

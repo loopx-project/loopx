@@ -461,11 +461,10 @@ def host_result_contract_retry_remediation(
         safe_summary = _redact_remediation_detail(raw_summary, limit=240)
         if autonomous_replan:
             stride_hint = (
-                " For stride_review_basis_mismatch, cite only delivered evidence_ref IDs from "
-                "review.recent_evidence or decision_followthrough (never previous_decision.evidence_ref), "
-                "and set previous_review.adoption='unknown' and goal_gain='unknown' (plus "
-                "information_gain='unknown' when decision_followthrough.observations is empty) when "
-                "no subsequent observation links to planned_work."
+                " For stride_review_basis_mismatch, cite subsequent decision_followthrough evidence "
+                "linked to the bound or retained Todo when applicable, never previous_decision.evidence_ref. "
+                "If there is no applicable work, use previous_review.evidence_refs=[] and set "
+                "previous_review.adoption='unknown', information_gain='unknown' and goal_gain='unknown'."
                 if "stride_review_basis_mismatch" in str(raw_summary)
                 else ""
             )
