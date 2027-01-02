@@ -775,6 +775,15 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     if (method === 'POST' && /^\/api\/loopx\/(?:goal\/[^/]+\/permission|goals\/[^/]+\/gates\/[^/]+\/resolve)$/.test(path)
       && !authCtx.isPermanentToken && !authCtx.isLinkToken) throw new HttpError(401, 'unauthorized');
+    const goalAutotitle = /^\/api\/loopx\/goals\/([^/]+)\/autotitle$/.exec(path);
+    if (goalAutotitle && method === 'POST') {
+      if (!authCtx.isPermanentToken || trusted) throw new HttpError(403, 'Owner access required');
+      if (!autotitle) throw new HttpError(501, '此 daemon 没有自动取名扩展');
+      let goalId: string;
+      try { goalId = decodeURIComponent(goalAutotitle[1]!); } catch { throw new HttpError(400, 'Invalid Goal id'); }
+      if (!/^[\w][\w.-]{0,199}$/.test(goalId)) throw new HttpError(400, 'Invalid Goal id');
+      return sendJson(res, 200, await autotitle.nameGoal(goalId));
+    }
     const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
     if (permission && method === 'POST') {
       // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.

@@ -418,11 +418,13 @@ rl.on('line', (line) => {
       // A naming request from 自动取名: a title wrapped the way real agents sometimes answer, with an
       // emoji only when the rules ask for one. `slow name` keeps it waiting until cancelled;
       // `later name` answers after a moment, so a test can act while the naming agent thinks.
-      if (text.includes('给下面这段对话起一个对话标题')) {
+      if (text.includes('给下面这段对话起一个对话标题') || text.includes('给下面这个目标起一个目标标题')) {
         if (text.includes('slow name')) { pendingPrompt = { id: msg.id }; return; }
-        // A rule that asks for distinct emojis gets a fitting one instead of the robot; a plain emoji
-        // rule still gets the robot; no emoji rule gets none.
-        const emoji = text.includes('注意区分度') ? '🐛 ' : text.includes('emoji') ? '🤖 ' : '';
+        // A rule that explicitly forbids emoji gets none; a rule asking for distinct emojis gets a
+        // fitting one; a plain emoji rule gets the robot; no emoji rule gets none.
+        const forbidsEmoji = /(?:不要加|不加|不要|无需|禁用|禁止|不用|勿加|别加|\b(?:no|without|avoid|never|don't|do\s+not)\b)\s*[^\n。.;；,，]{0,16}(?:emoji|表情|絵文字)/i.test(text)
+          || /(?:絵文字|emoji)\s*(?:は|を)?\s*(?:なし|不要|禁止|使わない|入れない)/i.test(text);
+        const emoji = forbidsEmoji ? '' : text.includes('注意区分度') ? '🐛 ' : text.includes('emoji') ? '🤖 ' : '';
         const title = `${emoji}修复登录超时`;
         const answer = () => {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `标题：「${title}」\n` } });

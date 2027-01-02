@@ -172,8 +172,8 @@ export interface AutoTitleSettings {
 }
 
 export interface AutoTitleStatus {
-  last: { threadId: string; title: string; at: string } | null;
-  error: { threadId: string; message: string; at: string } | null;
+  last: { threadId: string; goalId?: string; title: string; at: string } | null;
+  error: { threadId: string; goalId?: string; message: string; at: string } | null;
 }
 
 /** A backlog pass in progress: how many threads it is naming, and how many are done. */

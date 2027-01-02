@@ -30,6 +30,36 @@ export function goalDisplayTitle(raw: string, objective?: string | null): string
   return title;
 }
 
+/** Detect bound threads whose daemon-synced Goal title moved ahead of the cached Goal directory (once per (goalId, title)). */
+export function findGoalTitleSyncMismatch(
+  threads: readonly { loopx?: { goalId?: string | null; goalTitle?: string | null } | null }[],
+  goals: readonly { goalId: string; title: string }[] | null | undefined,
+  synced: ReadonlyMap<string, ReadonlySet<string>>,
+): Array<{ goalId: string; title: string }> {
+  if (!goals?.length) return [];
+  const directory = new Map(goals.map(g => [g.goalId, g.title.trim()]));
+  const pending = new Map<string, Set<string>>();
+  for (const thread of threads) {
+    const goalId = thread.loopx?.goalId?.trim();
+    const goalTitle = thread.loopx?.goalTitle?.trim();
+    if (!goalId || !goalTitle) continue;
+    const current = directory.get(goalId);
+    if (current === undefined || current === goalTitle) continue;
+    if (synced.get(goalId)?.has(goalTitle)) continue;
+    let seen = pending.get(goalId);
+    if (!seen) {
+      seen = new Set();
+      pending.set(goalId, seen);
+    }
+    seen.add(goalTitle);
+  }
+  const out: Array<{ goalId: string; title: string }> = [];
+  for (const [goalId, titles] of pending) {
+    for (const title of titles) out.push({ goalId, title });
+  }
+  return out;
+}
+
 /** The daemon's goalCreateRequest persists the first task in the creation language. */
 const GOAL_COMPLETION_PREFIXES = ['[P1] 推进目标直到满足：', '[P1] Advance the goal until it is met: '];
 
