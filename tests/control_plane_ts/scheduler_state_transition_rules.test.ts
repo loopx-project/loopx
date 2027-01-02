@@ -283,6 +283,26 @@ test("coarse backoff transition owns cadence, retention, and host decision", () 
   );
 });
 
+test("backoff compares a persisted RRULE prefix like a live host observation", () => {
+  const target = "FREQ=MINUTELY;INTERVAL=15";
+  const state = {
+    progression_index: 0, last_applied_rrule: `rrule: ${target}`,
+    reset_token: "reset-token", identity_signature: "identity-signature",
+    updated_at: "2026-01-01T12:00:00Z",
+  };
+  const decide = (extra = {}) => evaluateSchedulerStateTransition(backoffRequest({
+    cadence_class: "active_work", scheduler_state: state, ...extra,
+  }));
+  const settled = decide();
+  assert.equal(settled.current_cadence_acknowledged, true);
+  assert.equal(settled.host_transition, "settled");
+  assert.equal(settled.last_applied_rrule, state.last_applied_rrule);
+  assert.equal(settled.effective_host_rrule, target);
+  assert.equal(settled.observed_host_rrule, "");
+  assert.equal(decide({reset_token: "new"}).host_transition, "apply_required");
+  assert.equal(decide({observed_host_rrule: "FREQ=MINUTELY;INTERVAL=20"}).host_transition, "apply_required");
+});
+
 test("backoff rejects illegal calendar clocks instead of rolling them", () => {
   const schedulerState = {
     progression_index: 1,
