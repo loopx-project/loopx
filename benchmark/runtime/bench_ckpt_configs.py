@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from benchmark.runtime.active_clock_ledger import EXCLUDED_NON_ACTIVE_KINDS, FORMAL_SLOT_MIN_ACTIVE_SECONDS
 from benchmark.runtime.checkpoint import parse_checkpoint_request
 
 
@@ -95,6 +96,7 @@ TARGET_BENCHMARK_PROFILES: dict[str, dict[str, Any]] = {
     "vliw_kernel_optimization": {
         "task_id": "vliw_kernel_optimization",
         "domain": "deterministic_cycle_optimization",
+        "metric_direction": "lower_is_better",
         "timeout_seconds": 43200,
         "max_window_seconds": 57600,
         "submission_cooldown_seconds": 3600,
@@ -173,6 +175,12 @@ def build_long_horizon_study_manifest() -> dict[str, Any]:
     return {
         "schema_version": CAPTURE_MANIFEST_SCHEMA,
         "compute_boundary": AUTHORIZED_COMPUTE_BOUNDARY,
+        "formal_abba_active_compute_policy": {
+            "min_active_seconds_per_slot": FORMAL_SLOT_MIN_ACTIVE_SECONDS,
+            "min_active_seconds_per_abba_block": 4 * FORMAL_SLOT_MIN_ACTIVE_SECONDS,
+            "excluded_non_active_intervals": list(EXCLUDED_NON_ACTIVE_KINDS),
+            "short_run_disposition": "diagnostic_only_zero_formal_credit",
+        },
         "fault_only_stop_policy": DEFAULT_FAULT_ONLY_STOP_POLICY,
         "stepped_milestones": list(DEFAULT_STEPPED_MILESTONES),
         "targets": TARGET_BENCHMARK_PROFILES,

@@ -180,6 +180,108 @@ def test_only_matching_slots_can_form_a_pair():
     assert not summary["abba_pairs"]
 
 
+def _formal_study(tmp_path):
+    from benchmark.runtime.active_clock_ledger import ActiveClockLedger
+
+    study = _study()
+    plan = study["plan"] = build_abba_schedule(
+        checkpoint_sha256="a" * 64, arm_ids=("arm0_baseline", "arm1_auto_fold"),
+        slot_budget=SlotBudgetPolicy(active_compute_seconds=28800), score_direction="lower_is_better",
+    )
+    study["checkpoint_info"]["checkpoint_sha256"] = plan["checkpoint_sha256"]
+    for row in study["slot_results"]:
+        i = row["slot_index"]
+        clock = ActiveClockLedger.open(tmp_path / f"{i}.jsonl")
+        clock.append_interval("active_compute", 0, 28800)
+        clock.append_interval("quota_wait", 28800, 31600)
+        clock.append_interval("control_plane", 31600, 31700)
+        clock.append_interval("judge_scoring", 31700, 31800)
+        row["active_clock"] = clock.summarize()
+        row.update(active_compute_seconds=28800.0, control_plane_seconds=100.0)
+        row.update(total_wall_seconds=31800, restored_score_verified=True, status="finished",
+                   checkpoint_sha256=plan["checkpoint_sha256"], plan_sha256=plan["plan_sha256"],
+                   provider="local_gpt_codex_subscription_pool", model="fixture", effort="high",
+                   fold_receipts=[])
+        if row["abba_position"].startswith("B"):
+            row["fold_receipts"].append(dict(
+                schema_version="loopx_semantic_unit_fold_swap_v0",
+                operator="FoldToReceipt", status="committed", trust_level="tool",
+                receipt_sha256=str(i) * 64, reclaim_bounds=dict(
+                    before_turn_id=f"turn-{i}", context_tokens=750, context_window=1000,
+                    native_session_sha256="b" * 64, native_input_sha256="c" * 64,
+                ),
+            ))
+    return study
+
+
+def test_formal_pairs_need_four_independent_verified_slots(tmp_path):
+    study = _formal_study(tmp_path)
+    summary = summarize_ablation_results(**study)
+    assert summary["all_pairs_formal_eligible"]
+    assert summary["abba_pairs"][0]["abba_paired_net_gain"] == 23.5
+    assert "Formal ABBA eligible**: `True`" in render_ablation_markdown(summary)
+    assert not summarize_ablation_results(**_study())["all_pairs_formal_eligible"]
+    rows = study["slot_results"]
+    for invalid in (rows[:-1], rows[:-1] + [rows[0]], rows + [rows[0]]):
+        result = summarize_ablation_results(**{**study, "slot_results": invalid})
+        assert not result["all_pairs_formal_eligible"]
+        assert not result["abba_pairs"]
+
+
+@pytest.mark.parametrize("change", [
+    {"active_clock": None}, {"active_compute_seconds": 28799.9999}, {"unsplit_retry_count": 1},
+    {"retry_splitting_verified": False}, {"active_compute_verified": 1},
+    {"active_budget_met": False}, {"excluded_judge_seconds": 500},
+    {"plan_sha256": "f" * 64}, {"checkpoint_sha256": "d" * 64},
+    {"restored_score_verified": 1}, {"model": "other"}, {"provider": "other"},
+    {"effort": "low"}, {"restore_mode": "attached"}, {"control_plane_tool_steps": 3}, {"control_plane_token_steps": None},
+    {"fold_receipts": []}, {"fold_receipts": [{"operator": "EpochReset"}]},
+])
+def test_invalid_formal_evidence_keeps_diagnostic_observations(tmp_path, change):
+    study = _formal_study(tmp_path)
+    study["slot_results"][1].update(change)
+    result = summarize_ablation_results(**study)
+    assert not result["all_pairs_formal_eligible"]
+    assert len(result["slots"]) == 4
+    assert result["formal_exclusions"]
+
+
+def test_activation_requires_an_applied_anchored_fold_and_clean_baseline(tmp_path):
+    study = _formal_study(tmp_path)
+    a, b, b2, _ = study["slot_results"]
+    receipt = b["fold_receipts"][0]
+    for edit in (dict(schema_version="semantic_unit_fold_swap_v0"), dict(operator="EpochReset"),
+                 dict(status="pending"), dict(trust_level="model"), dict(reverted_before_turn_id="t"),
+                 dict(reclaim_bounds={}), dict(replayed=True), dict(receipt_sha256="bad"),
+                 dict(reclaim_bounds={**receipt["reclaim_bounds"], "context_tokens": 749})):
+        b["fold_receipts"] = [{**receipt, **edit}]
+        assert not summarize_ablation_results(**study)["all_pairs_formal_eligible"]
+    b["fold_receipts"] = [receipt]
+    a["fold_receipts"] = [receipt]
+    assert not summarize_ablation_results(**study)["all_pairs_formal_eligible"]
+    a["fold_receipts"] = []
+    b2["fold_receipts"] = [receipt]
+    assert not summarize_ablation_results(**study)["all_pairs_formal_eligible"]
+
+
+def test_formal_plan_and_checkpoint_must_agree(tmp_path):
+    study = _formal_study(tmp_path)
+    clock = study["slot_results"][0]["active_clock"]
+    clock["open_span_active"] = True
+    assert "unverified_active_time" in summarize_ablation_results(**study)["formal_exclusions"]
+    clock["open_span_active"] = False
+    info = study["checkpoint_info"]
+    info["paired_eligible"] = False
+    with pytest.raises(ValueError, match="checkpoint_paired_ineligible"):
+        summarize_ablation_results(**study)
+    info.update(paired_eligible=True, higher_is_better=True)
+    with pytest.raises(ValueError, match="metric_direction_conflict"):
+        summarize_ablation_results(**study)
+    info["higher_is_better"] = False
+    study["plan"]["slots"][1]["switches"]["cli_fold_mode"] = "off"
+    assert "plan_mismatch" in summarize_ablation_results(**study)["formal_exclusions"]
+
+
 def test_budget_policy():
     with pytest.raises(ValueError, match="long_horizon_slot_budget_too_short"):
         SlotBudgetPolicy(active_compute_seconds=1800).validate_for_evidence_tier(
