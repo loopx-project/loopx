@@ -2296,7 +2296,7 @@ def _race_spend(monkeypatch, project, runtime, registry, attempt, *, competitor=
 @pytest.mark.parametrize("cut", [
     "old_status", "old_preview", "new_status", "missing_basis", "missing_registry", "mirror", "replay", "member_rejoin",
 ])
-def test_direct_spend_uses_the_preview_authority(tmp_path, provider, cut):
+def test_direct_spend_uses_the_preview_authority(tmp_path, provider, cut, monkeypatch):
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
     from loopx.control_plane.projects.registry_codec import project_registry_transaction
     from loopx.control_plane.quota.spend_commit import record_quota_slot_spend_from_preview
@@ -2327,7 +2327,23 @@ def test_direct_spend_uses_the_preview_authority(tmp_path, provider, cut):
     if cut == "member_rejoin":
         _configure_membership(registry, ["other-agent"], 2)
         _configure_membership(registry, [cli.AGENT_ID], 2)
+        # A managed Host can reject earlier. Here the unchanged Goal row
+        # must reach the real TS commit with the original membership ticket.
+        from loopx.control_plane.quota import spend_commit
+
+        dispatch = spend_commit.effect_runtime_result
+        decisions = []
+
+        def observe(method, params, **kwargs):
+            result = dispatch(method, params, **kwargs)
+            if method == "quota.spend.commit" and "registry_authority" in params:
+                gate = params["registry_authority"]
+                decisions.append((gate["expected_agent"], gate["current_agent"], result.get("reason_code")))
+            return result
+
+        monkeypatch.setattr(spend_commit, "effect_runtime_result", observe)
         reply = record_quota_slot_spend_from_preview(preview, read(), execute=True, **request)
+        assert decisions == [(0, 1, "stale_goal_authority")]
         assert not reply["ok"] and not reply["appended"] and reply["error_code"] == "stale_goal_authority"
         assert cli._spend_run_count(runtime) == 0
         return
