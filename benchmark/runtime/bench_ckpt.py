@@ -8,9 +8,11 @@ summary-only archives lacking real workspace files or native rollout prefixes.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -63,9 +65,19 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _canonical_sha256(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+def _history_digest(events: Iterable[Any]) -> tuple[int, str]:
+    """Hash the original canonical JSON array without materializing it all at once."""
+    source = iter(events)
+    digest = hashlib.sha256(b"[")
+    count = 0
+    while batch := list(islice(source, 64)):
+        if count:
+            digest.update(b",")
+        encoded = json.dumps(batch, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest.update(encoded[1:-1].encode("ascii"))
+        count += len(batch)
+    digest.update(b"]")
+    return count, digest.hexdigest()
 
 
 def _validate_non_summary_workspace(workspace: Path) -> dict[str, Any]:
@@ -129,6 +141,15 @@ def extract_visible_history_prefix(
     Rejects missing/empty/summary-only files that lack real event sequence numbers
     or do not reach the requested ``(turn_id, seq)`` boundary.
     """
+    prefix: list[dict[str, Any]] = []
+    _, digest = _read_history(rollout_path, turn_id=turn_id, seq=seq, prefix=prefix)
+    return prefix, digest
+
+
+def _read_history(
+    rollout_path: Path, *, turn_id: str, seq: int, prefix: list[dict[str, Any]] | None = None,
+) -> tuple[int, str]:
+    """Collect a source prefix for packing, or require an exact frozen history for verification."""
     rollout_path = _physical(rollout_path, must_exist=True)
     if not rollout_path.is_file():
         raise ValueError("Native rollout source must be a regular file")
@@ -137,11 +158,37 @@ def extract_visible_history_prefix(
     if type(seq) is not int or seq < 0:
         raise ValueError("seq must be a non-negative integer")
 
-    prefix_events: list[dict[str, Any]] = []
-    boundary_found = False
+    with rollout_path.open(encoding="utf-8") as stream:
+        if prefix is not None:
+            source = (part for line in stream for part in line.splitlines())
+            prefix.extend(_visible_events(source, turn_id=turn_id, seq=seq))
+            # Preserve UTF-8 validation even for data outside the selected cursor.
+            while stream.read(65536):
+                pass
+            return _history_digest(prefix)
+
+        # A frozen JSONL must have one physical record per visible event.
+        # Retain splitlines semantics even for non-newline Unicode separators.
+        records = 0
+
+        def frozen_lines() -> Iterator[str]:
+            nonlocal records
+            for line in stream:
+                if line.strip():
+                    records += 1
+                yield from line.splitlines()
+
+        lines = frozen_lines()
+        count, digest = _history_digest(_visible_events(lines, turn_id=turn_id, seq=seq))
+        if any(line.strip() for line in lines) or records != count:
+            raise ValueError("Frozen rollout must contain exactly the visible history prefix")
+        return count, digest
+
+
+def _visible_events(lines: Iterable[str], *, turn_id: str, seq: int) -> Iterator[dict[str, Any]]:
+    count = 0
     has_native_codex_schema = None
-    raw_lines = rollout_path.read_text(encoding="utf-8").splitlines()
-    for line_no, raw_line in enumerate(raw_lines, start=1):
+    for line_no, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -156,7 +203,7 @@ def extract_visible_history_prefix(
             has_native_codex_schema = native
         if native != has_native_codex_schema or (native and "seq" in event):
             raise ValueError("Mixed sequence formats in rollout prefix")
-        if native and event["ordinal"] != len(prefix_events):
+        if native and event["ordinal"] != count:
             raise ValueError("Native rollout must have contiguous ordinals starting at zero")
         ev_seq, ev_turn = _extract_event_seq_and_turn_id(event)
         if ev_seq is None:
@@ -169,7 +216,8 @@ def extract_visible_history_prefix(
             )
         if ev_seq > seq:
             break
-        prefix_events.append(event)
+        yield event
+        count += 1
         if ev_turn == turn_id and ev_seq == seq:
             if native:
                 payload = event.get("payload")
@@ -180,24 +228,19 @@ def extract_visible_history_prefix(
                     or payload.get("turn_id") != turn_id
                 ):
                     raise ValueError("Native boundary requires task_complete for the exact turn")
-            boundary_found = True
-            break
+            return
 
-    if not prefix_events or not boundary_found:
-        raise ValueError(
-            f"summary_only_archive_rejected: rollout does not contain exact boundary (turn_id={turn_id}, seq={seq})"
-        )
-
-    visible_sha256 = _canonical_sha256(prefix_events)
-    return prefix_events, visible_sha256
+    raise ValueError(
+        f"summary_only_archive_rejected: rollout does not contain exact boundary (turn_id={turn_id}, seq={seq})"
+    )
 
 
 def _check_session_copies(external_state: Path, visible_sha256: str) -> None:
     """The bundle has only one witnessed cursor, including for raw worker copies."""
     for path in (external_state / "terminal_sessions").rglob("*.jsonl"):
         with path.open(encoding="utf-8") as stream:
-            events = [json.loads(line) for line in stream if line.strip()]
-        if _canonical_sha256(events) != visible_sha256:
+            _, digest = _history_digest(json.loads(line) for line in stream if line.strip())
+        if digest != visible_sha256:
             raise ValueError("Unverified terminal session outside the visible history prefix")
 
 
@@ -670,14 +713,12 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
     if not isinstance(session_meta, dict):
         raise ValueError("summary_only_archive_rejected: missing native_session metadata")
     rollout_file = root / "components" / "native_session" / str(session_meta.get("rollout_filename", ""))
-    prefix, observed_history_sha = extract_visible_history_prefix(
+    event_count, observed_history_sha = _read_history(
         rollout_file,
         turn_id=str(session_meta.get("turn_id", "")),
         seq=int(session_meta.get("seq", -1)),
     )
-    with rollout_file.open(encoding="utf-8") as stream:
-        event_count = sum(bool(line.strip()) for line in stream)
-    if len(prefix) != session_meta.get("event_count") or len(prefix) != event_count:
+    if event_count != session_meta.get("event_count"):
         raise ValueError("Frozen rollout must contain exactly the visible history prefix")
     if observed_history_sha != session_meta.get("visible_history_sha256"):
         raise ValueError("visible_history_sha256 mismatch against materialized rollout prefix")
