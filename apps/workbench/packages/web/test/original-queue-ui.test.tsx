@@ -66,6 +66,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   Object.defineProperty(globalThis, 'sessionStorage', {
     configurable: true,
     value: {
+      get length() { return storage.size; },
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => { storage.set(key, value); },
       removeItem: (key: string) => { storage.delete(key); },
@@ -185,11 +186,10 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   ctx.mock.method(globalThis, 'fetch', fetchMock);
 
   let ui!: ReturnType<typeof create>;
-  await act(async () => {
-    ui = create(React.createElement(OriginalConversations, {
-      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
-    }));
+  const conversation = (key?: string) => React.createElement(OriginalConversations, {
+    key, goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
   });
+  await act(async () => { ui = create(conversation()); });
   const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
   for (let i = 0; i < 8; i += 1) {
     await act(async () => { await flush(); });
@@ -202,6 +202,11 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
 
   return {
     ui, act, posts, flush,
+    remount: async (key: string) => {
+      await act(async () => { ui.update(conversation(key)); });
+      await act(async () => { await flush(); });
+      assert.ok(ui.root.findByProps({ 'data-original-composer-input': 'true' }));
+    },
     queueText: () => textOf(ui.root.findByProps({ 'data-original-queue': 'true' })),
     historyText: () => textOf(ui.root.findByType('ol')),
     queueRows: () => ui.root.findAll(node => Boolean(node.props?.['data-queue-item'])),
@@ -1451,16 +1456,20 @@ test('two insertions settle independently in reverse order without affecting a n
   assert.equal(env.storage.size, 0);
 });
 
-test('a failed deferred edit keeps the revised words and retries only the edit', async ctx => {
+for (const failure of ['HTTP 503', 'wrong operation', 'wrong revision']) test('deferred edit retries only the edit after ' + failure, async ctx => {
   let reply!: (value: Response) => void;
   let operation: unknown;
   let edits = 0;
   const env = await mountConversation(ctx, { queue: [], admit: body => {
     operation = body.operation_id;
     return new Promise(resolve => { reply = resolve; });
-  }, queueInputHandler: (_, body) => ++edits === 1 ? Response.json({}, { status: 503 }) :
-    Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1', operation_id: body.operation_id,
-      action: 'edit', input_revision: 1, status: 'applied' }) });
+  }, queueInputHandler: (_, body) => {
+    const first = ++edits === 1;
+    if (first && failure === 'HTTP 503') return Response.json({}, { status: 503 });
+    return Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1',
+      operation_id: first && failure === 'wrong operation' ? 'other' : body.operation_id,
+      action: 'edit', input_revision: first && failure === 'wrong revision' ? 2 : 1, status: 'applied' });
+  } });
   const { ui, act, flush } = env;
   act(() => ui.root.findByType('textarea').props.onChange({ target: { value: 'Initial' } }));
   await act(async () => { void ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flush(); });
@@ -1472,14 +1481,26 @@ test('a failed deferred edit keeps the revised words and retries only the edit',
       client_turn_id: 'managed.input.' + operation, status: 'queued' }));
     await flush(); await flush();
   });
-  assert.equal(ui.root.findByProps({ 'data-recover-edit': 'true' }).props.value, 'Edited');
+  const recovery = () => ui.root.findAllByProps({ 'data-recover-edit': 'true' }).map(node => node.props.value);
+  assert.deepEqual(recovery(), ['Edited']);
+  if (failure !== 'HTTP 503') {
+    await env.remount('before retry');
+    assert.deepEqual(recovery(), ['Edited']);
+    assert.equal(edits, 1, 'remount does not replay the edit');
+  }
   await act(async () => { ui.root.findByProps({ 'aria-label': t('common.retry') }).props.onClick(); await flush(); });
   assert.equal(env.posts.filter(p => p.url.endsWith('/native-turn')).length, 1);
   const writes = env.posts.filter(p => p.url.endsWith('/queue/q-1/input'));
   assert.equal(writes.length, 2);
-  assert.equal(writes[1].body.message, 'Edited');
+  assert.ok(typeof operation === 'string' && operation);
+  assert.deepEqual(writes[0].body, { operation_id: operation, expected_revision: 0, action: 'edit', message: 'Edited' });
   assert.deepEqual(writes[0].body, writes[1].body);
-  assert.equal(ui.root.findAllByProps({ 'data-recover-edit': 'true' }).length, 0);
+  assert.deepEqual(recovery(), []);
+  if (failure !== 'HTTP 503') {
+    await env.remount('after retry');
+    assert.deepEqual(recovery(), []);
+    assert.equal(env.posts.length, 3, 'only the original admission and two edit attempts');
+  }
 });
 
 test('a newer queue receipt cannot publish the pending first input twice', async ctx => {

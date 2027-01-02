@@ -80,9 +80,12 @@ def test_legacy_dashboard_recovery_commands_retained() -> None:
     # Keep the behavior checks reachable even if both a script and its file disappear.
     for name, source in (
         ("goal-created-session", "goal-created-session-smoke.ts"),
-        ("queue-input-recovery", "queue-input-recovery-smoke.mjs"),
         ("conversation-input", "conversation-input-smoke.ts"),
         ("chat-route", "chat-route-smoke.ts"),
         ("chat-stream-stall", "chat-stream-stall-smoke.ts"),
     ):
         assert f"smoke/{source}" in _SMOKE_SOURCE_RE.findall(scripts[f"smoke:{name}"])
+    # The regular workspace run covers bound drafts, steering and queued edits together.
+    assert "npm run smoke:conversation-input" in [
+        step.strip() for step in scripts["smoke:personal-workspace:checks"].split("&&")
+    ]
