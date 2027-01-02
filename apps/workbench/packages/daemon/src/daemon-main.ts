@@ -393,7 +393,7 @@ async function main(): Promise<void> {
       url, appDir: dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url))))),
       dataDir: config.dataDir, coreUrl: coreUrl().toString(),
       running: () => runningThreadCount(manager, loopx.handoffs),
-      loginLink: async () => `${url}/#token=${(await linkTokens.issue()).token}`,
+      loginLink: async scope => `${url}/#token=${(await linkTokens.issue(undefined, scope)).token}`,
       shutdown: () => shutdown('workbench stop'),
     });
   }

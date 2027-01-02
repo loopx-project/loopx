@@ -39,11 +39,11 @@ test('private lifecycle fences replacement, refuses busy stop and issues links o
   let links = 0, stops = 0, running = 1;
   const server = await serveLifecycle(socketPath, { url: 'http://127.0.0.1:8796',
     appDir: dir, dataDir: join(dir, 'data'), coreUrl: 'http://127.0.0.1:1',
-    running: () => running, loginLink: async () => { links++; return 'private-link'; },
+    running: () => running, loginLink: async scope => { links++; return scope; },
     shutdown: async () => { stops++; },
   });
-  const call = (path: string, method = 'GET', instance = '', origin = '') => new Promise<any>((resolve, reject) => {
-    const req = request({ socketPath, path, method, headers: { 'x-loopx-instance': instance, ...(origin ? { Origin: origin } : {}) } }, res => {
+  const call = (path: string, method = 'GET', instance = '', origin = '', desktop = false) => new Promise<any>((resolve, reject) => {
+    const req = request({ socketPath, path, method, headers: { 'x-loopx-instance': instance, ...(origin ? { Origin: origin } : {}), ...(desktop ? { 'x-loopx-desktop-session': '1' } : {}) } }, res => {
       let body = ''; res.on('data', c => { body += c; });
       res.on('end', () => resolve({ status: res.statusCode, ...JSON.parse(body) }));
     }); req.on('error', reject); req.end();
@@ -60,8 +60,11 @@ test('private lifecycle fences replacement, refuses busy stop and issues links o
     assert.equal((await call('/stop', 'POST', status.instance_id)).status, 409);
     assert.equal(stops, 0);
     assert.equal((await call('/access', 'POST', status.instance_id, 'https://untrusted.example')).status, 403);
-    assert.equal((await call('/access', 'POST', status.instance_id)).access_url, 'private-link');
-    assert.equal(links, 1);
+    assert.equal((await call('/access', 'POST', status.instance_id)).access_url, 'read');
+    assert.equal((await call('/access', 'POST', 'stale', '', true)).status, 409);
+    assert.equal((await call('/access', 'POST', status.instance_id, 'https://untrusted.example', true)).status, 403);
+    assert.equal((await call('/access', 'POST', status.instance_id, '', true)).access_url, 'operator');
+    assert.equal(links, 2);
     running = 0;
     assert.equal((await call('/stop', 'POST', status.instance_id)).state, 'stopping');
     assert.equal((await call('/status')).state, 'stopping');

@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { ThreadManager } from './threads.js';
 import type { AgentHandoff } from './adapters/loopx/agent-handoff.js';
+import type { LinkTokenScope } from './link-tokens.js';
 import { listenPrivate } from './http.js';
 import { configuredOarSessionOwner } from './adapters/oar-core.js';
 
@@ -18,7 +19,7 @@ export function runningThreadCount(manager: ThreadManager, handoffs: AgentHandof
 export async function serveLifecycle(socket: string, deps: {
   url: string; appDir: string; dataDir: string; coreUrl: string;
   running: () => number;
-  loginLink: () => Promise<string>;
+  loginLink: (scope: LinkTokenScope) => Promise<string>;
   shutdown: () => Promise<void>;
 }): Promise<Server> {
   const instance = randomUUID();
@@ -43,7 +44,11 @@ export async function serveLifecycle(socket: string, deps: {
       if (req.headers['x-loopx-instance'] !== instance) return reply(409, { ok: false, error: 'Workbench instance changed; retry status.' });
       if (stopping) return reply(409, { ok: false, error: 'Workbench is stopping.' });
       if (req.method === 'POST' && req.url === '/access') {
-        return reply(200, { ok: true, access_url: await deps.loginLink() });
+        const desktop = req.headers['x-loopx-desktop-session'] === '1';
+        if (desktop && new URL(deps.url).hostname !== '127.0.0.1') {
+          return reply(403, { ok: false, error: 'Desktop requires a local Workbench.' });
+        }
+        return reply(200, { ok: true, access_url: await deps.loginLink(desktop ? 'operator' : 'read') });
       }
       if (req.method === 'POST' && (req.url === '/stop' || req.url === '/stop?force=1')) {
         const running = deps.running();

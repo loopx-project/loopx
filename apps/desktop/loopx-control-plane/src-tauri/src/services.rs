@@ -581,6 +581,8 @@ fn start_workbench(
     // Let the selected CLI resolve its defaults and reuse saved preferences.
     // A guessed --runtime-root is an explicit reconfiguration request.
     command.args(["--format", "json", "workbench", "start"]);
+    // Request a scoped working session via the private lifecycle socket.
+    command.env("LOOPX_WORKBENCH_DESKTOP_SESSION", "1");
     if let Some(dir) = workbench_dir {
         // The App's recovery bundle is a candidate, not an operator pin.
         command.env("LOOPX_WORKBENCH_BUNDLED_DIR", dir);
@@ -2934,6 +2936,7 @@ import http.server, json, os, pathlib, sys
 
 args = sys.argv[1:]
 if "workbench" in args and "start" in args:
+    assert os.environ.get("LOOPX_WORKBENCH_DESKTOP_SESSION") == "1"
     if "--core-port" in args and "--with-core" not in args:
         print(json.dumps({{"ok": False, "error": "--core-port requires --with-core."}}))
         raise SystemExit(1)

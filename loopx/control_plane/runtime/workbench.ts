@@ -321,7 +321,13 @@ async function stopManagedCore(
 export function localRequest(socketPath: string, path: string, method = 'GET', instance?: string): Promise<Report | null> {
   if (!existsSync(socketPath)) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath, path, method, agent: false, headers: instance ? { 'x-loopx-instance': instance } : {} }, res => {
+    // Older daemons ignore the hint and retain their read-only login.
+    const headers: Record<string, string> = {};
+    if (instance) headers['x-loopx-instance'] = instance;
+    if (path === '/access' && process.env.LOOPX_WORKBENCH_DESKTOP_SESSION === '1') {
+      headers['x-loopx-desktop-session'] = '1';
+    }
+    const req = request({ socketPath, path, method, agent: false, headers }, res => {
       let text = '';
       res.setEncoding('utf8');
       res.on('data', chunk => {

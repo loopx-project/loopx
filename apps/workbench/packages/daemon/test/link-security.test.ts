@@ -182,6 +182,14 @@ test('both read and operator link tokens are barred from host exec/admin/proxy, 
     body: JSON.stringify({ scope: 'operator' }),
   })).json() as { token: string };
 
+  const folder = join(dataDir, 'sample-project');
+  mkdirSync(folder);
+  const add = { method: 'POST', body: JSON.stringify({ path: folder }) };
+  assert.equal((await req('/api/workdirs', readIssued.token, add)).status, 403);
+  assert.equal((await req('/api/workdirs', opIssued.token, add)).status, 200);
+  assert.ok(manager.workdirsConfig().workdirs.includes(folder));
+  assert.equal((await req('/api/workdirs?path=' + encodeURIComponent(folder), opIssued.token, { method: 'DELETE' })).status, 200);
+
   // Operator link token can perform ordinary non-privileged writes (e.g. create/delete section).
   const secRes = await req('/api/sections', opIssued.token, { method: 'POST', body: JSON.stringify({ name: 'op-section' }) });
   assert.equal(secRes.status, 201);
