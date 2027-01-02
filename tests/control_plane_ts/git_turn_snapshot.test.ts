@@ -422,3 +422,40 @@ test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("git worktree move mid-turn preserves pre-turn baseline via worktree admin dir without false attribution", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  try {
+    const repo = initRepo(tmp);
+    const oldWt = join(repo, ".worktrees", "reloc-old");
+    const newWt = join(repo, ".worktrees", "reloc-new");
+    git(repo, "worktree", "add", "-b", "codex/reloc", oldWt, "main");
+    writeFileSync(join(oldWt, "preexisting.ts"), "export const before = 1;\n");
+    git(oldWt, "add", "preexisting.ts");
+    git(oldWt, "commit", "-m", "pre-existing commit before move");
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: repo,
+    }) as Record<string, any>;
+    assert.ok(base.baseline);
+
+    // 1. Relocate worktree mid-turn without editing contents: must report zero changes (not merge-base..HEAD).
+    git(repo, "worktree", "move", oldWt, newWt);
+    const movedOnly = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+    }) as Record<string, any>;
+    assert.equal(movedOnly.git_changes, null, "moving an unchanged worktree must not attribute pre-existing commits");
+
+    // 2. Make a turn edit inside the relocated worktree: only the new turn edit is reported at the new relative path.
+    writeFileSync(join(newWt, "after_move.ts"), "export const after = 2;\n");
+    const movedAndEdited = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+    }) as Record<string, any>;
+    assert.ok(movedAndEdited.git_changes);
+    assert.equal(movedAndEdited.git_changes.worktree_rel, ".worktrees/reloc-new");
+    assert.equal(movedAndEdited.git_changes.branch, "codex/reloc");
+    assert.deepEqual(movedAndEdited.git_changes.files, [{ path: "after_move.ts", status: "A", added: 1, removed: 0 }]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
