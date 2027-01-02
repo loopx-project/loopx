@@ -298,6 +298,10 @@ def _domain_selection_reasons(
         reasons.append(f"selector names profile `{title}`")
     for hint in string_list(profile, "trigger_hints"):
         hint_text = hint.lower()
+        # "release" starts a separate name even after an underscore. Keep
+        # independent lease hits and compounds such as acquireLease.
+        if hint_text == "lease" and "lease" not in re.sub(r"(?<![a-z0-9])release", " ", selector_blob):
+            continue
         if hint_text and hint_text in selector_blob:
             reasons.append(f"selector matches `{hint}`")
     for family in string_list(profile, "catalog_families"):

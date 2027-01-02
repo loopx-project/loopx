@@ -156,6 +156,7 @@ def assert_pr_release_and_refactor_profiles_select() -> None:
     release_profile_ids = set(release_profiles)
     assert "release-promotion" in release_profile_ids, release_payload
     assert "install-update" in release_profile_ids, release_payload
+    assert "state-write-correctness" not in release_profile_ids, release_payload
     release_commands = [
         check["command"] for check in release_profiles["release-promotion"]["checks"]
     ]
