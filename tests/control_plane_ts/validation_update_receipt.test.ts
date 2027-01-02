@@ -80,6 +80,21 @@ for (const Store of [FileAuthorityStore, SqliteAuthorityStore]) {
       const original = stored.receipts[0]!;
       assert.partialDeepStrictEqual(original, {goal_id, todo_id, operation_id: edit.operation_id, changed: true});
       assert.deepEqual(original.completion_validation_revision, expected);
+      // The Lean edit assumes a decoded row. A first binding must also prove
+      // absence, including the explicit defaults retained by older Todos.
+      if (index === 0) {
+        const defaults = {completion_validation_required: false, completion_validation_revision: 0,
+          completion_validation_revision_history: []};
+        for (const prior of [defaults, {...defaults, completion_validation_required: true}]) {
+          const reader = reopen();
+          reader.readReceipt = async () => ({...stored, receipts: [{...original,
+            completion_validation_revision: {...expected, previous_validation_authority: prior}}]});
+          const result = await update(reader, edit);
+          assert.equal(result.status, prior.completion_validation_required ? "failed" : "replayed");
+          if (prior.completion_validation_required) assert.equal(result.reason_code, "invalid_coordination_command_receipt");
+          assert.equal(result.changed, false);
+        }
+      }
       // Keep the real operation and request hash, perturb just the independent read.
       const changes: JsonObject[] = [
         {declaration_sha256: digest({...declaration, validation_timeout_seconds: 7})},

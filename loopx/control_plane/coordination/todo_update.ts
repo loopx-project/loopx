@@ -65,6 +65,7 @@ import {executeCoordinationTodoTerminalLifecycle} from "./todo_terminal_lifecycl
 import {
   COMPLETION_VALIDATION_BINDING_RECEIPT_SCHEMA,
   COMPLETION_VALIDATION_REVISION_RECEIPT_SCHEMA,
+  completionValidationRevisionHistory,
   planCompletionValidationRevision,
 } from "../todos/completion_validation_revision.ts";
 
@@ -109,17 +110,19 @@ function updateReceipt(input: CoordinationTodoUpdateInput, requestSha: string) {
       if (edit !== undefined) {
         const row = canonicalAuthorityObject(original.completion_validation_revision, "Validator update receipt");
         const binding = edit.expected_declaration_sha256 === null;
+        const nextDigest = canonicalAuthoritySha256(edit.declaration);
         if (!original.changed || input.actor_agent_id === null ||
             row.operation_id !== input.operation_id || row.actor_agent_id !== input.actor_agent_id ||
             row.schema_version !== (binding ? COMPLETION_VALIDATION_BINDING_RECEIPT_SCHEMA :
               COMPLETION_VALIDATION_REVISION_RECEIPT_SCHEMA) ||
             !Number.isSafeInteger(row.revision) || Number(row.revision) < 1 ||
-            (binding && row.revision !== 1) ||
             row.previous_declaration_sha256 !== edit.expected_declaration_sha256 ||
-            row.declaration_sha256 !== canonicalAuthoritySha256(edit.declaration) ||
+            row.declaration_sha256 !== nextDigest ||
             row.declaration_sha256 === row.previous_declaration_sha256) {
           throw new AuthorityStoreProtocolError("Validator update receipt contradicts the requested revision");
         }
+        // Only a first binding supplies the complete history through this edit.
+        if (binding) completionValidationRevisionHistory([row], 1, nextDigest);
       } else if (original.completion_validation_revision !== undefined) {
         throw new AuthorityStoreProtocolError("Unexpected validator revision in update receipt");
       }
