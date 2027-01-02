@@ -23,7 +23,8 @@ a bounded result, activate the host you use, then recover the same work after an
 
 If LoopX is already installed, keep that installation and start with
 `loopx doctor`. For a new installation, the normal release channel is PyPI.
-Use a Python environment whose console scripts are on `PATH`:
+If you sync skills or use multiple profiles, [check your skill directories](installing-loopx.md#shared-skill-directories)
+first. Use a Python environment whose console scripts are on `PATH`.
 
 ```bash
 python3 -m pip install --upgrade loopx
@@ -216,3 +217,15 @@ For examples rather than setup, explore the
 and [long-horizon terminal study](https://loopx-project.github.io/loopx/benchmarks/lhtb/).
 Study results have task, model and budget limits; they do not guarantee a gain
 on every project.
+
+## Share a longer run
+
+If you want to share a multi-hour or multi-day run, use the optional public
+[Usage story](https://github.com/loopx-project/loopx/issues/new?template=usage_story.yml)
+form. In the outcome field, describe what you verified and where you needed
+help. If you returned another day, say whether you resumed the same task or
+chose LoopX for a different one. A blocked attempt is useful too. Include
+the step that failed and what happened when you retried, if you did.
+
+Omit logs, paths, credentials, internal names and goal contents. Permission
+to cite the report anonymously is a separate choice.
