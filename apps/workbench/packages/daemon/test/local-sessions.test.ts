@@ -91,6 +91,38 @@ test('pages continue at the cursor, and one timestamp shared by two rows splits 
   assert.equal(second.nextCursor, null);
 });
 
+test('paging continues after importing the last session on each page', async () => {
+  givenSessions();
+  await scanner.scan();
+  const first = scanner.page(2, null);
+  assert.deepEqual(first.sessions.map((s) => s.sessionId), ['s-out', 's-tied']);
+  assert.ok(first.nextCursor);
+
+  imported.set('s-tied', 'claude');
+  const second = scanner.page(2, first.nextCursor);
+  assert.deepEqual(second.sessions.map((s) => s.sessionId), ['s-new', 's-old']);
+  assert.ok(second.nextCursor);
+
+  imported.set('s-old', 'claude');
+  const last = scanner.page(2, second.nextCursor);
+  assert.deepEqual(last.sessions.map((s) => s.sessionId), ['s-nodate']);
+  assert.equal(last.nextCursor, null);
+});
+
+test('pages continue across distinct session ids that collate equally', async () => {
+  givenSessions();
+  const ids = ['cafe\u0301', 'caf\u00e9'];
+  writeFileSync(sessionsFile, JSON.stringify(ids.map((sessionId) => ({
+    sessionId, cwd: workdir, title: sessionId, updatedAt: '2026-03-02T10:00:00.000Z',
+  }))));
+  await scanner.scan();
+  const first = scanner.page(1, null);
+  assert.ok(first.nextCursor);
+  const last = scanner.page(1, first.nextCursor);
+  assert.deepEqual([...first.sessions, ...last.sessions].map((s) => s.sessionId).sort(), ids);
+  assert.equal(last.nextCursor, null);
+});
+
 test('a session that becomes a thread leaves the list without waiting for the next scan', async () => {
   givenSessions();
   await scanner.scan();
