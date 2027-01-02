@@ -302,3 +302,179 @@ test('performs a single read_slice when mock lacks next_offset or initial slice 
     assert.equal(nonAnchor.text.length, 120);
   }
 });
+
+for (const kind of ['tool', 'answer'] as const) {
+  const offsets = kind === 'tool' ? [158, 159, 160, 178, 179, 180, 318, 319, 320] : [99, 394, 418, 611];
+  for (const offset of offsets) {
+    test(`auto_short preserves UTF-16 boundaries for ${kind} at ${offset} on cold and warm reads`, () => {
+      withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+        const threadId = 'parent';
+        const text = 'checksum '.padEnd(offset, 'x') + '𠀀恢复';
+        appendTurn(threadId, 'prior', {
+          ask: 'Audit',
+          ...(kind === 'tool' ? { tools: [{ name: 'shell', output: text }] } : { answer: text + 'z'.repeat(750) }),
+        });
+        const maxSeq = store.history.latest(threadId);
+        appendTurn(threadId, 'later', { ask: 'checksum', answer: 'future' });
+        const read = () => {
+          const calls: Array<Record<string, unknown>> = [];
+          const payload = runAutoShort({ threadId, maxSeq, question: 'checksum', calls });
+          assert.equal(payload.session_ref, opaqueSessionRef(threadId));
+          assert.deepEqual(payload.items.map(item => item.event_ref), ['prior:turn']);
+          const excerpt = payload.items[0]!.text;
+          assert.doesNotMatch(excerpt, /[\uD800-\uDFFF\uFFFD]|future/u);
+          assert.match(excerpt, /checksum/);
+          assert.ok(excerpt.length <= 320);
+          if (kind === 'tool') {
+            const length = offset < 178 ? 160 : 320;
+            const expected = text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
+            assert.equal(excerpt, expected);
+            assert.equal(calls.length, offset < 178 ? 1 : 2);
+          } else {
+            assert.equal(calls.length, 3);
+            assert.ok(excerpt.length >= 318);
+          }
+          return payload;
+        };
+        assert.deepEqual(read(), read());
+      });
+    });
+  }
+}
+
+test('replays a pre-upgrade SQLite diagnostic with a broken prefix once', () => {
+  withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+    const threadId = 'legacy';
+    const prefix = 'checksum '.padEnd(179, 'x');
+    appendTurn(threadId, 'old', { ask: 'Audit', tools: [{ name: 'shell', output: prefix + '𠀀恢复' }] });
+    const target = {
+      threadId, sessionRef: opaqueSessionRef(threadId), role: 'self', targetName: threadId,
+      targetAgentId: threadId, hostObservedState: 'idle', requestIds: [], todoIds: [],
+    };
+    const reopen = () => new WorkbenchSessionRetrievalProvider(store).timeline([target], { limit: 1 });
+    reopen();
+    store.saveHubSetting('migration.workerSessionDiagnosticClipping', true);
+    store.db.prepare('UPDATE worker_session_retrieval_turns SET error_signature = ?').run(prefix + '\uFFFD');
+    const verify = () => {
+      const calls: Array<Record<string, unknown>> = [];
+      const payload = runAutoShort({ threadId, question: 'checksum', calls });
+      assert.deepEqual(payload.items, [{ event_ref: 'old:turn', text: prefix + '𠀀恢复' }]);
+      assert.deepEqual(calls.map(c => c.operation), ['timeline', 'read_slice']);
+    };
+    verify();
+    const before = store.db.prepare('SELECT total_changes()').get();
+    assert.equal(reopen().items[0]?.compact_summary, prefix);
+    assert.deepEqual(store.db.prepare('SELECT total_changes()').get(), before);
+  });
+});
+
+test('failed-tool, diagnostic-headline, TAP, and turn.error truncations emit zero U+FFFD under migration v2', () => {
+  const tapError = "error: 'boom'";
+  const tapReason = tapError;
+  const tapFiller = 'q'.repeat(160);
+  const tapAvail = Math.min(150, `TAP version 13 | ${tapFiller}`.length) - tapReason.length - ' | '.length;
+  const tapTitle = `not ok 1 - checksum `.padEnd(tapAvail - 2, 't') + '𠀀恢复TAIL';
+  const tapOutput = [
+    'TAP version 13',
+    tapTitle,
+    '  ---',
+    `  ${tapError}`,
+    "  code: 'ERR_ASSERTION'",
+    "  name: 'AssertionError'",
+    '  ...',
+    tapFiller,
+  ].join('\n');
+
+  const cases: Array<{ name: string; turn: TurnSpec }> = [
+    {
+      name: 'failed-tool-perLineCap-87',
+      turn: {
+        ask: 'Check failed multi-line tool',
+        tools: [{
+          name: 'shell',
+          exitCode: 1,
+          output: [
+            'checksum '.padEnd(86, 'a') + '𠀀恢复_line0',
+            'at runner.ts:12 '.padEnd(100, 'b'),
+            'at worker.ts:34 '.padEnd(100, 'c'),
+            'at cli.ts:56 '.padEnd(100, 'd'),
+            'Error: checksum failed at tail '.padEnd(100, 'e'),
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'zero-exit-assertion-headline-perLineCap-87',
+      turn: {
+        ask: 'Check zero-exit AssertionError headline',
+        tools: [{
+          name: 'shell',
+          exitCode: 0,
+          output: [
+            'AssertionError: checksum '.padEnd(86, 'a') + '𠀀恢复_line0',
+            'at spec.ts:10 '.padEnd(100, 'b'),
+            'at spec.ts:20 '.padEnd(100, 'c'),
+            'at spec.ts:30 '.padEnd(100, 'd'),
+            'AssertionError: checksum mismatch '.padEnd(100, 'e'),
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'failed-tool-240-and-360-boundaries',
+      turn: {
+        ask: 'Check failed 240 and 360 caps',
+        tools: [{
+          name: 'shell',
+          exitCode: 1,
+          output: [
+            'checksum '.padEnd(239, 'm') + '𠀀恢复',
+            'tail '.padEnd(117, 'n') + '𠀀恢复_360',
+          ].join('\n'),
+        }],
+      },
+    },
+    {
+      name: 'tap-assertion-title-boundary',
+      turn: {
+        ask: 'Check TAP title truncation',
+        tools: [{ name: 'shell', exitCode: 1, output: tapOutput }],
+      },
+    },
+    {
+      name: 'turn-error-300-boundary',
+      turn: {
+        ask: 'Check turn error 300 cap',
+        turnError: 'checksum '.padEnd(299, 'e') + '𠀀恢复_err',
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    withSqliteProvider(({ store, appendTurn, runAutoShort }) => {
+      const threadId = tc.name;
+      appendTurn(threadId, 't1', tc.turn);
+      const cold = runAutoShort({ threadId, question: 'checksum' });
+      assert.equal(store.hubSetting<number>('migration.workerSessionDiagnosticClipping', 0), 2);
+      const row = store.db
+        .prepare('SELECT turn_input, assistant_conclusion, error_signature FROM worker_session_retrieval_turns WHERE thread_id = ?')
+        .get(threadId) as { turn_input: string; assistant_conclusion: string; error_signature: string };
+      for (const value of [row.turn_input, row.assistant_conclusion, row.error_signature, ...cold.items.map(i => i.text)]) {
+        assert.doesNotMatch(value, /[\uD800-\uDFFF\uFFFD]/u, `${tc.name}: unexpected lone surrogate or U+FFFD`);
+      }
+      // Reopen provider against persisted SQLite rows (warm read) and confirm identical clean output.
+      const warmProvider = new WorkbenchSessionRetrievalProvider(store);
+      const target: WorkerSessionBindingTarget = {
+        threadId, sessionRef: opaqueSessionRef(threadId), role: 'handover_ancestor', targetName: threadId,
+        targetAgentId: threadId, hostObservedState: 'idle', requestIds: [], todoIds: [],
+      };
+      const warmTimeline = warmProvider.timeline([target], { limit: 5 });
+      assert.ok(warmTimeline.items.length >= 1, `${tc.name}: warm timeline should contain turn`);
+      for (const item of warmTimeline.items) {
+        assert.doesNotMatch(item.compact_summary, /[\uD800-\uDFFF\uFFFD]/u, `${tc.name}: warm summary polluted`);
+      }
+      const warm = runAutoShort({ threadId, question: 'checksum' });
+      assert.deepEqual(warm, cold);
+    });
+  }
+});

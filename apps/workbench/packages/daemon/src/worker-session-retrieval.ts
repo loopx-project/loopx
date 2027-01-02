@@ -359,6 +359,11 @@ const SECRET_TEXT_RULES: Array<{ category: RedactionCategory; re: RegExp; replac
   { category: 'absolute_path', re: /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:\\Users\\[^\\\s"'`]+)(?:[\\/][^\s"'`,;:)]+)*/g, replacement: '[REDACTED_PATH]' },
 ];
 
+// Keep the original UTF-16 window. Never take an extra unit from either neighbor.
+export function evidenceWindow(text: string, start: number, end: number): string {
+  return text.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
+}
+
 export function redactRetrievalText(
   raw: string,
   maxChars?: number,
@@ -377,7 +382,7 @@ export function redactRetrievalText(
   if (maxChars !== undefined && out.length > maxChars) {
     truncated = true;
     categories.add('oversized_payload');
-    out = out.slice(0, Math.max(0, maxChars - 1)) + '…';
+    out = evidenceWindow(out, 0, Math.max(0, maxChars - 1)) + '…';
   }
   return { text: out, truncated, redactions: [...categories] };
 }
@@ -934,7 +939,7 @@ function tapAssertionPreview(output: string, fallback: string[]): string[] {
   const title = lines[start]!;
   const available = Math.min(150, fallback.join(' | ').length) - reason.length - ' | '.length;
   if (available < 12) return fallback;
-  return [reason, title.length <= available ? title : title.slice(0, available - 1) + '…'];
+  return [reason, title.length <= available ? title : evidenceWindow(title, 0, available - 1) + '…'];
 }
 
 function extractToolDiagnosticLines(output: string): {
@@ -954,7 +959,7 @@ function extractToolDiagnosticLines(output: string): {
     if (isDiagnosticFailureLine(nonEmpty[i]!)) matchingIndices.push(i);
   }
   const hasErrorHint = matchingIndices.length > 0;
-  const headLines = nonEmpty.slice(0, 4).map((line) => line.slice(0, 240));
+  const headLines = nonEmpty.slice(0, 4).map((line) => evidenceWindow(line, 0, 240));
   if (nonEmpty.length <= 4) {
     return { hasErrorHint, headLines, diagnosticLines: headLines };
   }
@@ -977,10 +982,10 @@ function extractToolDiagnosticLines(output: string): {
   }
 
   const ordered = [...picked].sort((a, b) => a - b).slice(-4);
-  let lines = ordered.map((i) => nonEmpty[i]!.slice(0, 240));
+  let lines = ordered.map((i) => evidenceWindow(nonEmpty[i]!, 0, 240));
   if (lines.join(' | ').length > 350) {
     const perLineCap = Math.max(80, Math.floor(348 / lines.length));
-    lines = ordered.map((i) => nonEmpty[i]!.slice(0, perLineCap));
+    lines = ordered.map((i) => evidenceWindow(nonEmpty[i]!, 0, perLineCap));
   }
   return { hasErrorHint, headLines, diagnosticLines: lines };
 }
@@ -1088,10 +1093,10 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
   if (isFailure) {
     const lines = state.diagnosticLines.length ? state.diagnosticLines : state.headLines;
     if (acc.errorSigs.length < 32) {
-      acc.errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
+      acc.errorSigs.push(`exit=${ec} ${evidenceWindow(lines.join(' | '), 0, 360)}`.trim());
     }
   } else if (!state.isTier3DumpFlag && state.outputHasErrorHint && state.diagnosticLines.length > 0 && acc.errorSigs.length < 24) {
-    acc.errorSigs.push(state.diagnosticLines.join(' | ').slice(0, 360));
+    acc.errorSigs.push(evidenceWindow(state.diagnosticLines.join(' | '), 0, 360));
   } else if (!isTier3Dump && state.headLines.length > 0 && acc.errorSigs.length < 24) {
     // A successful log reader can show a pytest failure. Prefer its evaluated assertion
     // to setup noise, without changing the reader's outcome or borrowing another turn.
@@ -1100,7 +1105,7 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
     );
     const preview = assertion ?? state.headLines[0]!;
     if (preview.length > 180) acc.diagnosticClipped = true;
-    acc.errorSigs.push(preview.slice(0, 180));
+    acc.errorSigs.push(evidenceWindow(preview, 0, 180));
   }
 }
 
@@ -1187,7 +1192,7 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
   if (ev.type === 'reasoning.delta') return;
 
   if (ev.type === 'turn.started') {
-    acc.userText = userRequest(ev.data).slice(0, 1200);
+    acc.userText = evidenceWindow(userRequest(ev.data), 0, 1200);
     return;
   }
   if (ev.type === 'message.delta') {
@@ -1203,8 +1208,8 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
     acc.hasError = true;
     acc.maxExitCode = Math.max(acc.maxExitCode, 1);
     const msg = typeof ev.data.message === 'string' ? ev.data.message : 'turn.error';
-    acc.turnErrorMessage = msg.slice(0, 1000);
-    if (acc.errorSigs.length < 32) acc.errorSigs.push(msg.slice(0, 300));
+    acc.turnErrorMessage = evidenceWindow(msg, 0, 1000);
+    if (acc.errorSigs.length < 32) acc.errorSigs.push(evidenceWindow(msg, 0, 300));
     return;
   }
   if (ev.type === 'turn.done') {
@@ -1213,7 +1218,7 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
     if (end && end.outcome !== 'ok') {
       acc.hasError = true;
       acc.maxExitCode = Math.max(acc.maxExitCode, 1);
-      if (end.message && acc.errorSigs.length < 32) acc.errorSigs.push(end.message.slice(0, 300));
+      if (end.message && acc.errorSigs.length < 32) acc.errorSigs.push(evidenceWindow(end.message, 0, 300));
     }
     return;
   }
@@ -1302,11 +1307,14 @@ function formatCompactHitSnippet(rec: ExtractedTurnRecord, targetName: string): 
 }
 
 function normalizeRetrySig(rec: ExtractedTurnRecord): string {
-  return rec.errorSignature
-    .replace(/\battempt\s+\d+\b/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 100);
+  return evidenceWindow(
+    rec.errorSignature
+      .replace(/\battempt\s+\d+\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    0,
+    100,
+  );
 }
 
 /**
@@ -1480,8 +1488,9 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     }
     const missingObservations = !cols.some((c) => c.name === 'observations');
     const migration = 'migration.workerSessionDiagnosticClipping';
-    if (missingObservations || !this.store.hubSetting(migration, false)) {
-      // Both closed turns and open accumulators can predate the clipping bit.
+    if (missingObservations || this.store.hubSetting<number | boolean>(migration, false) !== 2) {
+      // Legacy rows lack the clipping bit. The first migration (true) can
+      // still have a split surrogate in a diagnostic, breaking prefix matching.
       // An exact-length preview is indistinguishable from a clipped one. Replay
       // from source events through the normal bounded sync on subsequent reads.
       this.store.transaction(() => {
@@ -1490,7 +1499,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         if (missingObservations) {
           db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}'`);
         }
-        this.store.saveHubSetting(migration, true);
+        this.store.saveHubSetting(migration, 2);
       });
     }
     const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;
