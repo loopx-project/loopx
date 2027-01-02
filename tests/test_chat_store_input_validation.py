@@ -144,6 +144,51 @@ def test_settled_managed_replay_skips_later_unverified_history(tmp_path):
     assert set(damaged_path.parent.glob("*.json")) == {damaged_path}
 
 
+def test_subscription_observation_is_private_and_bound_to_the_started_invocation(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    tid = store.accept_managed_turn(
+        sid, client_turn_id="observation", message="Start", origin="native_loopx",
+        loopx_execution=True, automatic_continuation=True, loopx_request={"operation": "native_turn"},
+    ).turn["turn_id"]
+    start = {"upstream_turn_id": "invocation", "_managed_subscription_slot": "alternative"}
+    store.update_turn(sid, tid, status="starting")
+    for invalid in ({"_managed_subscription_slot": "a"}, {**start, "_managed_subscription_slot": "openai-api"},
+                    {**start, "_managed_subscription_slot": "invalid/label"}, {**start, "upstream_turn_id": " "}):
+        with pytest.raises(ValueError, match="subscription start"):
+            store.update_turn(sid, tid, **invalid)
+    store.update_turn(sid, tid, **start)
+    store.update_turn(sid, tid, **start)
+    store.checkpoint_turn_progress(sid, tid, {
+        "upstream_turn_id": "invocation", "last_activity_at": chat_store.utc_now(), "delta_count": 0,
+    }, force=True)
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, tid, upstream_turn_id="invocation", _managed_subscription_slot="different")
+    private = store.load_turn(sid, tid)
+    assert private["_managed_subscription_slot"] == "alternative"
+    snapshot = store.session_snapshot(sid)
+    assert snapshot["active_turn"]["upstream_turn_id"] == "invocation"
+    assert private["_managed_source_thread_id"] == "thread-one"
+    for public in (snapshot["active_turn"], chat_store.public_chat_turn(private)):
+        assert public["upstream_turn_id"] == "invocation"
+        assert "_managed_source_thread_id" not in public
+        assert "_managed_subscription_slot" not in public
+        assert "alternative" not in json.dumps(public)
+    assert "alternative" not in json.dumps(snapshot)
+    store.update_turn(sid, tid, upstream_turn_id="next")
+    assert "_managed_subscription_slot" not in store.load_turn(sid, tid)
+    store.update_turn(sid, tid, status="completed")
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, tid, **start)
+
+
+def test_web_turn_cannot_record_a_managed_subscription(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="web-input", message="hello")
+    store.update_turn(sid, turn["turn_id"], status="running")
+    with pytest.raises(ValueError, match="subscription start"):
+        store.update_turn(sid, turn["turn_id"], upstream_turn_id="web", _managed_subscription_slot="alternative")
+
+
 def test_public_chat_turn_redacts_only_reserved_scheduled_task_response() -> None:
     normal = {
         "turn_id": "t-normal",
@@ -729,3 +774,30 @@ def test_managed_queue_lost_reply_only_recovers_an_exact_receipt(tmp_path, monke
             store.create_queued_turn(sid, **request)
         assert store.turn_for_client(sid, request["client_turn_id"]) is None
     assert witnesses == [True, False]
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_subscription_checkpoint_cannot_relabel_or_revive_a_start(tmp_path: Path, stopping: bool) -> None:
+    store, sid = _dedup_store(tmp_path)
+    tid = store.accept_managed_turn(
+        sid, client_turn_id="checkpoint", message="Start", origin="native_loopx",
+        loopx_execution=True, automatic_continuation=True, loopx_request={"operation": "native_turn"},
+    ).turn["turn_id"]
+    store.update_turn(sid, tid, status="starting")
+    if stopping:
+        store.update_turn(sid, tid, status="interrupting")
+    progress = {"last_activity_at": chat_store.utc_now(), "delta_count": 0, "_managed_subscription_slot": "standby"}
+    with pytest.raises(ValueError, match="subscription start"):
+        store.checkpoint_turn_progress(sid, tid, progress, force=True)
+    start = dict(progress, initial_start=True, upstream_turn_id="first")
+    store.checkpoint_turn_progress(sid, tid, start, force=True)
+    bound = store.load_turn(sid, tid)
+    assert bound["status"] == ("interrupting" if stopping else "running")
+    assert bound["upstream_turn_id"] == "first" and bound["_managed_subscription_slot"] == "standby"
+    store.checkpoint_turn_progress(sid, tid, start, force=True)
+    with pytest.raises(ValueError, match="subscription start"):
+        store.checkpoint_turn_progress(sid, tid, dict(start, _managed_subscription_slot="other"), force=True)
+    with pytest.raises(ValueError, match="binding changed"):
+        store.checkpoint_turn_progress(sid, tid, dict(start, upstream_turn_id="late"), force=True)
+    assert store.load_turn(sid, tid) == bound
+    assert "standby" not in json.dumps(store.session_snapshot(sid))

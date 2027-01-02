@@ -15,6 +15,7 @@ import {
   eventPath,
   hasIntegralFloatToken,
   isRecord,
+  isSubscriptionSlot,
   jsonDeepEqualWithNumbers,
   loadSessionParsed,
   loadTurnFromPath,
@@ -43,6 +44,7 @@ import { planCompletedResponseEventsUnlocked } from "./chat_event_store.ts";
 const ALLOWED_TURN_UPDATE_FIELDS = new Set([
   "status",
   "upstream_turn_id",
+  "_managed_subscription_slot",
   "response",
   "error_code",
   "error",
@@ -398,11 +400,29 @@ export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LO
       ) {
         return { turn: null };
       }
+      // The private label belongs to the same invocation as the upstream id.
+      // A checkpoint may repeat the id, but cannot relabel an existing start.
+      if (Object.hasOwn(changes, "_managed_subscription_slot")) {
+        if (
+          payload.origin !== "native_loopx" ||
+          payload.loopx_execution !== true ||
+          (payload.status !== "starting" && payload.status !== "running" && payload.status !== "interrupting") ||
+          typeof changes.upstream_turn_id !== "string" || !changes.upstream_turn_id.trim() ||
+          !isSubscriptionSlot(changes._managed_subscription_slot) ||
+          (changes.upstream_turn_id === payload.upstream_turn_id &&
+            changes._managed_subscription_slot !== payload._managed_subscription_slot)
+        ) {
+          throwChatValueError("invalid managed subscription start observation");
+        }
+      }
       // A delayed initial checkpoint must not replace a later upstream Turn,
       // rewind live progress or redirect an interrupt to the wrong target.
       if (initialStart && (payload.status === "running" || payload.upstream_turn_id != null || payload.response != null)) {
         if (payload.upstream_turn_id !== changes.upstream_turn_id) throwChatValueError("Turn start binding changed");
         return { turn: null };
+      }
+      if (Object.hasOwn(changes, "upstream_turn_id") && changes.upstream_turn_id !== payload.upstream_turn_id) {
+        delete payload._managed_subscription_slot;
       }
       if (Object.hasOwn(changes, "execution_dispatch")) {
         const previous = payload.execution_dispatch;

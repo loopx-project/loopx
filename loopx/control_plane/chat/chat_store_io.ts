@@ -58,6 +58,11 @@ export const CHAT_SESSION_MODE_ATTACHED = "attached_host";
 export const CHAT_JSON_MAX_BYTES = 64_000;
 export const MAX_COMPACTED_STEP_OUTCOMES = 80;
 
+const SLOT_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
+export function isSubscriptionSlot(value: unknown): value is string {
+  return typeof value === "string" && value !== "openai-api" && SLOT_PATTERN.test(value);
+}
+
 export const QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid";
 export const QUEUED_TURN_ATTACHMENTS_INVALID_ERROR =
   "queued Turn attachments must be null or a list of objects";
