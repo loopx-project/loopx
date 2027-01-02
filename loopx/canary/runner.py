@@ -511,8 +511,8 @@ def _should_propagate_node_compile_cache() -> bool:
 
 
 def _remove_compile_cache(cache_dir: Path, created: os.stat_result) -> None:
-    # Node can flush bytecode between rmtree's scan and its final rmdir.
-    # Retry that race only, never taking over a replacement directory.
+    # After rmtree scans, Node can rename a temporary entry or add bytecode.
+    # Both races share one retry budget and the original directory identity.
     delays = iter((0.05, 0.2, 0.8))
     while True:
         try:
@@ -520,16 +520,17 @@ def _remove_compile_cache(cache_dir: Path, created: os.stat_result) -> None:
                 raise OSError("compile cache directory changed during cleanup")
             remove_owned_tree(cache_dir)
             return
-        except FileNotFoundError:
-            # A missing child alone is not proof the cache is gone.
-            try:
-                cache_dir.lstat()
-            except FileNotFoundError:
-                return
-            raise
         except OSError as exc:
+            if isinstance(exc, FileNotFoundError):
+                # A vanished child still requires removing the rest of the cache.
+                try:
+                    cache_dir.lstat()
+                except FileNotFoundError:
+                    return
+            elif exc.errno != errno.ENOTEMPTY:
+                raise
             delay = next(delays, None)
-            if exc.errno != errno.ENOTEMPTY or delay is None:
+            if delay is None:
                 raise
             time.sleep(delay)
 

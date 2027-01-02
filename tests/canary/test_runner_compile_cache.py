@@ -334,7 +334,9 @@ def test_cleanup_failure_preserves_completed_checks(
     assert runner._ACTIVE_NODE_COMPILE_CACHE.get() is None
 
 
-@pytest.mark.parametrize("writer", ["late", "persistent", "replaced", "missing_child", "already_gone"])
+@pytest.mark.parametrize(
+    "writer", ["late", "persistent", "replaced", "renamed", "renamed_replaced", "missing_child", "already_gone"],
+)
 def test_compile_cache_cleanup_only_retries_a_late_write_to_the_same_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str,
 ) -> None:
@@ -350,12 +352,16 @@ def test_compile_cache_cleanup_only_retries_a_late_write_to_the_same_directory(
             root.rmdir()
             root.rmdir()
         if writer == "persistent" or len(attempts) == 1:
-            # Simulate Node writing between enumeration and the final rmdir.
-            (root / "bytecode").touch()
+            pending = root / "pending"
+            pending.touch()
             try:
+                if writer in ("renamed", "renamed_replaced"):
+                    # Publication between the scan and unlink removes the old name.
+                    pending.rename(root / "bytecode")
+                    pending.unlink()
                 root.rmdir()
             finally:
-                if writer == "replaced":
+                if writer in ("replaced", "renamed_replaced"):
                     root.rename(tmp_path / "old")
                     root.mkdir()
                     (root / "unrelated").write_text("keep", encoding="utf-8")
@@ -368,14 +374,12 @@ def test_compile_cache_cleanup_only_retries_a_late_write_to_the_same_directory(
         cache = runner._ACTIVE_NODE_COMPILE_CACHE.get()
         assert cache is not None
     assert runner._ACTIVE_NODE_COMPILE_CACHE.get() is None
-    if writer == "late":
+    if writer in ("late", "renamed"):
         assert attempts == [cache, cache]
         assert not cache.exists() and not failures
     elif writer == "already_gone":
         assert not cache.exists() and not failures
-    elif writer == "missing_child":
-        assert cache.exists() and len(failures) == 1
-    elif writer == "persistent":
+    elif writer in ("missing_child", "persistent"):
         assert 1 < len(attempts) <= 4
         assert cache.exists() and len(failures) == 1
     else:
