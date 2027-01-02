@@ -132,13 +132,44 @@ class FeedTests(unittest.TestCase):
         self.assertIn("if: runner.os == 'Windows'", windows_step)
         self.assertIn('\\"createUpdaterArtifacts\\":true', windows_step)
         self.assertNotIn("signingIdentity", windows_step)
-        collect_step = workflow.split(
-            "- name: Collect native updater artifacts", 1
-        )[1].split("- uses: actions/upload-artifact", 1)[0]
-        self.assertIn("-updater-setup.exe", collect_step)
-        self.assertIn("*-updater-setup.exe*) continue", collect_step)
-        self.assertIn('ls dist/updater/*"$VERSION"*-updater-setup.exe', collect_step)
-        self.assertIn("VERSION: ${{ needs.identity.outputs.version }}", collect_step)
+
+        windows_job = workflow.split("\n  build-windows:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        collect = windows_job.split("- name: Collect native updater artifacts", 1)[1]
+        self.assertIn("VERSION: ${{ needs.identity.outputs.version }}", collect)
+
+    def test_windows_collection_requires_the_exact_x64_build(self):
+        script = self._upload_step_script("build-windows", "Collect native updater artifacts")
+        bash = self._working_bash()
+        for suffix, issue in (
+            ("1_x64", None),
+            ("1_x64-updater", None),
+            ("10_x64", "attempt"),
+            ("1_arm64", "architecture"),
+            ("1_x64", "duplicate"),
+            ("1_x64", "detached"),
+        ):
+            with self.subTest(suffix=suffix, issue=issue):
+                case = self.root / (issue or suffix)
+                bundle = case / "apps/desktop/loopx-control-plane/src-tauri/target/release/bundle"
+                nsis = bundle / "nsis"
+                nsis.mkdir(parents=True)
+                name = f"LoopX_0.0.0-main.123.{suffix}-setup.exe"
+                (nsis / name).write_bytes(b"installer")
+                if issue == "duplicate":
+                    (bundle / name).write_bytes(b"other installer")
+                signature_dir = bundle if issue == "detached" else nsis
+                (signature_dir / (name + ".sig")).write_text(TEST_SIGNATURE)
+                result = subprocess.run(
+                    [bash, "-e", "-c", script],
+                    cwd=case,
+                    env={**os.environ, "VERSION": "0.0.0-main.123.1", "RUNNER_OS": "Windows"},
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode == 0, issue is None, result.stderr)
+                if issue is None:
+                    collected = case / "dist/updater"
+                    self.assertEqual((collected / self.windows.name).read_bytes(), b"installer")
+                    self.assertEqual((collected / self.windows_signature.name).read_text(), TEST_SIGNATURE)
 
     def test_stable_publish_does_not_require_the_windows_build(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -205,14 +236,12 @@ class FeedTests(unittest.TestCase):
         )
         self.assertTrue(publish_after("main", windows_result="success"))
 
-    def _upload_step_script(self):
-        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-        step = next(
-            index
-            for index, line in enumerate(lines)
-            if line.strip()
-            == "- name: Upload immutable artifacts, publish channel pointer last"
-        )
+    def _upload_step_script(
+        self, job="publish", name="Upload immutable artifacts, publish channel pointer last"
+    ):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        lines = workflow.split(f"\n  {job}:\n", 1)[1].splitlines()
+        step = next(i for i, line in enumerate(lines) if line.strip() == f"- name: {name}")
         run = next(
             index
             for index in range(step + 1, len(lines))
@@ -432,6 +461,25 @@ class FeedTests(unittest.TestCase):
         self.windows_signature.write_text(" \n")
         with self.assertRaises(ValueError):
             self.build()
+
+    def test_merged_artifacts_require_the_advertised_nsis_build(self):
+        for suffix in ("10_x64", "1_arm64"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                for path in self.root.iterdir():
+                    shutil.copy2(path, directory / path.name.replace("1_x64", suffix))
+                with self.assertRaisesRegex(ValueError, "installer"):
+                    feed.build(directory, "0.0.0-main.123.1", "desktop-main-123-1", "main")
+
+    def test_feed_binds_the_release_tag_and_version_to_the_channel(self):
+        for channel, version, tag in (
+            ("main", "0.0.0-main.123.1", "desktop-main-123-10"),
+            ("stable", "1.2.4", "v1.2.3"),
+            ("stable", "0.0.0-main.123.1", "desktop-main-123-1"),
+            ("main", "1.2.4", "v1.2.4"),
+        ):
+            with self.subTest(channel=channel, tag=tag), self.assertRaises(ValueError):
+                feed.build(self.root, version, tag, channel)
 
     def test_unknown_channel_is_rejected(self):
         with self.assertRaises(ValueError):

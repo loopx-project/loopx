@@ -88,19 +88,20 @@ def channel_pointer_decision(channel: str, current: object, candidate: object) -
     return "advance" if candidate_key >= current_key else "retain"
 
 
-def build(directory: Path, version: str, tag: str, channel: str) -> dict:
-    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?", version):
-        raise ValueError("invalid desktop version")
-    if not re.fullmatch(r"[0-9A-Za-z._-]+", tag):
-        raise ValueError("invalid release tag")
-    if channel not in QUALIFIED_PLATFORMS:
-        raise ValueError("unsupported desktop update channel")
+def build(directory: Path, version: str, tag: str, channel: str) -> dict[str, object]:
+    key = _channel_version_key(channel, {"version": version})
+    expected_tag = f"v{version}" if channel == "stable" else f"desktop-main-{key[0]}-{key[1]}"
+    if tag != expected_tag or not version.isascii():
+        raise ValueError("release tag does not match the desktop channel and version")
     platforms = {}
     for platform, suffix in QUALIFIED_PLATFORMS[channel]:
         matches = list(directory.glob(f"*{suffix}"))
         if len(matches) != 1 or matches[0].stat().st_size == 0:
             raise ValueError(f"missing or ambiguous artifact: {platform}")
         artifact = matches[0]
+        # Publication sees merged job artifacts. Recheck the actual file going into the feed.
+        if platform == "windows-x86_64-nsis" and artifact.name != f"LoopX_{version}_x64{suffix}":
+            raise ValueError("Windows installer does not match the advertised x64 build")
         signature = _minisign_signature(artifact.with_name(artifact.name + ".sig"))
         platforms[platform] = {
             "url": f"https://github.com/loopx-project/loopx/releases/download/{quote(tag)}/{quote(artifact.name)}",
