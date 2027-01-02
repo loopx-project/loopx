@@ -467,15 +467,13 @@ function assertRuleBindings(
   rules: Rule[],
 ): void {
   if (bindings === null) return;
-  for (const [key, b] of Object.entries(bindings)) {
-    const rule = rules.find(r => (r.agent_id ?? "") === key);
-    if (!rule) {
-      fail("observed spend was measured against a scope with no current ceiling rule");
-    }
-    if (rule.revision !== b.revision || rule.window !== b.window
-      || rule.unit !== b.unit || rule.amount !== b.amount || rule.mode !== b.mode) {
-      fail("observed spend was measured against a different ceiling policy; re-read and retry");
-    }
+  const current = snapshotRuleBindings(rules);
+  if (Object.keys(bindings).some(key => !Object.hasOwn(current, key))) {
+    fail("observed spend was measured against a scope with no current ceiling rule");
+  }
+  // A newly applicable scope was never measured, even if it permits unknown usage.
+  if (!sameRuleBindings(bindings, current)) {
+    fail("observed spend was measured against a different ceiling policy; re-read and retry");
   }
 }
 

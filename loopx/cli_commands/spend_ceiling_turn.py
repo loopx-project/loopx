@@ -192,9 +192,9 @@ def admit_turn_spend(
         "operation": "admit",
         "request_id": request_id,
         "observations": observations,
+        "rule_bindings": _rule_bindings(rules),
     }
     if rules:
-        payload["rule_bindings"] = _rule_bindings(rules)
         payload["expected_settlement_revision"] = int(
             readback.get("settlement_revision") or 0
         )

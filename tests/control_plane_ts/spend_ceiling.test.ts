@@ -1174,6 +1174,31 @@ test("a policy change between observation and reservation is rejected", () => wi
   assert.equal(read.configuration_revision, 2);
 }));
 
+test("new applicable rules require a fresh measurement before admission", () => withRoot(async root => {
+  const scope = {runtime_root: root, goal_id: goal};
+  const configure = {...scope, operation: "configure", execute: true, unit: "tokens",
+    mode: "soft", window: "24h", owner_reference: "owner", unknown_spend: "admit_with_warning"};
+  const request = {...scope, agent_id: "agent-a", operation: "admit", request_id: "retry"};
+  await manageSpendCeiling({...configure, expected_revision: 0, amount: 100});
+  const goalRule = {revision: 1, window: "24h", unit: "tokens", amount: 100, mode: "soft"};
+  const observed = {unit: "tokens", observed: 50, coverage: "complete"};
+  const stale = {...request, observations: {"": observed}, rule_bindings: {"": goalRule}};
+  await manageSpendCeiling({...configure, agent_id: "agent-a", expected_revision: 1, amount: 50});
+  const path = spendCeilingStorePath(root, goal);
+  const before = await readFile(path);
+  for (const operation of ["preview", "admit"]) {
+    await assert.rejects(manageSpendCeiling({...stale, operation}), /different ceiling policy/);
+    await assert.rejects(manageSpendCeiling({...request, operation, rule_bindings: {}}),
+      /different ceiling policy/);
+  }
+  assert.deepEqual(await readFile(path), before);
+  const fresh = await manageSpendCeiling({...request,
+    observations: {"": observed, "agent-a": observed},
+    rule_bindings: {"": goalRule, "agent-a": {...goalRule, revision: 2, amount: 50}}});
+  assert.equal((fresh.decision as Record<string, unknown>).reason_code, "spend_ceiling_exceeded");
+  assert.deepEqual(await readFile(path), before);
+}));
+
 test("matching rule bindings still admit against the current policy", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,

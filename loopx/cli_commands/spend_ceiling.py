@@ -389,6 +389,7 @@ def handle_spend_ceiling_command(
                 )
                 rules = readback.get("contributing_rules") or []
                 tracked = _pending_settlement_runs(readback)
+                payload["rule_bindings"] = _rule_bindings(rules)
                 visible: dict[str, dict[str, float]]
                 if rules:
                     rule_unit = str(rules[0].get("unit"))
@@ -396,7 +397,6 @@ def handle_spend_ceiling_command(
                         root, goal_id, rules, tracked
                     )
                     payload["observations"] = observations
-                    payload["rule_bindings"] = _rule_bindings(rules)
                     # Pin the settlement state the readback reported. Another
                     # request releasing a hold between this observation and the
                     # locked write must force a re-read, never a stale grade.
