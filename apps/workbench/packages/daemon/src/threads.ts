@@ -1353,14 +1353,19 @@ export class ThreadManager {
     const turns = this.store.listTurns(threadId);
     const runningTurnId = this.store.openTurn(threadId);
     const rows = this.store.telemetry.turnStatsRows(threadId);
-    for (const turn of turns) {
-      if (rows.has(turn.turnId)) continue;
-      const row = this.computeTurnStats(threadId, turn.turnId);
-      if (!row) continue;
+    const backfilled: Array<[string, TurnStatsRow]> = [];
+    turns.forEach((turn, i) => {
+      if (rows.has(turn.turnId)) return;
+      const row = this.computeTurnStats(this.store.turnEventsBetween(threadId, turn, turns[i + 1]?.seq));
+      if (!row) return;
       rows.set(turn.turnId, row);
       // The running turn is computed fresh on every read and never stored; it is still growing.
-      if (turn.turnId !== runningTurnId) this.store.telemetry.recordTurnStats(threadId, turn.turnId, row);
-    }
+      if (turn.turnId !== runningTurnId) backfilled.push([turn.turnId, row]);
+    });
+    // An imported conversation backfills every turn at once: one commit, not one per turn.
+    if (backfilled.length) this.store.transaction(() => {
+      for (const [turnId, row] of backfilled) this.store.telemetry.recordTurnStats(threadId, turnId, row);
+    });
     return aggregateThreadStats({
       threadId,
       checkedAt: new Date().toISOString(),
@@ -1373,8 +1378,7 @@ export class ThreadManager {
     });
   }
 
-  private computeTurnStats(threadId: string, turnId: string): TurnStatsRow | null {
-    const events = this.store.turnEvents(threadId, turnId);
+  private computeTurnStats(events: StoredEvent[]): TurnStatsRow | null {
     if (!events.length) return null;
     const trace = buildTrace(events);
     return statsOfTrace(trace, trace.endedAt ?? events[events.length - 1].ts);
@@ -5431,7 +5435,7 @@ export class ThreadManager {
   private recordTurnStats(threadId: string, turnId: string): void {
     const timer = setTimeout(() => {
       try {
-        const row = this.computeTurnStats(threadId, turnId);
+        const row = this.computeTurnStats(this.store.turnEvents(threadId, turnId));
         if (row) this.store.telemetry.recordTurnStats(threadId, turnId, row);
       } catch { /* The store may be closing; the read path backfills this turn later. */ }
     }, 0);

@@ -2249,11 +2249,14 @@ export class Store {
   turnEvents(threadId: string, turnId: string): StoredEvent[] {
     const turns = this.listTurns(threadId);
     const at = turns.findIndex((t) => t.turnId === turnId);
-    if (at < 0) return [];
-    const end = turns[at + 1]?.seq ?? Number.MAX_SAFE_INTEGER;
+    return at < 0 ? [] : this.turnEventsBetween(threadId, turns[at], turns[at + 1]?.seq);
+  }
+
+  /** The same, for a caller that already listed the turns: `end` is where the next one began. */
+  turnEventsBetween(threadId: string, turn: { turnId: string; seq: number }, end = Number.MAX_SAFE_INTEGER): StoredEvent[] {
     const rows = this.db
       .prepare('SELECT * FROM events WHERE thread_id = ? AND seq >= ? AND seq < ? AND turn_id = ? ORDER BY seq ASC')
-      .all(threadId, turns[at].seq, end, turnId) as unknown as EventRow[];
+      .all(threadId, turn.seq, end, turn.turnId) as unknown as EventRow[];
     return rows.map(toEvent);
   }
 
