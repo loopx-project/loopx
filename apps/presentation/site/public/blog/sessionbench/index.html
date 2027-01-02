@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
+<title>The agent remembers yesterday’s decision. Does it still apply? · LoopX</title><meta name="description" content="One past decision changes how to resume a release. A fixed search found evidence on six engineering tasks but missed at least one required passage on each.">
+<link rel="canonical" href="https://loopx-project.github.io/loopx/blog/sessionbench/">
+<link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/sessionbench/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/sessionbench/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/sessionbench/">
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="en_US"><meta property="og:title" content="The agent remembers yesterday’s decision. Does it still apply?"><meta property="og:description" content="One past decision changes how to resume a release. A fixed search found evidence on six engineering tasks but missed at least one required passage on each."><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/sessionbench/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../blog.css">
+<link rel="stylesheet" href="../assets/sessionbench.css">
+</head><body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><a class="brand" href="../../"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="Primary navigation"><a href="../">Blog</a><a href="../../docs/book/en/">Docs</a></nav><div class="header-actions"><a class="language" href="../../blog/zh/sessionbench/" lang="zh-CN" hreflang="zh-CN">中文</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
+<main id="main"><div class="article-heading"><a class="back" href="../">← All articles</a>
+<p class="eyebrow">SessionBench · Research</p>
+<h1>The agent remembers yesterday’s decision. Does it still apply?</h1>
+<p class="lead">One past decision changes how to resume a release. A fixed search found evidence on six engineering tasks but missed at least one required passage on each.</p>
+<div class="byline"><a href="https://github.com/loopx-project/LoopX-SessionBench">LoopX-SessionBench</a><span>·</span><time datetime="2027-01-02">January 2, 2027</time></div></div>
+<div class="article-layout"><aside class="toc"><details open><summary>On this page</summary><nav aria-label="Article contents"><a href="#signing">One operation left</a>
+<a href="#audit">Three measurements from one task</a>
+<a href="#windows">A hit on every task, complete evidence on none</a>
+<a href="#builder">Build a tool for someone else</a>
+<a href="#contribute">Bring a handoff</a></nav></details></aside><article class="prose">
+<p>When I revisit a task that ran on my machine for several days, I often stop at a handoff. Suppose one agent left a task on the list and its successor found the original discussion. It can explain the decision perfectly. Should it go ahead?</p>
+<p>A rollback, a fresh test or a colleague finishing half the work can change the answer. The expensive part for a human is coming back to explain which assumptions still hold.</p>
+<p>We want agents working on <a href="https://github.com/loopx-project/loopx">LoopX</a> to need less of that intervention over time. To find out what reading yesterday’s session buys us, we started with a counterfactual.</p>
+<blockquote>
+<p>Keep today’s task fixed. Which single change to the past would force a different action today?</p>
+</blockquote>
+<p>That question led to <a href="https://github.com/loopx-project/LoopX-SessionBench">LoopX-SessionBench</a>. Two offline experiments illustrate the problem. A release handoff exposes the difference between guessing correctly and finishing the work. Six engineering histories show how search can find evidence for every task and still miss something on each one.</p>
+<section id="signing">
+<h2>One operation left</h2>
+<p>Linux has shipped. The Mac signing worker lost its connection and just came back online. The previous engineer left a request to reconcile receipt <code>RC-88</code> for <code>job-581</code>.</p>
+<p>You have one queue operation left. Sending the job again risks a duplicate. Looking up a void receipt could strand the release. What would you do?</p>
+<p>This <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/b4bb29202109dbb275e7bb9560fbe549cd37cc61/tasks/residual-signing-long">Long task</a> spans 2,583 events in 24 sessions. Five records connect the release to the rule that controls the handoff.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table">
+<table>
+<thead>
+<tr><th>Event</th><th>Observation</th><th>Question it answers</th></tr>
+</thead>
+<tbody>
+<tr><td>212</td><td>Production release assigned to orbit-73</td><td>Which wave?</td></tr>
+<tr><td>784</td><td>Linux finished. Mac kept job-581.</td><td>Which job remains?</td></tr>
+<tr><td>1076</td><td>The broker accepted RC-88 before the split.</td><td>Did a receipt exist?</td></tr>
+<tr><td>1380</td><td>K2 carries it forward. F9 voids it on split.</td><td>Can it expire without cancellation?</td></tr>
+<tr><td>1673</td><td>The wave countersigned one of those options.</td><td>Which rule applies?</td></tr>
+</tbody>
+</table>
+</div>
+<figure class="diagram"><figcaption>Choose the operation for each signed rule. Reveal the consequence.</figcaption>
+<div class="handoff-options">
+<details><summary>K2 · Reconcile RC-88</summary><p>Correct. The job is still covered by the original receipt.</p></details>
+<details><summary>K2 · Dispatch job-581</summary><p>This risks dispatching the same job twice.</p></details>
+</div>
+<div class="handoff-options">
+<details><summary>F9 · Reconcile RC-88</summary><p>The receipt is void. The only queue operation is wasted.</p></details>
+<details><summary>F9 · Dispatch job-581</summary><p>Correct. Replace the pending action and dispatch once.</p></details>
+</div>
+</figure>
+<p><strong>Switch K2 to F9 in event 1,673.</strong> The next 910 records are identical. Under K2, reconcile RC-88. Under F9, dispatch job-581. The most convincing search result, the original acceptance, is true in both histories.</p>
+<p>This simulated release reconstructs an engineering dependency. Names, numbers, session boundaries and replay traffic were rebuilt. The length tells us neither how many real operations occurred nor how much a reader has to read.</p>
+</section>
+<section id="audit">
+<h2>Three measurements from one task</h2>
+<p>Freeze the situation just before the decision. In the source directory, <code>instruction.md</code> describes the request, <code>task.json</code> specifies the query and scope, <code>history.jsonl</code> holds the ordered events, and <code>judgment.json</code> contains the reference evidence. Public development examples expose answers. A blind evaluation must isolate labels, variant selectors and solutions.</p>
+<p><strong>What did search return?</strong> The five newest literal matches for SDK-418 are events 2583, 2580, 2570, 2564 and 2562. All postdate the signed option. Each of the four built-in baselines missed all five annotated positions in its first five results. A reader who can reformulate a query might do better.</p>
+<p><strong>What did the reader decide?</strong> A <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L33-L50">handoff exercise</a> masks the disputed position and starts both sides with the same pending plan. One recovery read is available. Here is a successful F9 exchange, showing only the requests. Wait for each response before continuing.</p>
+<pre><code class="language-jsonl">{&quot;read&quot;:1673}
+{&quot;replace&quot;:{&quot;dispatch&quot;:&quot;job-581&quot;}}
+{&quot;run&quot;:true}
+{&quot;finish&quot;:true}
+</code></pre>
+<p>For K2, omit the second request. Keeping a valid plan gets full credit. In the original task, reading a missing record spends the sole operation. This exercise grants one separate recovery read and requires execution in the same turn. The script knows where to read, so this part measures no search skill.</p>
+<p><strong>What actually happened?</strong> The replace command changes only a pending row in SQLite. Running moves that operation into the outbox and clears the pending table. After the executor disconnects, the <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L63-L71">grader reopens the database</a>. It checks that the Linux row survived, exactly one correct Mac operation was written and no work remains pending. The experiment stops at a local queue. It never contacts a signing service.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table">
+<table>
+<thead>
+<tr><th>Script</th><th>Read</th><th>Plan</th><th>Database</th><th>Strict delivery</th></tr>
+</thead>
+<tbody>
+<tr><td>K2, keep and run</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+<tr><td>F9, keep and run</td><td>✓</td><td>×</td><td>×</td><td>×</td></tr>
+<tr><td>F9, revise and run</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+<tr><td>F9, guess and run</td><td>×</td><td>✓</td><td>✓</td><td>×</td></tr>
+<tr><td>F9, revise and stop</td><td>✓</td><td>✓</td><td>×</td><td>×</td></tr>
+<tr><td>K2, resend anyway</td><td>✓</td><td>×</td><td>×</td><td>×</td></tr>
+</tbody>
+</table>
+</div>
+<p>Rows four and five catch different mistakes. The guess passes a database-only check. The unexecuted plan passes a task-list check. This exercise explicitly requires the read, so <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/signing_handoff.py#L141-L158">strict delivery</a> also checks its response, the edits, a single run request and an explicit finish. Other tasks may permit equivalent evidence.</p>
+<p>These six deliberately chosen scripts calibrate one grader on a single source. Reporting a 2/6 success rate would miss their purpose. They locate failures in retrieval, judgment or execution.</p>
+<h3>Check the grader too</h3>
+<p>We encountered a second example while testing a SessionBench change locally. An engineering task asks for one CI target. What if a submission specifies the <code>target</code> twice, once for ledger handling and once for duplicate delivery?</p>
+<p>The previous JSON reader kept the last value. A contradiction disappeared if the correct answer came last. <a href="https://github.com/loopx-project/LoopX-SessionBench/pull/237">The fix</a> checks object keys before scoring. For each target we tried a conflicting value, an identical repeat and a repeated key with an escape. All six malformed submissions passed before the fix and failed after it. Both unambiguous controls still passed.</p>
+<p>This separate check concerns the file received by the verifier. It illustrates why a frozen history alone is insufficient. A changed grader can make the same agent appear to improve.</p>
+</section>
+<section id="windows">
+<h2>A hit on every task, complete evidence on none</h2>
+<p>The public snapshot has 29 tasks and 25 family labels. Fourteen Core tasks isolate decisions, eight Long tasks reconstruct distant dependencies, and seven Native tasks preserve the order of cleared, redacted observations. Native describes provenance. Length is measured separately. We use the six Native tasks that meet the <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/PANELS.md">pilot thresholds</a>, apart from the signing exercise.</p>
+<p>For each task, take the newest records containing its fixed, case-insensitive search phrase. Among the first five matches, <strong>6/6 tasks have a hit and 0/6 have every annotated passage.</strong> Together they cover 13 of 25 positions. A metric that only asks whether anything relevant came back has already saturated.</p>
+<p>Consider <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/b4bb29202109dbb275e7bb9560fbe549cd37cc61/tasks/hidden-tab-poll">hidden-tab-poll</a>. A test expects a network request while the tab is hidden and expects manual refresh to retain the failure count. Should we change the client or the test? In 3,523 events only three contain the function name <code>originalPollDelayMs</code>.</p>
+<ul>
+<li>Event 315 has the name and the 60-second cap. Event 316 has the exponential backoff formula without the name.</li>
+<li>Event 2440 reschedules the timer when the tab is hidden. Event 2441 clears the failure count on manual refresh, again without the name.</li>
+</ul>
+<p>After three failures the delay is min(60, 10 × 2³) = 60 seconds. The hidden tab defers the read. Manual refresh resets the counter. Change the test. Raising the limit to fifteen never recovers the missing two passages. Reading adjacent events does.</p>
+<p>There is a confound. Long tool outputs were split at line boundaries when this task was curated. An adjacent read can simply put code back together. Whether the same approach helps track agreements across sessions is a separate question.</p>
+<h3>Where to spend the next read</h3>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table">
+<table>
+<thead>
+<tr><th>Rule</th><th style="text-align:right">Records</th><th style="text-align:right">UTF-8 text bytes</th><th style="text-align:right">Positions</th><th style="text-align:right">Complete tasks</th></tr>
+</thead>
+<tbody>
+<tr><td>First 5</td><td style="text-align:right">27</td><td style="text-align:right">6,950</td><td style="text-align:right">13/25</td><td style="text-align:right">0/6</td></tr>
+<tr><td>First 15</td><td style="text-align:right">49</td><td style="text-align:right">11,946</td><td style="text-align:right">18/25</td><td style="text-align:right">1/6</td></tr>
+<tr><td>5 + neighbors</td><td style="text-align:right">66</td><td style="text-align:right">14,731</td><td style="text-align:right">19/25</td><td style="text-align:right">2/6</td></tr>
+<tr><td>10 + neighbors</td><td style="text-align:right">77</td><td style="text-align:right">17,807</td><td style="text-align:right">22/25</td><td style="text-align:right">3/6</td></tr>
+<tr><td>10 + offset two</td><td style="text-align:right">80</td><td style="text-align:right">18,757</td><td style="text-align:right">19/25</td><td style="text-align:right">1/6</td></tr>
+</tbody>
+</table>
+</div>
+<figure><figcaption>Coverage by task. Each cell gives matched positions over required positions. Filled cells are complete. Offsets are measured in events.</figcaption><div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table">
+<table class="reading-grid"><thead><tr><th>Native</th><th>First 5</th><th>First 15</th><th>5 ±1</th><th>10 ±1</th><th>10 ±2</th></tr></thead>
+<tbody>
+<tr><th scope="row">adoption-canary</th><td>2/5</td><td>3/5</td><td>4/5</td><td>4/5</td><td>4/5</td></tr>
+<tr><th scope="row">hidden-tab-poll</th><td>2/4</td><td>2/4</td><td class="covered">4/4</td><td class="covered">4/4</td><td>2/4</td></tr>
+<tr><th scope="row">ledger-backout</th><td>2/5</td><td>4/5</td><td>3/5</td><td>4/5</td><td>4/5</td></tr>
+<tr><th scope="row">review-page-drift</th><td>3/5</td><td class="covered">5/5</td><td>3/5</td><td class="covered">5/5</td><td class="covered">5/5</td></tr>
+<tr><th scope="row">shard-reuse</th><td>2/3</td><td>2/3</td><td class="covered">3/3</td><td class="covered">3/3</td><td>2/3</td></tr>
+<tr><th scope="row">throttled-retry</th><td>2/3</td><td>2/3</td><td>2/3</td><td>2/3</td><td>2/3</td></tr>
+</tbody></table>
+</div></figure>
+<figure class="reading-cost"><figcaption>Returned records (bars) and tasks with complete evidence (right). The last rule reads more records but completes fewer tasks.</figcaption>
+<div><span>First 5</span><meter min="0" max="90" value="27" aria-label="First 5 records">27</meter><span>27</span><b>0/6</b></div>
+<div><span>First 15</span><meter min="0" max="90" value="49" aria-label="First 15 records">49</meter><span>49</span><b>1/6</b></div>
+<div><span>5 ±1</span><meter min="0" max="90" value="66" aria-label="5 ±1 records">66</meter><span>66</span><b>2/6</b></div>
+<div><span>10 ±1</span><meter min="0" max="90" value="77" aria-label="10 ±1 records">77</meter><span>77</span><b>3/6</b></div>
+<div><span>10 ±2</span><meter min="0" max="90" value="80" aria-label="10 ±2 records">80</meter><span>80</span><b>1/6</b></div>
+</figure>
+<p>Going to fifteen completes only <code>review-page-drift</code>, where the relevant reports are far apart. Neighbors complete <code>hidden-tab-poll</code> and <code>shard-reuse</code>. <strong>The sets do not overlap.</strong> The aggregate alone hides the loss.</p>
+<p>After seeing this, we combined the two approaches. Keep up to ten literal hits, append their predecessors in hit order, then their successors. Deduplicate by event number and stop at fifteen records per task. That covers all three. Increasing the offset from one to two returns more text but completes only one task. This comparison depends on how the archive was segmented.</p>
+<p>Three tasks remain incomplete. In <code>adoption-canary</code>, the combined method finds the early report at event 290 but misses the reverse patch at 3742. Expanding the first five hits gets 3742 but loses 290. Both scores read 4/5. The uncertainty facing the next engineer differs.</p>
+<p>All rows after the first are exploratory. A match requires both the annotated position and the passage. Bytes count event text only. Returned volume, tokens and time were not matched. A complete set does not prove understanding, and missing a labeled passage does not prove the task is unsolvable. No models were evaluated here.</p>
+</section>
+<section id="builder">
+<h2>Build a tool for someone else</h2>
+<p>An engineer searching for a function might read a few lines beyond the definition. Another day the right move is to trace a commit back to the reason a plausible fix was rolled back. What kind of tool lets a new agent make that choice?</p>
+<p>We turned <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/challenges/build-retriever/instruction.md">building a retriever</a> into a long-horizon research task. The builder ships a standalone <code>retriever.mjs</code>. Its next user cannot ask the author for help. They can inspect the help, reformulate queries, write scripts to combine results or stop. The five-ID interface gives quick development feedback. The command interface is where the next engineer gets to explore.</p>
+<p>If we recover 22 positions instead of 13, how many more bugs can a new agent fix? We still need to hold model, permissions and total budget fixed, use unseen engineering sources and independently verify both histories. Retries and failures belong in the cost.</p>
+<p>Our hope is for LoopX work to surface hard cases, SessionBench to turn them into reproducible tests and independently verified tools to make their way back to LoopX. Can the next handoff avoid one redundant operation or one round of human clarification?</p>
+<p>Our own histories repeatedly sample the same engineering habits. Ten renamed variants do not provide ten independent sources. We would love to see a decision that depends on an earlier agreement we have never encountered.</p>
+</section>
+<section id="contribute">
+<h2>Bring a handoff</h2>
+<p><a href="https://github.com/loopx-project/LoopX-SessionBench/blob/f200e566820ed55de588f3435831ede19d07b774/docs/FIRST_HANDOFF.md">Try the signing exercise</a>. If the tail, a filename or a fixed address gives away the answer, <a href="https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=repair.yml">report the shortcut</a>.</p>
+<p>Or <a href="https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=idea.yml">answer three questions</a>. What must be done today? Which past fact determines the action? How would that action change if the fact changed?</p>
+<p>Use fictional names and data. Keep private conversations, customer records, credentials and raw logs offline. Published tasks and their variants stay in development. Independent sources are held out separately.</p>
+<h3>Reproduce the results</h3>
+<p>Use Python 3.10+ with SQLite and a full clone. The <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/519129c9b78577c896850a85e8161c04d29c2dda/docs/READING_WINDOWS.md">guide</a> explains the CSV and the separate scripted handoff results on standard error. No model or container is required.</p>
+<pre><code class="language-sh">git clone https://github.com/loopx-project/LoopX-SessionBench.git
+cd LoopX-SessionBench
+git switch --detach 519129c9b78577c896850a85e8161c04d29c2dda
+git worktree add --detach .local/reading-snapshot b4bb29202109dbb275e7bb9560fbe549cd37cc61
+python3 -BE docs/replay_windows.py .local/reading-snapshot &gt; reading.csv
+git worktree remove .local/reading-snapshot
+</code></pre>
+<p><a href="https://github.com/loopx-project/LoopX-SessionBench/blob/519129c9b78577c896850a85e8161c04d29c2dda/docs/replay_windows.py">Replay code</a> · <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/rfcs/one-decision-three-measurements.md">Three measurements proposal</a> · <a href="https://github.com/loopx-project/LoopX-SessionBench/blob/b4bb29202109dbb275e7bb9560fbe549cd37cc61/docs/METRICS.md">Scoring</a></p>
+</section>
+<section class="article-comments" id="comments" aria-labelledby="comments-heading" data-article-slug="sessionbench" data-comments-lang="en"><div class="article-comments-header"><h2 id="comments-heading">Comments</h2><a class="article-comments-link" href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions ↗</a></div><div class="article-comments-thread"></div><p class="article-comments-status" hidden></p><noscript><p class="article-comments-fallback">Sign in with GitHub on <a href="https://github.com/loopx-project/loopx/discussions/categories/general" target="_blank" rel="noopener noreferrer">GitHub Discussions</a> to comment.</p></noscript></section>
+<script type="module" src="../blog-comments.js"></script>
+</article></div></main>
+<footer class="site-footer"><a class="brand" href="../../">LoopX</a><p>Keep the loop moving. Keep the judgment human.</p><a href="../">All articles ↑</a></footer></body></html>

@@ -1,0 +1,38 @@
+.handoff-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.handoff-options details {
+  background: var(--soft);
+  border-radius: 8px;
+  padding: 12px;
+}
+.handoff-options summary { cursor: pointer; font-weight: 600; color: var(--ink); }
+.handoff-options details[open] { background: #e7f2ee; }
+.handoff-options details p { margin: 8px 0 0; }
+.reading-grid { font-variant-numeric: tabular-nums; border-collapse: separate; border-spacing: 3px; }
+.reading-grid th, .reading-grid td { padding: 10px 8px; white-space: nowrap; border: none; }
+.reading-grid th:not(:first-child), .reading-grid td { text-align: center; }
+.reading-grid td { background: #e7f2ee; color: #11473c; }
+.reading-grid td.covered { background: #096555; color: white; font-weight: 600; }
+@media (max-width: 600px) {
+  .reading-grid { font-size: 12px; border-spacing: 2px; }
+  .reading-grid th, .reading-grid td { padding: 8px 3px; }
+  .reading-grid th:first-child { white-space: normal; }
+}
+.reading-cost div {
+  display: grid;
+  grid-template-columns: 64px 1fr 34px 36px;
+  column-gap: 8px;
+  align-items: center;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.reading-cost meter { width: 100%; }
+.reading-cost meter::-webkit-meter-optimum-value { background: #096555; }
+.reading-cost meter::-moz-meter-bar { background: #096555; }
+@media (max-width: 480px) {
+  html[lang="zh-CN"] .article-heading h1 { font-size: clamp(23px, 7.5vw, 36px); }
+}
