@@ -295,9 +295,27 @@ function scrubEmbeddedLocalPath(core: string): string | null {
   return null;
 }
 
+function splitWhitespaceTokens(text: string): string[] {
+  const words: string[] = [];
+  let current = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (current) {
+        words.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) words.push(current);
+  return words;
+}
+
 function scrubLocalPathTokens(text: string): string {
   const cleaned: string[] = [];
-  for (const word of text.split(/\s+/)) {
+  for (const word of splitWhitespaceTokens(text)) {
     if (!word) continue;
     let start = 0;
     let end = word.length;
@@ -595,6 +613,7 @@ export function runManualScopedRsiMiner(options: {
   const grouped = new Map<RsiFrictionCategory, { count: number; evidence: string[]; artifacts: Set<string> }>();
 
   for (const entry of stagedItems) {
+    if (clock() - startedAt > budget.max_latency_ms) return abort('budget_exceeded', 'budget_exceeded');
     classifierInvocations += 1;
     const verdict = classify(entry);
     if (verdict.kind === 'owner_decision') {
@@ -697,6 +716,90 @@ function ratioOrNull(num: number, den: number): number | null {
   return den > 0 ? num / den : null;
 }
 
+function parseUnsignedDigits(raw: string): number | null {
+  if (!raw || raw.length > 4) return null;
+  let value = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (!isAsciiDigit(code)) return null;
+    value = value * 10 + (code - 48);
+  }
+  return value;
+}
+
+function parseUtcDateEpochDay(raw: string): number | null {
+  if (raw.length !== 10 || raw[4] !== '-' || raw[7] !== '-') return null;
+  const year = parseUnsignedDigits(raw.slice(0, 4));
+  const month = parseUnsignedDigits(raw.slice(5, 7));
+  const day = parseUnsignedDigits(raw.slice(8, 10));
+  if (year === null || month === null || day === null || year < 1970 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const ms = Date.UTC(year, month - 1, day);
+  const dt = new Date(ms);
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
+  return Math.floor(ms / 86_400_000);
+}
+
+type ParsedWeeklyWindowId =
+  | { kind: 'epoch_day'; start_day: number }
+  | { kind: 'shorthand_week'; week: number };
+
+function parseWeeklyWindowId(rawId: string): ParsedWeeklyWindowId | null {
+  const s = rawId.trim();
+  if (!s) return null;
+
+  // Shorthand W1..W53 without year
+  if ((s[0] === 'W' || s[0] === 'w') && s.length >= 2 && s.length <= 3) {
+    const week = parseUnsignedDigits(s.slice(1));
+    return week !== null && week >= 1 && week <= 53 ? { kind: 'shorthand_week', week } : null;
+  }
+
+  // ISO week YYYY-Www (or YYYY-Ww) validated by ISO-8601 Thursday year round-trip
+  if ((s.length === 7 || s.length === 8) && s[4] === '-' && (s[5] === 'W' || s[5] === 'w')) {
+    const year = parseUnsignedDigits(s.slice(0, 4));
+    const week = parseUnsignedDigits(s.slice(6));
+    if (year === null || week === null || year < 1970 || week < 1 || week > 53) return null;
+    const jan4Ms = Date.UTC(year, 0, 4);
+    const jan4Day = Math.floor(jan4Ms / 86_400_000);
+    const jan4Dow = (new Date(jan4Ms).getUTCDay() + 6) % 7;
+    const mondayDay = jan4Day - jan4Dow + (week - 1) * 7;
+    const thursdayYear = new Date((mondayDay + 3) * 86_400_000).getUTCFullYear();
+    return thursdayYear === year ? { kind: 'epoch_day', start_day: mondayDay } : null;
+  }
+
+  // Exact date YYYY-MM-DD or 7-day range YYYY-MM-DD..YYYY-MM-DD (or YYYY-MM-DD/YYYY-MM-DD)
+  if (s.length === 10) {
+    const day = parseUtcDateEpochDay(s);
+    return day !== null ? { kind: 'epoch_day', start_day: day } : null;
+  }
+  const sep = s.indexOf('..');
+  const slash = sep < 0 ? s.indexOf('/') : -1;
+  const splitAt = sep >= 0 ? sep : slash;
+  const sepLen = sep >= 0 ? 2 : 1;
+  if (splitAt === 10 && s.length === 20 + sepLen) {
+    const startDay = parseUtcDateEpochDay(s.slice(0, 10));
+    const endDay = parseUtcDateEpochDay(s.slice(10 + sepLen));
+    if (startDay === null || endDay === null) return null;
+    const span = endDay - startDay;
+    return span === 6 || span === 7 ? { kind: 'epoch_day', start_day: startDay } : null;
+  }
+  return null;
+}
+
+function isConsecutivePriorWeek(priorWindowId: string, currentWindowId: string): boolean {
+  const prior = parseWeeklyWindowId(priorWindowId);
+  const current = parseWeeklyWindowId(currentWindowId);
+  if (!prior || !current || prior.kind !== current.kind) return false;
+  if (prior.kind === 'shorthand_week' && current.kind === 'shorthand_week') {
+    return current.week - prior.week === 1;
+  }
+  if (prior.kind === 'epoch_day' && current.kind === 'epoch_day') {
+    return current.start_day - prior.start_day === 7;
+  }
+  return false;
+}
+
 export function evaluateRsiSevenDayReflect(params: {
   goal_id: string;
   baseline: Pick<RsiWeeklyWindowSample, 'window_id' | 'window_days' | 'human_turns' | 'compensatory_turns'>;
@@ -721,7 +824,7 @@ export function evaluateRsiSevenDayReflect(params: {
   const qualifiedWindow = !insufficient && baseShare !== null && curShare !== null && adoptionRate !== null && decisionCoverage !== null;
   const haltReasons: string[] = [];
 
-  if (qualifiedWindow && prior_week) {
+  if (qualifiedWindow && prior_week && isConsecutivePriorWeek(prior_week.window_id, current.window_id)) {
     const priorDecided = prior_week.adopted_count + prior_week.dismissed_count;
     const priorEligible = priorDecided + prior_week.deferred_count + prior_week.open_count;
     const priorAdoption = ratioOrNull(prior_week.adopted_count, priorDecided);

@@ -288,6 +288,53 @@ test('strips private reasoning and local paths/tokens before classification, sep
   assert.deepEqual(slowRes.proposal_candidates, []);
   assert.equal(slowCalls, 0);
 
+  // Per-item latency budget check inside classification loop stops after first slow item instead of classifying remaining items
+  let perItemMs = 0;
+  let perItemCalls = 0;
+  const threeItems = makeScopedRetriever({
+    timelineSummaries: [
+      { turn_id: 't-item-1', summary: 'first staged item' },
+      { turn_id: 't-item-2', summary: 'second staged item' },
+      { turn_id: 't-item-3', summary: 'third staged item' },
+    ],
+  });
+  const slowClassifierRes = runManualScopedRsiMiner({
+    optIn: true,
+    binding: validBinding,
+    observedWindow: '2026-W52',
+    budget: { max_latency_ms: 100 },
+    clockMs: () => perItemMs,
+    retrieve: threeItems,
+    classifier: () => {
+      perItemCalls += 1;
+      perItemMs += 101;
+      return { kind: 'routine_progress' };
+    },
+  });
+  assert.equal(slowClassifierRes.ok, false);
+  assert.equal(slowClassifierRes.status, 'budget_exceeded');
+  assert.equal(slowClassifierRes.reason_code, 'budget_exceeded');
+  assert.equal(perItemCalls, 1);
+  assert.equal(slowClassifierRes.cost_receipt.measured.classifier_invocations, 1);
+  assert.deepEqual(slowClassifierRes.proposal_candidates, []);
+
+  let fastItemCalls = 0;
+  const fastClassifierRes = runManualScopedRsiMiner({
+    optIn: true,
+    binding: validBinding,
+    observedWindow: '2026-W52',
+    budget: { max_latency_ms: 100 },
+    clockMs: () => 0,
+    retrieve: threeItems,
+    classifier: () => {
+      fastItemCalls += 1;
+      return { kind: 'routine_progress' };
+    },
+  });
+  assert.equal(fastClassifierRes.ok, true);
+  assert.equal(fastItemCalls, 3);
+  assert.equal(fastClassifierRes.cost_receipt.measured.classifier_invocations, 3);
+
   // Declared char budget exceeded aborts before classification
   let overBudgetCalls = 0;
   const overBudget = runManualScopedRsiMiner({
@@ -581,4 +628,39 @@ test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner aut
   assert.equal(twoWeeksJson.qualified_window, true);
   assert.equal(twoWeeksJson.halt_automatic_surfacing, true);
   assert.deepEqual(twoWeeksJson.halt_reasons, ['two_consecutive_weeks_adoption_below_30pct', 'two_consecutive_weeks_no_compensatory_share_reduction']);
+
+  // Year-qualified ISO weeks: adjacent 2026-W51 -> 2026-W52 and cross-year 2026-W53 -> 2027-W01 halt;
+  // gapped 2026-W49 -> 2026-W52 or future/reversed 2026-W53 -> 2026-W52 must NOT claim two consecutive weeks.
+  const isoBase = { window_id: '2026-W48', human_turns: 10, compensatory_turns: 4 };
+  const rIsoAdjacent = await post('/api/loopx/rsi-reflect', {
+    goal_id: 'goal-a',
+    baseline: isoBase,
+    prior_week: { ...badWeek, window_id: '2026-W51' },
+    current: { ...badWeek, window_id: '2026-W52' },
+  });
+  assert.equal(rIsoAdjacent.status, 200);
+  assert.equal((await rIsoAdjacent.json()).halt_automatic_surfacing, true);
+
+  const rIsoCrossYear = await post('/api/loopx/rsi-reflect', {
+    goal_id: 'goal-a',
+    baseline: isoBase,
+    prior_week: { ...badWeek, window_id: '2026-W53' },
+    current: { ...badWeek, window_id: '2027-W01' },
+  });
+  assert.equal(rIsoCrossYear.status, 200);
+  assert.equal((await rIsoCrossYear.json()).halt_automatic_surfacing, true);
+
+  for (const nonConsecutivePrior of ['2026-W49', '2026-W53', '2025-W51', 'opaque-prior']) {
+    const rNonConsecutive = await post('/api/loopx/rsi-reflect', {
+      goal_id: 'goal-a',
+      baseline: isoBase,
+      prior_week: { ...badWeek, window_id: nonConsecutivePrior },
+      current: { ...badWeek, window_id: '2026-W52' },
+    });
+    assert.equal(rNonConsecutive.status, 200);
+    const body = await rNonConsecutive.json();
+    assert.equal(body.qualified_window, true, `${nonConsecutivePrior} current window stays qualified`);
+    assert.equal(body.halt_automatic_surfacing, false, `${nonConsecutivePrior} -> 2026-W52 is not consecutive`);
+    assert.deepEqual(body.halt_reasons, []);
+  }
 });
