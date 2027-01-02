@@ -128,6 +128,38 @@ def test_real_checkout_offline_preflight_passes() -> None:
     assert set(payload["surfaces"]) == {"core", "desktop", "dsh", "notes"}
 
 
+@pytest.mark.parametrize(
+    ("local_ref", "local_tip", "remote_tip", "expected"),
+    [
+        ("refs/heads/origin/stable", "HEAD^", "HEAD", False),
+        ("refs/tags/origin/stable", "HEAD", "HEAD^", True),
+        ("refs/heads/origin/stable", "HEAD", None, None),
+    ],
+)
+def test_core_ancestry_ignores_local_namesakes(
+    tmp_path: Path, local_ref: str, local_tip: str, remote_tip: str | None, expected: bool | None
+) -> None:
+    repo = _create_fixture_repo(tmp_path)
+    _git(repo, "commit", "--allow-empty", "-m", "stable only")
+    stable = "refs/remotes/origin/stable"
+    expected_sha = None
+    if remote_tip is None:
+        _git(repo, "update-ref", "-d", stable)
+    else:
+        expected_sha = subprocess.check_output(["git", "rev-parse", remote_tip], cwd=repo, text=True).strip()
+        _git(repo, "update-ref", stable, expected_sha)
+    _git(repo, "update-ref", local_ref, local_tip)
+    _git(repo, "checkout", "--detach", "HEAD^")
+
+    run_preflight = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+    result = run_preflight(repo_root=repo, selected_surfaces=("core",))
+    core = result["surfaces"]["core"]
+    assert core["stable_is_ancestor_of_head"] is expected
+    assert core["origin_stable_commit"] == expected_sha
+    assert result["ok"] is (expected is not False)
+    assert [item["code"] for item in result["remediations"]] == (["stable_not_ancestor"] if expected is False else [])
+
+
 def test_fixture_offline_detects_dirty_tree_forbidden_note_path_and_version_mismatch(tmp_path: Path) -> None:
     mod = runpy.run_path(str(SCRIPT_PATH))
     run_preflight = mod["run_preflight"]

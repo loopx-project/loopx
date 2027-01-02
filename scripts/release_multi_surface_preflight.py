@@ -195,7 +195,7 @@ def _check_core(
     status = _run_git(repo_root, "status", "--porcelain", "--untracked-files=no")
     tracked_clean = status.returncode == 0 and not status.stdout.strip()
 
-    stable_ref = _run_git(repo_root, "rev-parse", "--verify", "origin/stable")
+    stable_ref = _run_git(repo_root, "show-ref", "--verify", "--hash", "refs/remotes/origin/stable")
     stable_sha = stable_ref.stdout.strip() if stable_ref.returncode == 0 else None
     stable_is_ancestor: bool | None = None
     if stable_sha and head_sha:
