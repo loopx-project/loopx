@@ -83,3 +83,18 @@ test('a database from before search is read through once, and a copied thread is
     assert.deepEqual(store.searchText('部署脚本').map((x) => x.threadId).sort(), ['a', 'copy']);
   } finally { store.close(); rmSync(h.root, { recursive: true, force: true }); }
 });
+
+test('a busy thread cannot crowd older conversations out of the search results', () => {
+  const h = open();
+  try {
+    h.create('original');
+    h.create('busy');
+    h.turn('original', 'plan', 'Orchid review original specification', 'OK');
+    for (let i = 0; i < 605; i++) h.turn('busy', 'daily-' + i, 'Orchid review daily update', 'OK');
+
+    const hits = h.store.searchText('orchid review');
+    assert.deepEqual(hits.map(hit => hit.threadId), ['busy', 'busy', 'busy', 'original']);
+    assert.equal(hits[3].turnId, 'plan');
+    assert.deepEqual(h.store.searchText('orchid review', 2), hits.slice(0, 2));
+  } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+});
