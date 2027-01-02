@@ -1,12 +1,13 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { metricChange } from '../a2ui/goal-surface';
+import { useIsNarrow } from '../hooks';
 import { copyText } from '../clipboard';
-import { formatNumber, t } from '../i18n';
+import { formatDateTime, formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
-import { compactGoalText, executionSummary, goalStatusInfo } from '../loopx/goal-summary';
+import { compactGoalText, executionSummary, goalDisplayTitle, goalStatusInfo } from '../loopx/goal-summary';
 import { readObjectiveRevision, type GoalObjectiveRevision } from '../loopx/governance';
 import type { LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
@@ -15,6 +16,33 @@ import { GoalLandscape, IdeaArt } from './GoalHomeArt';
 import { GoalVerification } from './GoalAcceptance';
 import { GoalSurfaceCanvas, Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowLeft, IconArrowRight, IconChevronRight, IconClose, IconCornerUpLeft, IconHand, IconList, IconSearch, IconRefresh, IconSliders, IconSparkle, IconTarget } from './icons';
+
+export function GoalMemberRecords({ goal, detail, onOpen }: {
+  goal: LoopxGoal;
+  detail: LoopxGoalDetail;
+  onOpen: (section: HomeDestination, target?: HomeTarget) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const limit = useIsNarrow() ? 1 : 3;
+  const rows = detail.memberDeliveries?.filter(row => goal.registeredAgents?.includes(row.agentId));
+  if (detail.goalId !== goal.goalId || !rows?.length || goal.acceptance?.coverage === 'unavailable') return null;
+  return <section className="goal-member-records">
+    <header>
+      <h3 className="gs-title">{t('loopx.home.memberRecords')}</h3>
+      {rows.length > limit && <button type="button" className="ghost" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>{expanded ? t('overview.showLess') : t('overview.showAll', rows.length)}</button>}
+    </header>
+    {(expanded ? rows : rows.slice(0, limit)).map(row =>
+      <button type="button" key={row.agentId} className="ghost goal-member-record"
+        onClick={() => onOpen('tasks', { task: { todoId: row.todoId, role: 'agent' } })}>
+        <strong>{row.agentId}</strong>
+        <span>{goalDisplayTitle(row.title)}</span>
+        <small>{t('loopx.home.recordRefs', row.evidenceCount)}</small>
+        <time dateTime={row.recordedAt}>{formatDateTime(row.recordedAt, { dateStyle: 'short', timeStyle: 'short' })}</time>
+        <IconChevronRight size={14} />
+      </button>)}
+  </section>;
+}
 
 const openLabel = (row?: Direction) => row?.task ? t('entity.openTask')
   : row?.destination === 'draft' || row?.destination === 'files' ? t('loopx.home.draft')
@@ -191,17 +219,19 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   }, [choice]);
   const current = chosen ?? directions[0];
   const ideas = directions.filter(row => row !== current);
-  const pages = Math.ceil(ideas.length / 3);
+  const pageSize = useIsNarrow() && goal?.acceptance?.goalId === goalId
+    && goal.acceptance.coverage !== 'unavailable' && goal.acceptance.contract?.outcomes?.length ? 1 : 3;
+  const pages = Math.ceil(ideas.length / pageSize);
   const page = batch < pages ? batch : 0;
   if (page !== batch) setBatch(page);
-  const visible = ideas.slice(page * 3, page * 3 + 3);
+  const visible = ideas.slice(page * pageSize, (page + 1) * pageSize);
   const landmark = failed ? 'unavailable' : scene ?? 'start';
   const theme: Theme = { scene: landmark, failed: tree?.gates.some(gate => gate.verdict === 'failed') || undefined };
   const pair = preview && (ideas.find(row => row.trials?.includes(preview)) ?? preview);
   const previewIndex = pair ? ideas.indexOf(pair) : -1;
   const browseIdea = (offset: number) => {
     const index = (previewIndex + ideas.length + offset) % ideas.length;
-    setBatch(Math.floor(index / 3));
+    setBatch(Math.floor(index / pageSize));
     setDialog(ideas[index].id);
   };
   const choose = (direction?: Direction) => {

@@ -3,10 +3,10 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import type { AcceptanceTreeView, Gap } from './acceptance';
+import { prioritizeOutcomes, priorityGap, summarizeGateCandidateScope, type AcceptanceTreeView, type ProjectedGate, type Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
-import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
+import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
 import type { LoopxGoal } from './status';
 import { isTaskDone, type TodoDetail } from './tasks';
 
@@ -15,9 +15,17 @@ export type HomeDestination = Extract<GoalSection, 'acceptance' | 'tasks' | 'fil
 // Presentation only. This describes the illustration, never lifecycle or worker activity.
 export type HomeScene = 'start' | 'decision' | 'work' | 'observation' | 'review' | 'unavailable';
 
+export interface RequirementTarget { outcomeId: string; requirementId: string }
+
+function gateTarget(gate: ProjectedGate): Pick<HomeTarget, 'acceptance'> {
+  return { acceptance: gate.requirementOutcomeId
+    ? { outcomeId: gate.requirementOutcomeId, requirementId: gate.id }
+    : { gateId: gate.id } };
+}
+
 export interface HomeTarget {
-  task?: Pick<TodoDetail, 'todoId' | 'role'>;
-  acceptance?: { gateId: string } | { ownerId: string } | { gap: Gap };
+  task?: { todoId: string; outcomeId?: string; role?: TodoDetail['role'] };
+  acceptance?: RequirementTarget | { gateId: string } | { ownerId: string } | { gap: Gap } | { outcomeId: string; todoId: string };
 }
 
 export interface GoalPulseTurn {
@@ -132,6 +140,7 @@ export function goalPulse(
 }
 
 export interface Direction extends HomeTarget {
+  task?: Pick<TodoDetail, 'todoId' | 'role'>;
   id: string;
   title: string;
   reason: string;
@@ -169,7 +178,7 @@ export function homeBasis(data: GoalSurfaceDataModel, expanded: boolean): A2UISu
 
 /** Reading suggestions only. Neither their order nor the reader's choice changes Core priority. */
 export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undefined, tree: AcceptanceTreeView | null,
-  observations?: GoalSurfaceDataModel) {
+  observations?: GoalSurfaceDataModel, now = Date.now()) {
   const title = [goal?.title, detail?.title].find(text => text && text !== (detail?.goalId ?? goal?.goalId) && !isPlaceholderGoalText(text));
   const objective = !isPlaceholderGoalText(goal?.objective) ? goal?.objective : null;
   const heading = title && !isRedundantGoalSummary(objective, title) ? title : objective || title;
@@ -178,7 +187,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const gate = tree?.pendingOwnerGate;
   // Changing the underlying task, decision or supporting text invalidates a preview or pick.
   const add = (key: string, title: string, reason: string, destination: Direction['destination'], source: string, evidence: string,
-    basis?: Omit<GoalSurfaceDataModel, 'goal'>, link?: HomeTarget) => {
+    basis?: Omit<GoalSurfaceDataModel, 'goal'>, link?: Pick<Direction, 'task' | 'acceptance'>) => {
     const id = JSON.stringify([key, link, gate?.gateId, gate?.reason, objective, title, reason, evidence, destination, basis]);
     const direction: Direction = { id, title, reason, source, evidence, destination, ...link, objective,
       basis: basis && { goal: { id: detail.goalId, title: detail.title }, ...basis } };
@@ -237,31 +246,63 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     add(key, label, reason, 'tasks', source, item.text, basis, { task: { todoId: item.id, role } });
   };
   if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason, undefined, { acceptance: { ownerId: gate.gateId } });
-  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, { acceptance: { gateId: failed.id } });
   if (user) addTask('user', user, 'user');
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
     t('loopx.home.userReason'), 'tasks', taskLabel, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
+  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, gateTarget(failed));
   const data = observations?.goal.id === detail.goalId ? observations : undefined;
   const tasks = data?.executionTasks;
   const progress = data?.latestProgress;
-  const delivery = executionNext(tasks);
-  if (delivery) {
+  const delivery = executionNext(tasks, now);
+  const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
+  const prioritizedOutcomes = acceptance?.coverage === 'unavailable'
+    ? []
+    : prioritizeOutcomes(acceptance?.contract?.outcomes ?? []);
+  const topUnmetOutcome = prioritizedOutcomes.find(outcome =>
+    outcome.id !== 'goal-creation' && outcome.requirements.some(req => req.status !== 'accepted'));
+  if (delivery && !delivery.secondary) {
     const { item } = delivery;
     add('dispatch:' + item.id, delivery.title, item.errorMessage || item.resultSummary || progress || item.agent,
       'draft', taskLabel, item.title);
   }
-  if (!delivery) {
-    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed' && row.group !== 'deferred');
-    if (check) {
-      const action = check.group === 'failed' ? 'fix' : check.group === 'awaitingReview' ? 'verify' : 'follow';
-      add('todo:' + check.id, t(`loopx.delivery.${action}`, check.title), taskLabel, 'tasks', taskLabel, check.title);
+  if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
+  if (gateScope?.hasBasisMismatch) {
+    const refText = passedCandidateLabel(gateScope);
+    add('candidate-mismatch', t('loopx.home.candidateMismatchTitle'), t('loopx.home.candidateMismatchReason', refText),
+      'acceptance', check, refText);
+  }
+  if (topUnmetOutcome && !gap?.reason && !failed) {
+    const unmetReq = priorityGap(topUnmetOutcome.requirements)?.requirement;
+    if (unmetReq && distinct(topUnmetOutcome.objective || unmetReq.description)) {
+      add('outcome:' + topUnmetOutcome.id, topUnmetOutcome.objective || unmetReq.description,
+        unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description, undefined,
+        unmetReq.id ? { acceptance: { outcomeId: topUnmetOutcome.id, requirementId: unmetReq.id } } : undefined);
     }
   }
-  if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
+  if (!delivery || delivery.secondary) {
+    const checkRow = data?.deliveryChecks?.find(row => {
+      if (row.source !== 'core') return false;
+      if (row.group !== 'failed') return row.group === 'running' || row.group === 'awaitingReview';
+      // Delivery groups combine blocked and failed. Only a matching Todo can establish failure.
+      const group = row.role === 'user' ? detail.userTodos : row.role === 'agent' ? detail.agentTodos : null;
+      return group?.items.some(todo => todo.id === row.id && todo.status === 'failed');
+    });
+    if (checkRow) {
+      const action = checkRow.group === 'failed' ? 'fix' : checkRow.group === 'awaitingReview' ? 'verify' : 'follow';
+      add('todo:' + checkRow.id, t(`loopx.delivery.${action}`, checkRow.title), taskLabel, 'tasks', taskLabel, checkRow.title);
+    }
+  }
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
   if (agent && !(initial(agent) && (tasks || progress || detail.agentTodos.done))) addTask('agent', agent, 'agent');
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
-    'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
+    'acceptance', check, unverified.title, { table }, gateTarget(unverified));
+  if (delivery?.secondary) {
+    const { item } = delivery;
+    add('dispatch-secondary:' + item.id, delivery.title,
+      t(delivery.stale ? 'loopx.home.staleFailureReason' : 'loopx.home.undatedFailureReason',
+        item.errorMessage || item.resultSummary || item.agent),
+      'draft', taskLabel, item.title);
+  }
 
   // Only the validated Explore document can supply observations. Surface marks never set task state.
   const finding = data?.evidence?.find(row => row.severity === 'high') ?? data?.evidence?.[0];

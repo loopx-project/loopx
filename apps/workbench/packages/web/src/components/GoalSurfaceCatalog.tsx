@@ -92,6 +92,12 @@ const joined = (parts: Array<string | null>): string | null => {
   return present.length ? present.join(' · ') : null;
 };
 
+const TECHNICAL_NOTE_PATTERN = /\b(?:sha256:[0-9a-f]{8,}|git:[0-9a-f]{7,}|evaluator:|input_revision|comparison_scope|finding_[0-9a-f]{8,}|question_[0-9a-f]{8,})\b/i;
+
+function isTechnicalMetricNote(note: string | null): boolean {
+  if (!note) return false;
+  return TECHNICAL_NOTE_PATTERN.test(note) || (note.length > 96 && /\b[0-9a-f]{16,}\b/i.test(note));
+}
 const ACTION_LABELS: Record<AllowedSurfaceActionId, MessageKey> = {
   advance_stage: 'a2ui.action.advance_stage',
   run_probe: 'a2ui.action.run_probe',
@@ -344,7 +350,12 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
       </span>}
     </p>}
     {/* What was measured before the outage is kept, and named as such. */}
-    {note && <p className="gs-note">{note}</p>}
+    {note && (isTechnicalMetricNote(note) ? (
+      <details className="gs-tech-disclosure" data-testid="metric-technical-details">
+        <summary>{t('a2ui.metric.technicalDetails')}</summary>
+        <p className="gs-note">{note}</p>
+      </details>
+    ) : <p className="gs-note">{note}</p>)}
     <div className="gs-metric-foot">
       {unavailable
         ? <span className="gs-metric-last">{t('a2ui.metric.lastReading')}{last !== null ? ` ${reading(last, unit)}` : `: ${t('a2ui.metric.noReading')}`}</span>
@@ -369,10 +380,18 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const [frame, measured] = useElementWidth<HTMLDivElement>();
   const [cursor, setCursor] = useState<number | null>(null);
   const keyboardHint = useId();
-  if (!last || samples.length < 2) return <section className="gs-card gs-chart-card">
-    <h3 className="gs-title">{title}</h3>
-    <Empty>{t('a2ui.trend.empty')}</Empty>
-  </section>;
+  if (!last || samples.length < 2) {
+    if (last && samples.length === 1) {
+      return <section className="gs-card gs-chart-card gs-chart-single" data-testid="trend-single-point">
+        {title && <h3 className="gs-title">{title}</h3>}
+        <p className="gs-meta">{t('a2ui.trend.singlePoint', reading(last.value, unit))} · {t('a2ui.trend.empty')}</p>
+      </section>;
+    }
+    return <section className="gs-card gs-chart-card">
+      <h3 className="gs-title">{title}</h3>
+      <Empty>{t('a2ui.trend.empty')}</Empty>
+    </section>;
+  }
 
   const width = Math.max(260, Math.round(measured) || 640);
   const innerWidth = width - CHART_BOX.left - CHART_BOX.right;

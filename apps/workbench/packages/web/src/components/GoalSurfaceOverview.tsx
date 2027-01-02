@@ -5,11 +5,11 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import type { AcceptanceTreeView } from '../loopx/acceptance';
+import { gateCounts, technicalAcceptanceTree, summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
-import { executionNext, executionSummary, goalDisplayTitle, progressSegments, selectGoalSummary } from '../loopx/goal-summary';
+import { executionNext, executionSummary, goalDisplayTitle, passedCandidateLabel, progressSegments, selectGoalSummary } from '../loopx/goal-summary';
 import { formatWakeLabel } from '../loopx/next-wake';
 import {
   buildSeenMarker, compareSeenMarker, goalSeenInput, readSeenMarker, seenMarkerStorage, seenMarkerStorageKey,
@@ -18,8 +18,9 @@ import {
 import { getLoopxHostId } from '../loopx/host-url';
 import { isWritableCadenceThread } from '../loopx/automation-cadence';
 import type { LoopxGoal } from '../loopx/status';
-import { draftQuestion, GoalSource } from './GoalHome';
+import { draftQuestion, GoalMemberRecords, GoalSource } from './GoalHome';
 import { GoalVerification } from './GoalAcceptance';
+import { GoalOutcomesTree } from './GoalOutcomesTree';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
 import type { GoalTurns } from './GoalInlineTurns';
 import { GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -55,14 +56,17 @@ export function pendingUserTodosOf(
 export function GoalPendingUserTodos({
   detail,
   fallbackOpenCount,
+  focusedUserTodoId,
   onOpen,
 }: {
   detail?: LoopxGoalDetail;
   fallbackOpenCount?: number;
+  focusedUserTodoId?: string;
   onOpen: GoalSurfaceReader['onOpen'];
 }) {
   const { openCount, items } = pendingUserTodosOf(detail, fallbackOpenCount);
   if (openCount <= 0) return null;
+  if (openCount === 1 && items.length === 1 && items[0].id === focusedUserTodoId) return null;
   const shown = items.slice(0, 3);
   return (
     <section className="gs-user-todos" data-testid="goal-surface-user-todos" aria-label={t('loopx.tasks.lane.needsYou')}>
@@ -312,19 +316,29 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
   const decision = tree?.pendingOwnerGate;
   const tasks = data.executionTasks;
   const activity = executionSummary(tasks, true);
-  const acceptanceGates = tree?.gates.length ? {
-    passed: tree.gates.filter(row => row.verdict === 'passed').length,
-    total: tree.gates.length,
-  } : null;
+  const technical = technicalAcceptanceTree(tree);
+  const acceptanceGates = technical?.gates.length ? gateCounts(technical) : null;
+  const gateScope = technical?.gates.length ? summarizeGateCandidateScope(technical.gates) : null;
+  const observation = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
+  const coverageNotice = observation?.coverage === 'unavailable' ? t('loopx.accept.unavailable')
+    : observation?.truncated || observation?.missingSources.length ? t('loopx.home.partialAcceptance') : null;
+  const outcomes = observation?.coverage === 'unavailable' ? [] : observation?.contract?.outcomes ?? [];
+  const outcomeSummary = outcomes.length > 0
+    ? summarizeOutcomeRequirements(outcomes)
+    : null;
+  const isOngoingGoal = Boolean(
+    outcomeSummary && (outcomeSummary.totalOutcomes >= 2 || outcomeSummary.outcomesWithGaps > 0),
+  );
   const checks = acceptanceGates
     ? t('loopx.accept.tree.gatesSummary', acceptanceGates.passed, acceptanceGates.total) : null;
-  const active = !!(activity || data.latestProgress || checks);
+  const active = !!(activity || data.latestProgress || checks || outcomeSummary);
   const attention = decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
   const stopped = goal.activationState === 'stopped' || status === 'stopped';
   const since = useSinceLooked(detail, goal.goalId, !finished && !stopped);
   const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
-  const candidates = active ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
+  const userStep = !gate && !decision && !finished && scene === 'decision' && step?.destination === 'tasks';
+  const candidates = active || userStep ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
     : [data.goal.recommendedAction, step?.title];
   const line = selectGoalSummary(title, candidates.map(s => s && goalDisplayTitle(s)));
   const next = decision ? t('loopx.home.owner') : gate ? goalDisplayTitle(gate.prompt)
@@ -335,11 +349,23 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     ? [reading.label, formatNumber(reading.current), reading.unit, reading.freshness === 'stale' && t('a2ui.metric.stale')].filter(Boolean).join(' ')
     : null;
   const caption = active ? metric : [data.goal.todoProgress, metric].filter(Boolean).join(' · ') || step?.reason;
+  const openAcceptance = !gate && !finished && step?.destination === 'acceptance';
   const open = () => {
     if (decision) onOpen('acceptance', { acceptance: { ownerId: decision.gateId } });
+    else if (openAcceptance) onOpen('acceptance', { acceptance: step.acceptance });
+    else if (userStep) onOpen('tasks', { task: step.task });
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
     else onOpen('tasks', { task: step?.task });
   };
+  const statusLine = [
+    (finished || stopped || (!active && !isOngoingGoal)) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
+    (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
+    coverageNotice,
+    observation?.coverage !== 'unavailable' && observation?.contract?.historicalOutcomes && t('loopx.outcomes.outsideLifetime'),
+    !isOngoingGoal && checks,
+    !isOngoingGoal && activity,
+    !isOngoingGoal && !checks && !activity && data.latestProgress && t('loopx.delivery.progress'),
+  ].filter(Boolean).join(' · ');
   const last = turns?.readFailed ? undefined : turns?.turns.at(-1);
   return <div className="gs-overview" data-tint={attention ? 'decision' : idle ? 'idle' : 'work'}>
     <header className="gs-hero">
@@ -348,11 +374,50 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         <IconTarget size={16} />{t('loopx.home.read')}<IconChevron size={14} open={source} />
       </button>
       <h1>{title}</h1>
-      <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
-        active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
-        checks, activity, !checks && !activity && data.latestProgress && t('loopx.delivery.progress')].filter(Boolean).join(' · ')}</p>
-      {acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
+      {statusLine && <p role="status">{statusLine}</p>}
+      {isOngoingGoal && outcomeSummary ? (
+        <div className="gs-dimensions" data-testid="goal-progress-dimensions">
+          <div className="gs-dimension" data-dimension="outcomes">
+            <span className="gs-dim-label">{t('loopx.progress.dim.outcomes')}</span>
+            <strong className="gs-dim-value">
+              {t('loopx.progress.dim.outcomesSummary', outcomeSummary.accepted, outcomeSummary.totalRequirements)}
+            </strong>
+            <span className="gs-dim-meta">
+              {[
+                outcomeSummary.failed > 0 && t('loopx.progress.dim.outcomesFailed', outcomeSummary.failed),
+                outcomeSummary.agentSelfReportedMet > 0 && t('loopx.progress.dim.outcomesSelfReview', outcomeSummary.agentSelfReportedMet),
+                outcomeSummary.historicalMet > 0 && t('loopx.outcomes.historicalMet', outcomeSummary.historicalMet),
+                outcomeSummary.unknownBasisMet > 0 && t('loopx.outcomes.unknownBasisMet', outcomeSummary.unknownBasisMet),
+                outcomeSummary.unverified > 0 && t('loopx.progress.dim.outcomesUnverified', outcomeSummary.unverified),
+              ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
+            </span>
+          </div>
+          {acceptanceGates && (
+            <div className="gs-dimension" data-dimension="technical" data-mismatch={gateScope?.hasBasisMismatch || undefined}>
+              <span className="gs-dim-label">{t('loopx.progress.dim.technical')}</span>
+              <strong className="gs-dim-value">{`${acceptanceGates.passed}/${acceptanceGates.total}`}</strong>
+              <span className="gs-dim-meta">
+                {gateScope?.passedCount
+                  ? `${passedCandidateLabel(gateScope)}${gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ` · ${t('loopx.progress.dim.historicalOnly')}`}`
+                  : checks}
+              </span>
+            </div>
+          )}
+          {tasks && tasks.total > 0 && (
+            <div className="gs-dimension" data-dimension="execution">
+              <span className="gs-dim-label">{t('loopx.progress.dim.execution')}</span>
+              <strong className="gs-dim-value">{t('loopx.delivery.ratio', tasks.completed, tasks.total)}</strong>
+              {activity && <span className="gs-dim-meta">{activity}</span>}
+            </div>
+          )}
+        </div>
+      ) : acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
         <span>{`${acceptanceGates.passed}/${acceptanceGates.total}`}</span>
+        {gateScope?.passedCount ? (
+          <span className="gs-dim-candidate">
+            {passedCandidateLabel(gateScope)}
+          </span>
+        ) : null}
         <span className="goals-micro" aria-hidden="true">{progressSegments(acceptanceGates.passed, acceptanceGates.total, 12).map((done, i) =>
           <i key={i} data-done={done || undefined} />)}</span>
       </div> : tasks && tasks.total >= 2 && <div className="gs-progress">
@@ -370,8 +435,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       </div>}
     </header>
     {sinceChanges && sinceChanges.items.length > 0 && <SinceLastViewStrip {...sinceChanges} />}
-    <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
-    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount} onOpen={onOpen} />
+    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount}
+      focusedUserTodoId={userStep ? step.task?.todoId : undefined} onOpen={onOpen} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>
@@ -386,11 +451,25 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       </div>}
       {basis && <p className="gs-proof">{proof}</p>}
       <button type="button" className="gs-continue" onClick={open}>
-        {decision ? t('loopx.home.decision') : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
+        {decision ? t('loopx.home.decision') : openAcceptance ? t('loopx.accept.title')
+          : userStep ? (step.task ? t('entity.openTask') : t('loopx.tabTasks'))
+          : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
         <IconArrowRight size={17} />
       </button>
     </section>
-    <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
+    {detail && data.goal.id === goal.goalId && <GoalMemberRecords key={goal.goalId} goal={goal} detail={detail} onOpen={onOpen} />}
+    {outcomes.length > 0 && (
+      <GoalOutcomesTree
+        outcomes={outcomes}
+        registeredAgents={goal.registeredAgents}
+        compact
+        onOpenAcceptance={() => onOpen('acceptance')}
+        onOpenRequirement={acceptance => onOpen('acceptance', { acceptance })}
+        onOpenTask={(todoId, outcomeId) => onOpen('tasks', { task: { todoId, outcomeId } })}
+      />
+    )}
+    <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
+    <GoalVerification data={data} detail={detail} tree={technical} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>

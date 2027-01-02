@@ -10,22 +10,47 @@ import { ActionError } from './actions';
 import { loopxApiPath } from './host-url';
 
 export {
-  parseMountedVerifyTree, PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView, type GateNodeView,
+  gateVerificationMismatch, parseMountedVerifyTree, summarizeGateCandidateScope, PAIRED_ABBA_VARIANCE_THRESHOLD,
+  type AcceptanceTreeView, type GateCandidateScopeSummary, type GateNodeView,
   type MetricNodeView, type MetricPointView, type MountedPackView, type MountedSuiteView,
   type MountedVerifyTreeView, type OwnerGateView, type TurnGuidanceView,
 } from '../../../daemon/src/adapters/loopx/acceptance-tree';
 
 export type AcceptanceStatus = 'unverified' | 'stale' | 'failed' | 'partial' | 'accepted' | 'held';
 export type OracleState = 'unverified' | 'recorded' | 'current' | 'stale' | 'failed' | 'unavailable';
+export type VerificationLayer = AcceptanceStatus | 'agent_self_review';
+
+export interface OutcomeWorkLink {
+  todoId: string;
+  status: string;
+}
 
 export interface OutcomeRequirement {
   id: string;
   description: string;
   status: AcceptanceStatus;
   /** The agent's own review, when it wrote one. Never an independent check. */
-  review: { conclusion: 'met' | 'unmet' | 'uncertain'; note: string } | null;
+  review: {
+    conclusion: 'met' | 'unmet' | 'uncertain';
+    note: string;
+    evidenceRefs?: string[];
+    recordedForAgentId?: string | null;
+    basisCurrent?: boolean | null;
+    independentlyVerified?: boolean | null;
+  } | null;
 }
-export interface Outcome { id: string; objective: string; requirements: OutcomeRequirement[]; openWork: number }
+export interface Outcome {
+  id: string;
+  objective: string;
+  requirements: OutcomeRequirement[];
+  openWork: number;
+  ownerAgentId?: string | null;
+  declarationOwnerAgentId?: string;
+  ownerRegistrationMissing?: boolean;
+  todoIds?: string[];
+  workItems?: OutcomeWorkLink[];
+  incompleteLinks?: boolean;
+}
 
 export interface Criterion { id: string; description: string; oracleState: OracleState | null }
 export interface CheckResult { criterionId: string; passed: boolean; exitCode: number | null }
@@ -45,6 +70,7 @@ export interface Checks {
 export interface Contract {
   lifecycleState: string | null;
   outcomes: Outcome[];
+  historicalOutcomes?: Outcome[];
   checks: Checks | null;
   acceptanceTree?: AcceptanceTreeView;
 }
@@ -163,9 +189,51 @@ const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ?
 const STATUSES: AcceptanceStatus[] = ['unverified', 'stale', 'failed', 'partial', 'accepted', 'held'];
 const status = (v: unknown): AcceptanceStatus => STATUSES.includes(v as AcceptanceStatus) ? v as AcceptanceStatus : 'unverified';
 
-function parseOutcomes(raw: unknown): Outcome[] {
-  return list(record(raw).outcomes).map(o => {
+// Declaration and work rows describe the same links. Preserve valid IDs without
+// inventing a task from a padded identifier or picking a winner by array order.
+function parseOutcomeLinks(outcome: Record<string, unknown>, current: boolean) {
+  // A recreated Goal can reuse IDs from a historical declaration.
+  if (!current) return { incompleteLinks: true, openWork: 0 };
+  let incomplete = (outcome.work !== undefined && !Array.isArray(outcome.work))
+    || (outcome.todo_ids !== undefined && !Array.isArray(outcome.todo_ids));
+  const ids = new Set<string>();
+  const states = new Map<string, string>();
+  function addId(raw: unknown) {
+    const id = text(raw);
+    if (!id || id !== id.trim()) {
+      incomplete = true;
+      return null;
+    }
+    ids.add(id);
+    return id;
+  }
+  for (const id of list(outcome.todo_ids)) addId(id);
+  for (const item of list(outcome.work)) {
+    const row = record(item);
+    const id = addId(row.todo_id);
+    if (!id) continue;
+    const state = text(row.status) ?? 'unknown';
+    const previous = states.get(id);
+    states.set(id, previous === undefined || previous === state ? state : 'unknown');
+  }
+  const workItems = Array.from(states, ([todoId, status]) => ({ todoId, status }));
+  return {
+    openWork: workItems.filter(w => w.status === 'open' || w.status === 'blocked' || w.status === 'deferred').length,
+    ...(incomplete ? { incompleteLinks: true } : {}),
+    ...(ids.size ? { todoIds: [...ids] } : {}),
+    ...(workItems.length ? { workItems } : {}),
+  };
+}
+
+function parseOutcomes(raw: unknown): Pick<Contract, 'outcomes' | 'historicalOutcomes'> {
+  const declaration = record(raw);
+  // Older observations can carry a recorded owner without a roster. Never infer
+  // registration or substitute the original declarer for the assigned owner.
+  const current = !('current_lifetime' in declaration) || declaration.current_lifetime === true;
+  const outcomes = list(declaration.outcomes).map(o => {
     const outcome = record(o);
+    const ownerAgentId = current && text(outcome.owner_agent_id);
+    const origin = current && text(outcome.declaration_owner_agent_id);
     return {
       id: String(outcome.id ?? ''),
       objective: text(outcome.objective) ?? '',
@@ -173,21 +241,142 @@ function parseOutcomes(raw: unknown): Outcome[] {
         const req = record(r), review = record(req.agent_review);
         const c = review.conclusion;
         const conclusion: 'met' | 'unmet' | 'uncertain' | null = c === 'met' || c === 'unmet' || c === 'uncertain' ? c : null;
+        const evidenceRefs = list(review.evidence_refs).map(text).filter((ref): ref is string => ref !== null);
+        const recordedForAgentId = text(review.recorded_for_agent_id);
+        const basisCurrent = typeof review.basis_current === 'boolean' ? review.basis_current : null;
+        const independentlyVerified = typeof review.independently_verified === 'boolean' ? review.independently_verified : null;
         return {
           id: String(req.id ?? ''), description: text(req.description) ?? '', status: status(req.status),
-          review: conclusion ? { conclusion, note: text(review.note) ?? '' } : null,
+          review: conclusion ? {
+            conclusion,
+            note: text(review.note) ?? '',
+            ...(evidenceRefs.length > 0 ? { evidenceRefs } : {}),
+            ...(recordedForAgentId ? { recordedForAgentId } : {}),
+            ...(basisCurrent !== null ? { basisCurrent } : {}),
+            ...(independentlyVerified !== null ? { independentlyVerified } : {}),
+          } : null,
         };
       }),
-      openWork: list(outcome.work).filter(w => record(w).status !== 'done').length,
+      ...parseOutcomeLinks(outcome, current),
+      ...(ownerAgentId ? { ownerAgentId } : {}),
+      ...(ownerAgentId && outcome.owner_registration_missing === true ? { ownerRegistrationMissing: true } : {}),
+      ...(origin && origin !== ownerAgentId ? { declarationOwnerAgentId: origin } : {}),
     };
   }).filter(o => o.id);
+  // Only the current declaration can contribute to progress, suggestions or fallback gates.
+  return current || !outcomes.length ? { outcomes } : { outcomes: [], historicalOutcomes: outcomes };
+}
+
+// Core already scopes each status to the outcome, requirement and covered work.
+// A check ID alone can match requirements in several unrelated outcomes.
+export function requirementVerificationLayer(req: OutcomeRequirement): VerificationLayer {
+  if (req.status !== 'unverified') return req.status;
+  if (req.review?.conclusion === 'met') {
+    if (req.review.basisCurrent === false) return 'stale';
+    if (req.review.basisCurrent === true) return 'agent_self_review';
+  }
+  return 'unverified';
+}
+
+export function outcomeAccepted({ requirements }: Outcome): boolean {
+  return requirements.length > 0 && requirements.every(req => req.status === 'accepted');
+}
+
+export function summarizeOutcomeRequirements(outcomes: readonly Outcome[]) {
+  const counts = {
+    totalOutcomes: outcomes.length, totalRequirements: 0, outcomesWithGaps: 0, outcomesAllAccepted: 0,
+    accepted: 0, failed: 0, held: 0, stale: 0, partial: 0, unverified: 0,
+    agentSelfReportedMet: 0, historicalMet: 0, unknownBasisMet: 0,
+  };
+  for (const outcome of outcomes) {
+    const { requirements } = outcome;
+    if (!requirements.length) continue;
+    if (outcomeAccepted(outcome)) counts.outcomesAllAccepted++;
+    else counts.outcomesWithGaps++;
+    counts.totalRequirements += requirements.length;
+    for (const { status, review } of requirements) {
+      counts[status]++;
+      if (status !== 'unverified' || review?.conclusion !== 'met') continue;
+      if (review.basisCurrent === true) counts.agentSelfReportedMet++;
+      else if (review.basisCurrent === false) counts.historicalMet++;
+      else counts.unknownBasisMet++;
+    }
+  }
+  return counts;
+}
+
+// Work availability is independent of acceptance. Only complete links can prove a negative.
+export function outcomeWorkGroup(outcome: Outcome): 'open' | 'waiting' | 'ended' | 'unknown' {
+  const work = outcome.workItems ?? [];
+  if (work.some(item => item.status === 'open')) return 'open';
+  if (!work.length || outcome.incompleteLinks
+    || outcome.todoIds?.some(id => !work.some(item => item.todoId === id))
+    || work.some(item => !['done', 'blocked', 'deferred'].includes(item.status))) return 'unknown';
+  return work.every(item => item.status === 'done') ? 'ended' : 'waiting';
+}
+
+function outcomePriorityRank(outcome: Outcome): number {
+  const rows = outcome.requirements;
+  const gap = priorityGap(rows);
+  if (!gap) return 7;
+  if (gap.rank < 3) return gap.rank;
+  return { open: 3, waiting: 4, unknown: 5, ended: 6 }[outcomeWorkGroup(outcome)];
+}
+
+function requirementRank(req: OutcomeRequirement): number {
+  if (req.status === 'failed') return 0;
+  if (req.status === 'held' || req.status === 'stale' || req.status === 'partial') return 1;
+  // Historical feedback stays readable but cannot promote an old gap above active work.
+  if (req.review?.basisCurrent === true && req.review.conclusion !== 'met') return 2;
+  return 3;
+}
+
+/** Keep the first requirement at the highest priority, including for Home navigation. */
+export function priorityGap(rows: readonly OutcomeRequirement[]) {
+  let gap: { requirement: OutcomeRequirement; rank: number } | undefined;
+  for (const requirement of rows) {
+    if (requirement.status === 'accepted') continue;
+    const rank = requirementRank(requirement);
+    if (!gap || rank < gap.rank) gap = { requirement, rank };
+    if (rank === 0) break;
+  }
+  return gap;
+}
+
+/** Order outcomes by failures, held/stale checks, unmet gaps, and active work first; verified outcomes sort last. */
+export function prioritizeOutcomes(outcomes: readonly Outcome[]): Outcome[] {
+  return outcomes
+    .map((outcome, index) => ({ outcome, index, rank: outcomePriorityRank(outcome) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(entry => entry.outcome);
+}
+
+/** Reverse lookup from a Todo ID to linked outcomes; returns empty honestly when no association exists. */
+export function outcomesForTodo(outcomes: readonly Outcome[], todoId: string): Outcome[] {
+  const query = todoId.trim().toLowerCase();
+  if (!query) return [];
+  return outcomes.filter(outcome =>
+    (outcome.todoIds ?? []).some(id => id.toLowerCase().includes(query))
+    || (outcome.workItems ?? []).some(item => item.todoId.toLowerCase().includes(query)),
+  );
+}
+
+// Only the local fallback projection needs the originating outcome. Native gates
+// retain their own identities and the Core contract is unchanged.
+export type ProjectedGate = GateNodeView & { requirementOutcomeId?: string };
+
+/** Outcome shortcuts support navigation but are not additional technical checks. */
+export function technicalAcceptanceTree(tree: AcceptanceTreeView | null): AcceptanceTreeView | null {
+  if (!tree || !tree.gates.some(gate => 'requirementOutcomeId' in gate)) return tree;
+  const gates = tree.gates.filter(gate => !('requirementOutcomeId' in gate));
+  return gates.length ? { ...tree, gates } : null;
 }
 
 /** Unified AcceptanceTree read model: prefers native `acceptance_tree` and seamlessly projects legacy checks/outcomes into compact `GateNodeView`s so UI renders a single unified model. */
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
   if (contract.acceptanceTree) return contract.acceptanceTree;
-  const gates: GateNodeView[] = [];
+  const gates: ProjectedGate[] = [];
   const seen = new Set<string>();
   if (contract.checks) {
     for (const c of criterionStates(contract.checks)) {
@@ -211,6 +400,7 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
       seen.add(req.id);
       gates.push({
         id: req.id,
+        requirementOutcomeId: out.id,
         title: req.description || req.id,
         tier: 'default_on',
         verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
@@ -242,7 +432,6 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const c = record(raw);
-  const outcomes = parseOutcomes(c.outcome_requirements);
   const acceptanceTree = parseAcceptanceTree(c.acceptance_tree);
   let checks: Checks | null = null;
   if (Array.isArray(c.criteria)) {
@@ -264,7 +453,7 @@ export function parseContract(raw: unknown): Contract | null {
   }
   return {
     lifecycleState: text(c.lifecycle_state),
-    outcomes,
+    ...parseOutcomes(c.outcome_requirements),
     checks,
     ...(acceptanceTree ? { acceptanceTree } : {}),
   };
