@@ -622,8 +622,9 @@ def _run_check(
                 # base's merge-base with HEAD, even for non-main targets.
                 env["LOOPX_CLI_OUTPUT_BASE_REF"] = cli_output_base_ref
                 env["LOOPX_CLI_OUTPUT_MAIN_REF"] = cli_output_base_ref
-            # Python smokes use bare assertions, including in nested processes.
-            for name in ("LOOPX_RUNTIME_ROOT", "LOOPX_REGISTRY", "PYTHONOPTIMIZE"):
+            # Keep assertions enabled and caller checkouts out of child imports.
+            # Each smoke selects its own source tree or installed distribution.
+            for name in ("LOOPX_RUNTIME_ROOT", "LOOPX_REGISTRY", "PYTHONOPTIMIZE", "PYTHONPATH"):
                 env.pop(name, None)
             for name in ("TMPDIR", "TEMP", "TMP"):
                 env[name] = str(root)
