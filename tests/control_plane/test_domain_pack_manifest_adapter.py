@@ -86,6 +86,36 @@ def test_qualify_domain_pack_execution_wires_live_byoc_guard_probe(
     assert receipt["verify_tree_status"] == "skipped_unmounted_public_contributor"
 
 
+@pytest.mark.parametrize(
+    ("observed", "qualified"),
+    [
+        (None, False),
+        (["L2_private_deep"], False),
+        (["L3_private_eval"], True),
+        (["L3_held_out"], True),
+        ([], False),
+        ("L3_held_out", False),
+    ],
+)
+def test_domain_pack_mount_tier_coverage(observed: object, qualified: bool) -> None:
+    manifest = _sample_manifest()
+    manifest["verify_tree_pack"]["tiers"] = ["L1_public", "L3_held_out"]
+    receipt = adapter.qualify_domain_pack_execution(
+        manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={"ready": True, "reason": "loopback_only", "telemetry_suppressed": True},
+        mounted_verify_tree_packs=[
+            {
+                "pack_id": "sample.verify_tree",
+                "status": "mounted_verified",
+                **({"tiers": observed} if observed is not None else {}),
+            }
+        ],
+    )
+    assert receipt["qualified"] is qualified
+    assert receipt["verify_tree_status"] == ("verified" if qualified else "failed")
+
+
 def test_qualify_domain_pack_execution_fails_closed_when_os_guard_not_ready(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

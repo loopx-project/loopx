@@ -4,6 +4,7 @@ import {
   type DomainPackQualificationReceipt,
   type DomainPackViolation,
   type MountedVerifyTreePackSummary,
+  coversPrivateVerifyTreeTiers,
   domainPackManifestRequiresZeroEgress,
   qualifyDomainPackExecution,
   validateDomainPackManifest,
@@ -98,8 +99,8 @@ function qualifyExternalMount(
   });
   if (
     expected.pack_id !== binding.pack_id ||
-    !expected.tiers.some((tier) => tier === binding.tier) ||
-    !expected.tiers.every((tier) => tier === "L0_core" || tier === "L1_public" || tier === binding.tier) ||
+    (binding.tier !== "L2_private_deep" && binding.tier !== "L3_private_eval") ||
+    !coversPrivateVerifyTreeTiers(expected, [binding.tier]) ||
     !binding.pinned_revision ||
     !binding.manifest_sha256
   ) {

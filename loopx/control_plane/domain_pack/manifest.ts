@@ -773,6 +773,27 @@ export function validateDomainPackManifest(
   };
 }
 
+/** Compare mount evidence without rewriting the external manifest or its digest. */
+export function coversPrivateVerifyTreeTiers(
+  binding: DomainPackVerifyTreeBinding,
+  observed: unknown,
+): boolean {
+  const required = binding.tiers.filter((tier) => PRIVATE_VERIFY_TREE_TIERS.has(tier));
+  if (required.length === 0) return false;
+  if (observed === undefined) {
+    // v0 also supports a single private tier identified by both exact pins.
+    return required.length === 1 && binding.pinned_revision !== null && binding.manifest_sha256 !== null;
+  }
+  if (!Array.isArray(observed)) return false;
+  const tiers = new Set<string>();
+  for (const raw of observed) {
+    const tier = raw === "L3_private_eval" ? "L3_held_out" : raw;
+    if (typeof tier !== "string" || !DOMAIN_PACK_VERIFY_TREE_TIERS.some((known) => known === tier)) return false;
+    tiers.add(tier);
+  }
+  return required.every((tier) => tiers.has(tier));
+}
+
 function finalizeReceipt(
   body: Omit<DomainPackQualificationReceipt, "receipt_digest">,
 ): DomainPackQualificationReceipt {
@@ -939,7 +960,7 @@ export function qualifyDomainPackExecution(
   }
 
   // Mounted VerifyTree pack qualification (with strict local_path leak rejection).
-  const mountedPacksRaw = input.mounted_verify_tree_packs ?? [];
+  const { mounted_verify_tree_packs: mountedPacksRaw = [] } = input;
   const mountedLocalPathHit = findForbiddenLocalPathKey(
     mountedPacksRaw,
     "mounted_verify_tree_packs",
@@ -952,20 +973,23 @@ export function qualifyDomainPackExecution(
       "mounted VerifyTree pack summaries must not expose machine-private local_path fields",
     );
     verifyTreeStatus = "failed";
+  } else if (!Array.isArray(mountedPacksRaw)) {
+    push("verify_tree_pack_unverified", "mounted_verify_tree_packs", "Expected an array of mount summaries.");
+    verifyTreeStatus = "failed";
   } else {
     const vtBinding = manifest.verify_tree_pack;
     const requiresPrivateTier = vtBinding.tiers.some((tier) =>
       PRIVATE_VERIFY_TREE_TIERS.has(tier),
     );
-    let matchedPack: Record<string, unknown> | null = null;
-    for (const rawPack of mountedPacksRaw) {
-      if (isPlainRecord(rawPack) && rawPack.pack_id === vtBinding.pack_id) {
-        matchedPack = rawPack;
-        break;
-      }
-    }
-
-    if (!matchedPack) {
+    const matches = mountedPacksRaw.filter((pack): pack is Record<string, unknown> =>
+      isPlainRecord(pack) && pack.pack_id === vtBinding.pack_id,
+    );
+    const [matchedPack] = matches;
+    if (matches.length > 1) {
+      push("verify_tree_pack_unverified", "mounted_verify_tree_packs",
+        "Expected one observation for the bound VerifyTree pack.");
+      verifyTreeStatus = "failed";
+    } else if (!matchedPack) {
       if (requiresPrivateTier && vtBinding.optional_for_public_contributors) {
         verifyTreeStatus = "skipped_unmounted_public_contributor";
       } else if (requiresPrivateTier) {
@@ -980,13 +1004,19 @@ export function qualifyDomainPackExecution(
         verifyTreeStatus = "verified";
       }
     } else {
-      const status = String(matchedPack.status ?? "");
-      if (!MOUNTED_PACK_STATUSES.has(status) || status !== "mounted_verified") {
+      const status = typeof matchedPack.status === "string" && MOUNTED_PACK_STATUSES.has(matchedPack.status)
+        ? matchedPack.status : "unknown";
+      if (status !== "mounted_verified") {
         push(
           "verify_tree_pack_unverified",
           "verify_tree_pack",
-          `mounted VerifyTree pack '${vtBinding.pack_id}' status is '${status || "unknown"}' (expected mounted_verified)`,
+          `mounted VerifyTree pack '${vtBinding.pack_id}' status is '${status}' (expected mounted_verified)`,
         );
+        verifyTreeStatus = "failed";
+      }
+      if (requiresPrivateTier && !coversPrivateVerifyTreeTiers(vtBinding, matchedPack.tiers)) {
+        push("verify_tree_pack_unverified", "verify_tree_pack.tiers",
+          "Report the required private VerifyTree tiers in the verified mount summary.");
         verifyTreeStatus = "failed";
       }
       if (vtBinding.manifest_sha256 !== null) {

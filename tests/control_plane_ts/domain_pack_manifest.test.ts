@@ -215,6 +215,38 @@ test("qualifyDomainPackExecution fails closed on BYOC zero-egress violations", (
   assert.ok(codes.has("missing_runtime_capability"));
 });
 
+test("a private mount must cover all declared tiers in one unambiguous observation", () => {
+  const pack_id = "sample.verify_tree";
+  const manifest = makeValidManifest({
+    verify_tree_pack: {
+      pack_id, tiers: ["L0_core", "L2_private_deep", "L3_held_out"],
+      optional_for_public_contributors: false,
+    },
+  });
+  const qualify = (...mounts: unknown[]) => qualifyDomainPackExecution({
+    manifest, mounted_verify_tree_packs: mounts,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: { ready: true, reason: "loopback_only", telemetry_suppressed: true },
+  });
+  const mount = { pack_id, status: "mounted_verified", tiers: ["L3_private_eval", "L2_private_deep"] };
+  const unrelated = { ...mount, pack_id: "other.tree", status: "missing_checkout" };
+  assert.equal(qualify(unrelated, mount).qualified, true);
+  const missing = { ...mount, status: "missing_checkout" };
+  const { tiers: _tiers, ...unscoped } = mount;
+  for (const batch of [
+    [unscoped], [mount, missing], [missing, mount], [{ ...mount, status: [mount.status] }],
+    [{ ...mount, status: "untrusted-status-detail" }], [{ ...mount, tiers: null }],
+    [{ ...mount, tiers: ["L2_private_deep"] }], [{ ...mount, tiers: ["L3_held_out"] }],
+    [{ ...mount, tiers: [...mount.tiers, 1] }],
+  ]) {
+    const receipt = qualify(...batch);
+    assert.equal(receipt.qualified, false, JSON.stringify(batch));
+    assert.equal(receipt.verify_tree_status, "failed");
+    assert.equal(receipt.violations[0]?.code, "verify_tree_pack_unverified");
+    assert.ok(!JSON.stringify(receipt).includes("untrusted-status-detail"));
+  }
+});
+
 test("qualifyDomainPackExecution rejects unset or invalid LOOPX_BYOC_ZERO_EGRESS for zero-egress packs", () => {
   const missingEnv = qualifyDomainPackExecution({
     manifest: makeValidManifest(),
