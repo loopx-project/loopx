@@ -410,6 +410,32 @@ zero-permission, runtime-only standalone extensions.
 Direct provider binaries are implementation and debugging surfaces; they are
 not the supported management API.
 
+### Domain Pack operator workspaces
+
+`runDomainPackOperator` checks registration, the verification tree and host
+qualification before acquiring a workspace. By default it runs the registered
+read-only operator in a disposable Git worktree at the requested commit.
+This shares host permissions. Run the public pipeline and interaction examples
+from a source checkout with
+`uv run --extra test python examples/control_plane/domain-pack-local-worktree-smoke.py`.
+The examples exercise local behavior. Network isolation requires the
+[isolated reference environment](../../packages/loopx-domain-pack-reference/README.md).
+
+A trusted TypeScript host may supply `workspaceProvider` on
+`DomainPackOperatorHost`. Keep it in the same qualified execution environment.
+Neither the manifest nor the operator input can choose the provider.
+
+- Implement `prepare({ repository, commit })` to return an absolute `cwd`,
+  the matching full commit ID and an async `teardown()`. The provider owns
+  checkout integrity and cleans up partial acquisitions before rejecting.
+- To offer an alternative acquisition method, implement `snapshotOrFork` with
+  the same contract. Only `host.workspace.preferSnapshotOrFork === true` opts
+  in. If the method is absent, ordinary preparation runs. A failed acquisition
+  stops execution without retrying through another method.
+- Core passes only `cwd` and `commit` to the operator, awaits it, then calls
+  teardown once, including on revision mismatch or failure. Await all child
+  processes before returning. A cleanup failure blocks a successful result.
+
 ### Goal-bound external capability providers
 
 An extension that owns a new domain capability may attach one relative JSON

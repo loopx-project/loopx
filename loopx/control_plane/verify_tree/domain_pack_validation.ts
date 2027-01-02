@@ -9,7 +9,12 @@ import {
   validateDomainPackManifest,
 } from "../domain_pack/manifest.ts";
 import { evaluateVerifyTreeDrift, observeExternalVerifyTreeBinding } from "./drift_guard.ts";
-import { type LocalVerifyTreeWorkspace, withLocalVerifyTreeWorkspace } from "./local_workspace.ts";
+import {
+  type LocalVerifyTreeWorkspace,
+  type VerifyTreeWorkspaceProvider,
+  type VerifyTreeWorkspaceRequest,
+  withLocalVerifyTreeWorkspace,
+} from "./local_workspace.ts";
 import type { DomainVerifyTreePack, DriftFinding, ExternalPackBinding } from "./types.ts";
 
 export { validateDomainPackManifest };
@@ -62,7 +67,9 @@ function checkTreeBinding(manifest: DomainPackManifest, tree: DomainVerifyTreePa
 }
 
 export interface DomainPackOperatorHost<Input, Output> {
-  readonly workspace: { readonly repository: string; readonly commit: string };
+  readonly workspace: VerifyTreeWorkspaceRequest;
+  /** Host-only, in the same qualified environment as the registered operator. */
+  readonly workspaceProvider?: VerifyTreeWorkspaceProvider;
   readonly qualification: Omit<DomainPackQualificationInput, "manifest">;
   /** Trusted host configuration for an isolated external mount. */
   readonly externalVerifyTree?: ExternalPackBinding;
@@ -200,5 +207,5 @@ export async function runDomainPackOperator<Input, Output>(
     ...(external === undefined ? {} : { observedExternalVerifyTree: external.observation }),
     commit: workspace.commit,
     output: await operator.run(request.input, workspace),
-  }));
+  }), host.workspaceProvider);
 }

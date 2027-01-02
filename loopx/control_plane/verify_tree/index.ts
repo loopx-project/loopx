@@ -97,7 +97,14 @@ export {
   type EvaluateVerifyTreeDriftOptions,
 } from "./drift_guard.ts";
 
-export { withLocalVerifyTreeWorkspace, type LocalVerifyTreeWorkspace } from "./local_workspace.ts";
+export {
+  withLocalVerifyTreeWorkspace,
+  type LocalVerifyTreeWorkspace,
+  type PreparedVerifyTreeWorkspace,
+  type VerifyTreeWorkspaceProvider,
+  type VerifyTreeWorkspaceRequest,
+  type VerifyTreeWorkspaceSource,
+} from "./local_workspace.ts";
 
 export {
   runDomainPackOperator,
