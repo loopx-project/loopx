@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -445,3 +447,35 @@ def test_openai_incomplete_stops_before_tool_call_and_preserves_history(
     assert adapter.history == []
     response = adapter.start_turn("second", lambda *_: None)
     assert response["message"] == "Complete answer"
+
+
+def test_search_text_does_not_enter_private_directories(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    private = ("node_modules", ".git", ".env.d", "packages/app/node_modules")
+    for directory in (*private, "src", "packages/app/src", ".github"):
+        (tmp_path / directory / "nested").mkdir(parents=True)
+        (tmp_path / directory / "nested" / "file.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("first\nneedle here\n", encoding="utf-8")
+
+    scanned: list[str] = []
+    real_scandir = os.scandir
+
+    def recording_scandir(path: Any = ".") -> Any:
+        scanned.append(Path(path).relative_to(tmp_path).as_posix())
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", recording_scandir)
+    result = json.loads(providers._execute_read_only_tool(tmp_path, "search_text", {"query": "needle"}))
+
+    assert result["ok"] is True
+    assert sorted((row["file"], row["line"]) for row in result["matches"]) == [
+        (".github/nested/file.txt", 1),
+        ("README.md", 2),
+        ("packages/app/src/nested/file.txt", 1),
+        ("src/nested/file.txt", 1),
+    ]
+    assert "src/nested" in scanned
+    assert not [path for path in scanned if path in private or path.startswith(tuple(f"{name}/" for name in private))]

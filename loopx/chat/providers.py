@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib import request
 import uuid
 
@@ -100,6 +100,16 @@ def _safe_project_path(root: Path, value: Any) -> Path:
     return selected
 
 
+def _public_project_files(root: Path) -> Iterator[Path]:
+    """Walk the project without entering private or dependency directories."""
+    for directory, directories, files in os.walk(root):
+        directories[:] = [
+            name for name in directories if name not in _PRIVATE_PARTS and not name.startswith(".env")
+        ]
+        for name in files:
+            yield Path(directory, name)
+
+
 def _execute_read_only_tool(root: Path, name: str, arguments: Any) -> str:
     if not isinstance(arguments, dict):
         return json.dumps({"ok": False, "error": "tool arguments must be an object"})
@@ -129,7 +139,7 @@ def _execute_read_only_tool(root: Path, name: str, arguments: Any) -> str:
             if not query or len(query) > 240:
                 raise ValueError("search query must be 1 to 240 characters")
             matches: list[dict[str, Any]] = []
-            for path in root.rglob("*"):
+            for path in _public_project_files(root):
                 if not path.is_file() or path.stat().st_size > 256_000:
                     continue
                 try:
