@@ -85,6 +85,7 @@ export const completionValidationRevisionHistory = (
         (!firstBinding && receipt.schema_version !==
           COMPLETION_VALIDATION_REVISION_RECEIPT_SCHEMA) ||
         (firstBinding && (index !== 0 || receipt.previous_declaration_sha256 !== null)) ||
+        receipt.previous_declaration_sha256 === receipt.declaration_sha256 ||
         !Number.isSafeInteger(receipt.revision) || Number(receipt.revision) < 1 ||
         receipt.revision !== index + 1 ||
         typeof receipt.revised_at !== "string" || receipt.revised_at.length === 0) {
