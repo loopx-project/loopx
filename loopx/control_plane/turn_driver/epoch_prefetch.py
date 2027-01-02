@@ -74,6 +74,8 @@ from .tiktoken_bundled_cache import (
 )
 
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
+# Mirrors `measure-adapter.ts` UTF-8 byte cap so multi-MB rollouts skip IPC when tiktoken is absent.
+_FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES = 1024 * 1024
 # Prompt-gate telemetry injects numeric byte/token counters into the rendered payload; crossing
 # decimal digit widths (e.g. 96->104 amortization tokens or 9999->10005 bytes) can require 4 passes
 # to reach exact fixed-point equality while still failing closed quickly for non-converging renderers.
@@ -134,6 +136,11 @@ def count_verifiable_tokens(
         return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
     except ModuleNotFoundError as exc:
         if not allow_fold_fallback or exc.name != "tiktoken" or encoding_name != "o200k_base":
+            return None
+        if (
+            len(text) > _FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES
+            or len(text.encode("utf-8")) > _FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES
+        ):
             return None
         from ..effect_runtime import effect_runtime_result
 

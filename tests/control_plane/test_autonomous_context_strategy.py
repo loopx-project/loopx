@@ -1576,3 +1576,88 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
         rc, next_turn = run("dsh-epoch-next", "off", 0)
         assert rc == 0 and next_turn["status"] == "committed", next_turn
         assert opens[-1]["resume"] == expected
+
+
+def test_context_strategy_meters_without_tiktoken_and_skips_oversized_ipc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Installed tiktoken-free releases must meter context strategy via gpt-tokenizer fallback."""
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        _FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES,
+        count_verifiable_tokens,
+    )
+
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+
+    runtime_root = tmp_path / "runtime"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    goal_id = "goal-no-tiktoken"
+    agent_id = "agent-bench"
+    plan = {
+        "host": {"kind": "codex-cli"},
+        "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+        "transaction": {"turn_key": "sha256:" + "9" * 64},
+        "route": {"selected_todo": {"todo_id": "todo_1"}},
+    }
+    result = {
+        "turn_key": "sha256:" + "9" * 64,
+        "result_kind": "validated_completion",
+        "summary": "Settled Todo 1 without tiktoken installed.",
+        "work_evidence": ["updated kernel"],
+        "validation_evidence": ["verified outputs"],
+        "context_strategy_proposal_json": _proposal_json(
+            operator="EpochReset",
+            boundary="todo_settled",
+            failure_facts=["ruled out dead-end schedule"],
+            open_obligations=["optimize stage 2"],
+        ),
+    }
+    receipt = evaluate_and_commit_turn_context_strategy(
+        plan=plan,
+        result=result,
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        project=workspace,
+        strategy_config={
+            "mode": "auto",
+            "enabled": True,
+            "exploratory_history_text": ("trace_step: ruled out dead-end vector packing. " * 140),
+        },
+    )
+    adoption = receipt["core_adoption"]
+    assert adoption["adopted_operator"] == "EpochReset", receipt
+    assert adoption["status"] == "staged_for_next_turn", receipt
+    assert isinstance(adoption["metrics"]["baseline_history_tokens"], int)
+    assert adoption["metrics"]["baseline_history_tokens"] > 500
+    assert isinstance(adoption["metrics"]["replacement_tokens"], int)
+    assert adoption["metrics"]["replacement_tokens"] > 0
+    assert adoption["metrics"]["amortized_net_savings_tokens"] >= 64
+    assert receipt["source_telemetry"]["ledger_tokens"] == adoption["metrics"]["baseline_history_tokens"]
+
+    # Oversized inputs (> 1 MiB) must short-circuit before invoking the Node IPC tokenizer.
+    ipc_calls: list[str] = []
+
+    def fail_on_ipc(operation: str, *_args: object, **_kwargs: object) -> object:
+        ipc_calls.append(operation)
+        raise AssertionError(f"unexpected IPC call for oversized input: {operation}")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fail_on_ipc)
+    assert count_verifiable_tokens("x" * (_FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES + 1), allow_fold_fallback=True) is None
+    assert count_verifiable_tokens("中" * (_FOLD_TOKEN_FALLBACK_MAX_UTF8_BYTES // 3 + 1), allow_fold_fallback=True) is None
+    assert ipc_calls == []
+
+
+def test_resolve_host_supported_capabilities_uses_registry_aliases_and_fails_closed() -> None:
+    from loopx.capabilities.context_strategy.turn_hooks import resolve_host_supported_capabilities
+
+    codex_caps = resolve_host_supported_capabilities("codex-cli")
+    assert "epoch_reset" in codex_caps
+    assert resolve_host_supported_capabilities("codex_cli") == codex_caps
+    assert "session_identity_binding" in resolve_host_supported_capabilities("oar")
+    assert resolve_host_supported_capabilities("generic-cli") == ("epoch_reset",)
+    assert resolve_host_supported_capabilities("Invalid Host!") == ()
