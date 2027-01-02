@@ -1872,6 +1872,32 @@ def test_qualify_release_commit_ensure_chat_bundle_flag(tmp_path: Path) -> None:
     qualify(calls=[], error="chat bundle script not found")
 
 
+@pytest.mark.parametrize("ancestor", [".local", ".loopx", "checkout", "linked"])
+def test_release_shards_keep_plain_projects_outside_private_state_and_git(
+    tmp_path: Path, ancestor: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import qualify_release_commit as runner
+
+    fallback = tmp_path / "fallback"
+    fallback.mkdir()
+    parent = tmp_path / ancestor
+    scratch = parent / "scratch"
+    scratch.mkdir(parents=True)
+    if ancestor == "checkout":
+        _git(parent, "init")
+    elif ancestor == "linked":
+        (parent / ".git").write_text("gitdir: unavailable\n", encoding="utf-8")
+
+    # A short explicit alias may resolve into a different physical namespace.
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("TMPDIR", "short")
+    assert runner._shard_temp_base_dir(os_name="posix", short_base=fallback) == str(fallback)
+    # Never move an ordinary long root into a contaminated fallback.
+    assert runner._shard_temp_base_dir(
+        os_name="posix", env={}, default_tempdir=str(fallback / ("x" * 40)), short_base=scratch,
+    ) is None
+
+
 def test_qualify_release_commit_prefers_short_posix_tmp_base_over_long_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

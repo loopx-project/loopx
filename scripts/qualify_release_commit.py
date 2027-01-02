@@ -330,20 +330,28 @@ def _shard_temp_base_dir(
     default_tempdir: str | None = None,
     short_base: Path = Path("/tmp"),
 ) -> str | None:
-    """Prefer /tmp on POSIX when the default temp root is long (e.g. macOS /var/folders)."""
+    """Prefer a short POSIX base where fixtures can model a plain public project."""
     effective_os = os.name if os_name is None else os_name
     if effective_os != "posix":
         return None
+
+    from loopx.contract import LOCAL_PRIVATE_STATE_PARTS
+    from loopx.repository_identity import has_git_marker
+
+    def conflicts_with_fixtures(base: Path) -> bool:
+        # Git ceilings do not hide physical markers from delivery checks.
+        # Public scans also retain private ancestry outside a worktree.
+        root = base.resolve()
+        return bool(LOCAL_PRIVATE_STATE_PARTS.intersection(root.parts)) or (root.is_dir() and has_git_marker(root))
+
     effective_env = os.environ if env is None else env
     explicit_tmpdir = effective_env.get("TMPDIR")
-    if explicit_tmpdir and len(explicit_tmpdir) <= _MAX_SHARD_TEMP_BASE_DIR_LEN:
-        return None
     effective_default = tempfile.gettempdir() if default_tempdir is None else default_tempdir
-    if (
-        len(effective_default) > _MAX_SHARD_TEMP_BASE_DIR_LEN
-        and short_base.is_dir()
-        and os.access(short_base, os.W_OK | os.X_OK)
-    ):
+    short_requested = explicit_tmpdir and len(explicit_tmpdir) <= _MAX_SHARD_TEMP_BASE_DIR_LEN
+    if short_requested or len(effective_default) <= _MAX_SHARD_TEMP_BASE_DIR_LEN:
+        if not conflicts_with_fixtures(Path(effective_default)):
+            return None
+    if short_base.is_dir() and os.access(short_base, os.W_OK | os.X_OK) and not conflicts_with_fixtures(short_base):
         return str(short_base)
     return None
 
