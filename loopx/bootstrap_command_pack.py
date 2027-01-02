@@ -1641,6 +1641,11 @@ def build_start_goal_guided_packet(
                 display_name=str(command_pack.get("display_name") or display_name or ""),
             )
 
+        is_pi_host = command_pack.get("agent_type") == "pi"
+        resolved_goal_text = str(command_pack.get("goal_text") or goal_text).strip()
+        pi_reenter_command = (
+            f"/loopx {resolved_goal_text}" if resolved_goal_text else "/loopx <task>"
+        )
         fresh_registration = identity_selection_gate.get("fresh_agent_registration")
         if isinstance(fresh_registration, dict):
             fresh_agent_id = str(
@@ -1652,12 +1657,16 @@ def build_start_goal_guided_packet(
             fresh_registration["rerun_start_goal_command"] = rerun_start_goal(
                 fresh_agent_id
             )
+            if is_pi_host:
+                fresh_registration["reenter_host_command"] = pi_reenter_command
         for choice in identity_selection_gate.get("choices") or []:
             if not isinstance(choice, dict) or not choice.get("agent_id"):
                 continue
             choice["rerun_start_goal_command"] = rerun_start_goal(
                 str(choice["agent_id"])
             )
+            if is_pi_host:
+                choice["reenter_host_command"] = pi_reenter_command
     goal_start_contract = command_pack.get("goal_start_contract")
     goal_start_contract = (
         goal_start_contract if isinstance(goal_start_contract, dict) else {}
@@ -1817,7 +1826,15 @@ def build_start_goal_guided_packet(
                 ),
                 "choices": identity_selection_gate.get("choices") or [],
                 "purpose": (
-                    "follow identity_selection_gate.default_action: select an existing "
+                    "follow identity_selection_gate.default_action: register a fresh "
+                    "agent (or select an explicitly requested existing lane), run "
+                    "bind_thread_command (bind-agent-thread --host-surface pi --execute) "
+                    "so this Pi session owns the lane, and ask the user to send "
+                    "/loopx <task> once more in the same Pi session so the extension "
+                    "mints pi_session_authority.token (CLI start-goal reruns never mint "
+                    "pi_session_authority.token)"
+                    if command_pack.get("agent_type") == "pi"
+                    else "follow identity_selection_gate.default_action: select an existing "
                     "lane (and persist the thread binding when a thread id is available) "
                     "unless default_action is register_fresh_agent for a genuinely new "
                     "peer or a goal with no registered lanes"

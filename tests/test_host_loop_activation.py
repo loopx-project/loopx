@@ -1295,3 +1295,81 @@ def test_codex_app_startup_saves_v2_and_loads_the_current_contract(tmp_path: Pat
     loaded = _run_activation_command(command, home=home)
     assert loaded["ok"] and not loaded.get("bootstrap")
     assert "interaction_contract" in loaded["task_body"]
+
+
+def test_pi_identity_gate_emits_bind_thread_and_honest_reentry_guidance() -> None:
+    fresh_packet = build_host_loop_activation_packet(
+        agent_type="pi",
+        goal_id="pi-first-contact",
+        registered_agents=["existing-lane"],
+        fresh_agent_default=True,
+        thread_binding={
+            "schema_version": "loopx_thread_agent_binding_v0",
+            "host_surface": "pi",
+            "thread_id": "pi-stable-thread-1",
+            "status": "missing",
+            "agent_id": None,
+            "matches": [],
+        },
+    )
+    assert fresh_packet["activation_allowed"] is False
+    gate = fresh_packet["identity_selection_gate"]
+    assert "CLI start-goal reruns never mint pi_session_authority.token" in gate[
+        "host_authority_minting_boundary"
+    ]
+    fresh = gate["fresh_agent_registration"]
+    assert (
+        "bind-agent-thread --goal-id pi-first-contact --thread-id pi-stable-thread-1 "
+        "--host-surface pi --agent-id '<new-public-safe-agent-id>' --execute"
+        in fresh["bind_thread_command"]
+    )
+    assert fresh["reenter_host_command"] == "/loopx <task>"
+    assert "bind_thread_command" in fresh["continuation"]
+    assert "CLI start-goal reruns never mint pi_session_authority.token" in fresh[
+        "continuation"
+    ]
+    assert len(gate["choices"]) == 1
+    assert (
+        "bind-agent-thread --goal-id pi-first-contact --thread-id pi-stable-thread-1 "
+        "--host-surface pi --agent-id existing-lane --execute"
+        in gate["choices"][0]["bind_thread_command"]
+    )
+    assert gate["choices"][0]["reenter_host_command"] == "/loopx <task>"
+    steps_text = "\n".join(fresh_packet["activation_steps"])
+    assert "CLI commands never mint pi_session_authority.token" in steps_text
+    assert "/loopx <task>" in steps_text
+    assert "bind-agent-thread --host-surface pi --execute" in steps_text
+
+    # Ephemeral / no-thread-id Pi invocation omits bind_thread_command honestly
+    # and instructs starting Pi with LOOPX_PI_THREAD_ID or a persistent session.
+    ephemeral_packet = build_host_loop_activation_packet(
+        agent_type="pi",
+        goal_id="pi-first-contact",
+        registered_agents=[],
+        fresh_agent_default=True,
+        thread_binding={
+            "schema_version": "loopx_thread_agent_binding_v0",
+            "host_surface": "pi",
+            "thread_id": None,
+            "status": "unavailable",
+            "agent_id": None,
+            "matches": [],
+        },
+    )
+    ephemeral_fresh = ephemeral_packet["identity_selection_gate"][
+        "fresh_agent_registration"
+    ]
+    assert "bind_thread_command" not in ephemeral_fresh
+    assert "LOOPX_PI_THREAD_ID" in ephemeral_fresh["continuation"]
+
+    # Non-Pi hosts keep their existing gate schema without Pi-only fields.
+    codex_packet = build_host_loop_activation_packet(
+        agent_type="codex-app",
+        goal_id="codex-first-contact",
+        registered_agents=["existing-lane"],
+        fresh_agent_default=True,
+    )
+    assert "host_authority_minting_boundary" not in codex_packet["identity_selection_gate"]
+    assert "bind_thread_command" not in codex_packet["identity_selection_gate"][
+        "fresh_agent_registration"
+    ]

@@ -28,9 +28,11 @@ from .control_plane.todos.contract import (
 )
 from .hosts.agent_types import SUPPORTED_AGENT_TYPES as SUPPORTED_AGENT_TYPES
 from .project_prompt import (
+    render_cli_command_prefix,
     render_heartbeat_prompt_command,
     render_heartbeat_prompt_json_command,
     render_register_agent_command,
+    shell_arg_for_host,
 )
 
 SCHEMA_VERSION = "loopx_host_loop_activation_v1"
@@ -886,6 +888,24 @@ def _claude_code_activation(commands: dict[str, str], cli_bin: str) -> dict[str,
     }
 
 
+def _render_pi_bind_thread_command(
+    *,
+    cli_bin: str,
+    runtime_root: str | None,
+    goal_id: str,
+    thread_id: str | None,
+    agent_id: str,
+) -> str | None:
+    if not thread_id or not agent_id:
+        return None
+    prefix = render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)
+    return (
+        f"{prefix} bind-agent-thread --goal-id {shell_arg_for_host(goal_id)} "
+        f"--thread-id {shell_arg_for_host(thread_id)} --host-surface pi "
+        f"--agent-id {shell_arg_for_host(agent_id)} --execute"
+    )
+
+
 def _pi_activation(commands: dict[str, str], cli_bin: str) -> dict[str, Any]:
     return {
         "host_surface": "pi_visible_goal_mode",
@@ -1279,6 +1299,13 @@ def build_host_loop_activation_packet(
             surface["host_surface"] = "custom_agent_loop_driver"
     identity_selection_gate = None
     if not activation_allowed:
+        binding_thread_id = (
+            str(thread_binding.get("thread_id") or "").strip() or None
+            if isinstance(thread_binding, dict)
+            else None
+        )
+        effective_identity_runtime_root = identity_runtime_root or runtime_root
+        is_pi_surface = canonical == "pi"
         choices = []
         for candidate in identity["registered_agents"]:
             candidate_commands = _heartbeat_commands(
@@ -1313,6 +1340,17 @@ def build_host_loop_activation_packet(
                     "requires_explicit_takeover_intent": True,
                 }
             )
+            if is_pi_surface:
+                bind_choice_command = _render_pi_bind_thread_command(
+                    cli_bin=cli_bin,
+                    runtime_root=effective_identity_runtime_root,
+                    goal_id=goal_id,
+                    thread_id=binding_thread_id,
+                    agent_id=candidate,
+                )
+                if bind_choice_command:
+                    choice["bind_thread_command"] = bind_choice_command
+                choice["reenter_host_command"] = "/loopx <task>"
             choices.append(choice)
         requested_agent_id = identity.get("requested_agent_id")
         fresh_agent_id = str(requested_agent_id or "<new-public-safe-agent-id>")
@@ -1320,8 +1358,46 @@ def build_host_loop_activation_packet(
             goal_id,
             agent_id=fresh_agent_id,
             cli_bin=cli_bin,
-            runtime_root=identity_runtime_root or runtime_root,
+            runtime_root=effective_identity_runtime_root,
         )
+        pi_fresh_bind_command = (
+            _render_pi_bind_thread_command(
+                cli_bin=cli_bin,
+                runtime_root=effective_identity_runtime_root,
+                goal_id=goal_id,
+                thread_id=binding_thread_id,
+                agent_id=fresh_agent_id,
+            )
+            if is_pi_surface
+            else None
+        )
+        if is_pi_surface:
+            fresh_continuation = (
+                "treat preview as advisory; continue only when the execute result "
+                "reports ok=true, changed=true, written=true, global_sync.ok=true, "
+                "and registration_readback.verified=true, then run bind_thread_command "
+                "(using the registered agent id) so this Pi session owns the lane, and "
+                "ask the user to send /loopx <task> once more in the same Pi session "
+                "so the extension mints pi_session_authority.token (CLI start-goal "
+                "reruns never mint pi_session_authority.token)"
+                if pi_fresh_bind_command
+                else "treat preview as advisory; continue only when the execute result "
+                "reports ok=true, changed=true, written=true, global_sync.ok=true, "
+                "and registration_readback.verified=true. Because this invocation has "
+                "no persistent Pi thread id, start Pi with LOOPX_PI_THREAD_ID or a "
+                "persistent session file, bind it via bind-agent-thread --host-surface "
+                "pi --execute, and have the user send /loopx <task> in Pi so the "
+                "extension mints pi_session_authority.token (CLI start-goal reruns "
+                "never mint pi_session_authority.token)"
+            )
+        else:
+            fresh_continuation = (
+                "treat preview as advisory; continue only when the execute result "
+                "reports ok=true, changed=true, written=true, global_sync.ok=true, "
+                "and registration_readback.verified=true, then rerun onboarding with "
+                "the newly registered --agent-id before todo writeback or host-loop "
+                "activation"
+            )
         fresh_registration = (
             {
                 "mode": "register_fresh_agent",
@@ -1329,6 +1405,16 @@ def build_host_loop_activation_packet(
                 "agent_id": fresh_agent_id,
                 "preview_command": register_command,
                 "execute_command": f"{register_command} --execute",
+                **(
+                    {"bind_thread_command": pi_fresh_bind_command}
+                    if pi_fresh_bind_command
+                    else {}
+                ),
+                **(
+                    {"reenter_host_command": "/loopx <task>"}
+                    if is_pi_surface
+                    else {}
+                ),
                 "continuation_contract": {
                     "schema_version": "loopx_fresh_agent_registration_continuation_v0",
                     "requires_execute_result": True,
@@ -1340,13 +1426,7 @@ def build_host_loop_activation_packet(
                         "registration_readback": {"verified": True},
                     },
                 },
-                "continuation": (
-                    "treat preview as advisory; continue only when the execute result "
-                    "reports ok=true, changed=true, written=true, global_sync.ok=true, "
-                    "and registration_readback.verified=true, then rerun onboarding with "
-                    "the newly registered --agent-id before todo writeback or host-loop "
-                    "activation"
-                ),
+                "continuation": fresh_continuation,
             }
             if fresh_agent_default
             else None
@@ -1359,6 +1439,18 @@ def build_host_loop_activation_packet(
             ),
             "fresh_agent_registration": fresh_registration,
             "external_write_required": bool(fresh_registration),
+            **(
+                {
+                    "host_authority_minting_boundary": (
+                        "CLI start-goal reruns never mint pi_session_authority.token; "
+                        "after bind-agent-thread --host-surface pi --execute succeeds, "
+                        "the user must send /loopx <task> once more in the same Pi "
+                        "session so the Pi extension mints pi_session_authority."
+                    )
+                }
+                if is_pi_surface
+                else {}
+            ),
         }
         surface["activation_method"] = (
             "register_fresh_agent_or_explicit_takeover_before_host_loop_activation"
@@ -1366,26 +1458,49 @@ def build_host_loop_activation_packet(
             else "select_agent_identity_before_host_loop_activation"
         )
         surface["activation_input_command"] = None
-        if fresh_registration:
-            gate_steps = [
-                "Register a fresh public-safe agent id from identity_selection_gate by default.",
-                "Only select an existing lane when the user explicitly requests takeover of that exact agent.",
-                "Rerun onboarding with the selected --agent-id.",
-            ]
-            gate_criterion = (
-                "A fresh registered agent identity is selected, or exact takeover intent is recorded."
-            )
+        if is_pi_surface:
+            if fresh_registration:
+                gate_steps = [
+                    "Register a fresh public-safe agent id from identity_selection_gate by default; only select an existing lane when the user explicitly requests takeover of that exact agent.",
+                    "Bind this Pi session thread with bind_thread_command (loopx bind-agent-thread --host-surface pi --execute) so later /loopx calls resolve this lane; if no thread id is present, restart Pi with LOOPX_PI_THREAD_ID or a persistent session file first.",
+                    "Do not call loopx_goal_activate from a CLI start-goal rerun: CLI commands never mint pi_session_authority.token. Ask the user to send /loopx <task> once more in the same Pi session so the extension mints pi_session_authority.",
+                    "After that follow-up /loopx <task> packet includes pi_session_authority.token, write or verify initial todos, run the heartbeat-prompt JSON command, and call loopx_goal_activate with that host-issued activationToken.",
+                ]
+                gate_criterion = (
+                    "A fresh registered agent identity (or explicitly requested takeover lane) is bound to this Pi thread, and the user re-enters via /loopx <task> to mint pi_session_authority."
+                )
+            else:
+                gate_steps = [
+                    "Select one registered agent lane from identity_selection_gate; do not register a fresh agent.",
+                    "Bind this Pi session thread to that lane with its bind_thread_command (loopx bind-agent-thread --host-surface pi --execute); if no thread id is present, restart Pi with LOOPX_PI_THREAD_ID or a persistent session file first.",
+                    "Do not call loopx_goal_activate from a CLI start-goal rerun: CLI commands never mint pi_session_authority.token. Ask the user to send /loopx <task> once more in the same Pi session so the extension mints pi_session_authority.",
+                    "After that follow-up /loopx <task> packet includes pi_session_authority.token, write or verify initial todos, run the heartbeat-prompt JSON command, and call loopx_goal_activate with that host-issued activationToken.",
+                ]
+                gate_criterion = (
+                    "One registered agent identity is explicitly selected, bound to this Pi thread, and re-entered via /loopx <task> to mint pi_session_authority."
+                )
+            surface["activation_steps"] = gate_steps
         else:
-            gate_steps = [
-                "Select one registered agent lane from identity_selection_gate; do not register a fresh agent.",
-                "When a thread id is available, persist the thread-to-agent binding so later /loopx calls reuse this lane.",
-                "Run that choice's host-specific activation_input_command.",
+            if fresh_registration:
+                gate_steps = [
+                    "Register a fresh public-safe agent id from identity_selection_gate by default.",
+                    "Only select an existing lane when the user explicitly requests takeover of that exact agent.",
+                    "Rerun onboarding with the selected --agent-id.",
+                ]
+                gate_criterion = (
+                    "A fresh registered agent identity is selected, or exact takeover intent is recorded."
+                )
+            else:
+                gate_steps = [
+                    "Select one registered agent lane from identity_selection_gate; do not register a fresh agent.",
+                    "When a thread id is available, persist the thread-to-agent binding so later /loopx calls reuse this lane.",
+                    "Run that choice's host-specific activation_input_command.",
+                ]
+                gate_criterion = "One registered agent identity is explicitly selected."
+            surface["activation_steps"] = [
+                *gate_steps,
+                *surface["activation_steps"][1:],
             ]
-            gate_criterion = "One registered agent identity is explicitly selected."
-        surface["activation_steps"] = [
-            *gate_steps,
-            *surface["activation_steps"][1:],
-        ]
         surface["success_criteria"] = [
             gate_criterion,
             *surface["success_criteria"],

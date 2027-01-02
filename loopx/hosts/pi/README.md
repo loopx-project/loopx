@@ -10,12 +10,21 @@ into a LoopX-governed visible goal loop.
   and shows the packet as a widget plus a transcript entry. With a goal text
   argument, runs `loopx start-goal --guided --project . --goal-text "<text>"
   --host-surface pi` and delivers the returned packet directly to the agent as
-  a follow-up user message (`sendUserMessage` with `triggerTurn`), so the
-  guided transaction starts without a popup box or a manual Enter step.
-  Persistent sessions forward a stable, path-digested thread id. An existing
-  binding can resume its registered lane; an unbound session retains the native
-  identity-selection packet. A sole candidate is never automatic takeover
-  authorization. Sessions without a file retain explicit identity selection.
+  a follow-up user message (`sendUserMessage` with `triggerTurn`). For a
+  session whose Pi thread is already bound, `start-goal` resolves
+  `thread_binding_selected`, the extension mints `pi_session_authority`, and
+  the guided transaction starts without a popup box or a manual Enter step.
+  Persistent sessions forward a stable, path-digested thread id (or
+  `LOOPX_PI_THREAD_ID`). An existing binding resumes its registered lane; an
+  unbound session retains the native `identity_selection_gate` packet without
+  `pi_session_authority`. A sole candidate is never automatic takeover
+  authorization. On first contact in an unbound session, complete
+  `register-agent --execute` (or explicit lane selection) and the packet's
+  `bind_thread_command` (`loopx bind-agent-thread --host-surface pi --execute`),
+  then send `/loopx <goal text>` once more in the same Pi session so the
+  extension mints `pi_session_authority.token` and `loopx_goal_activate` can
+  arm the loop (CLI `start-goal` reruns never mint `pi_session_authority.token`).
+  Sessions without a file (`pi --no-session`) retain explicit identity selection.
   Inspection (`/loopx`, `/loopx status`, `/loopx history`, `/loopx list`) never
   creates or changes session authority. Only explicit guided startup issues the
   activation token and locks its Goal, Agent, registry and capabilities, so
@@ -186,6 +195,31 @@ The tool exposes public-safe typed receipts and conflicts only. It does not
 grant authority outside the active LoopX goal binding, bypass registration,
 change quota/scheduler/todo defaults, or copy Pi transcripts, credentials, or
 session paths into LoopX state.
+
+## First-time setup (unbound Pi session)
+
+`pi_session_authority.token` is minted only by the Pi extension's `/loopx <goal>`
+handler when `start-goal` reports `activation_allowed: true`. Running
+`loopx start-goal --agent-id <agent> --host-surface pi` from the CLI never
+mints `pi_session_authority.token`.
+
+For a project Pi has not bound yet:
+
+1. Start Pi with a stable project-scoped thread id (see below) so the binding
+   survives restarts:
+   ```bash
+   export LOOPX_PI_THREAD_ID="my-project-loopx"
+   pi
+   ```
+2. Run `/loopx <goal text>` once in Pi. Follow the delivered
+   `identity_selection_gate` packet to connect the project if needed, register
+   a fresh agent (`register-agent --execute`) or select an explicitly requested
+   existing lane, and run its `bind_thread_command`
+   (`loopx bind-agent-thread --goal-id <goal> --thread-id <thread-id> --host-surface pi --agent-id <agent> --execute`).
+3. Send `/loopx <goal text>` a second time in the same Pi session. The
+   extension now resolves `thread_binding_selected`, attaches
+   `pi_session_authority`, and `loopx_goal_activate` arms automatic
+   continuation.
 
 ## Stable identity across launches
 
