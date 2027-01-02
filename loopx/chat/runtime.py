@@ -1170,6 +1170,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     # answer. Missing facts still cannot authorize recovery.
                     logging.getLogger(__name__).warning("Native completion capture unavailable: %s", type(exc).__name__)
                 return
+            if (kind == "turn.started" and payload.get("upstream_turn_id")
+                    and loopx_execution and native_request.get("squad") and isinstance(adapter, CodexAppServerAdapter)):
+                # A later session model change cannot describe an earlier squad run.
+                payload = {
+                    **payload,
+                    "lead_model_id": adapter.current_model_id,
+                    "lead_reasoning_effort": adapter.model_settings.get("agent_reasoning_effort"),
+                }
             event_buffer.emit(kind, payload)
             if kind == "turn.started" and payload.get("upstream_turn_id"):
                 event_buffer.steering_wakeup.set()

@@ -125,6 +125,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/trajectory_tool_context.ts",
   "control_plane/capabilities/turn_memory.ts",
   "control_plane/chat/chat_session_store.ts",
+  "control_plane/collaboration/artifact_flow.ts",
   "control_plane/collaboration/chat_action_normalization.ts",
   "control_plane/collaboration/chat_mode.ts",
   "control_plane/collaboration/checked_output.ts",
