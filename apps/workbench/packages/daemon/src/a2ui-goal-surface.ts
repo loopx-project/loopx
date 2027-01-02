@@ -157,9 +157,11 @@ export interface GoalPr {
   number?: number;
   url?: string;
   branch: string;
+  worktree?: string;
+  agent?: string;
   stats: string;
   testReport: string;
-  testStatus?: 'passed' | 'failed' | 'untested';
+  testStatus?: 'running' | 'passed' | 'failed' | 'untested';
   lines: GoalPrLine[];
 }
 
@@ -337,7 +339,9 @@ function validRichLiteral(type: string, value: unknown): boolean {
       return value === null || (stringFields(value, ['branch', 'stats', 'testReport'])
         && (value.number === undefined || value.number === null || (typeof value.number === 'number' && Number.isFinite(value.number)))
         && optionalString(value, 'url')
-        && (value.testStatus === undefined || value.testStatus === null || ['passed', 'failed', 'untested'].includes(value.testStatus as string))
+        && optionalString(value, 'worktree')
+        && optionalString(value, 'agent')
+        && (value.testStatus === undefined || value.testStatus === null || ['running', 'passed', 'failed', 'untested'].includes(value.testStatus as string))
         && arrayOf(value.lines, line => stringFields(line, ['t', 's']) && ['hunk', 'add', 'del', 'ctx'].includes(line.t as string)));
     case 'Checklist':
       return arrayOf(value, item => stringFields(item, ['id', 'text', 'owner']) && typeof item.done === 'boolean');
@@ -766,6 +770,7 @@ export function synthesizeGoalSurface(
     value: bind(metricValuePointer),
     unit: bind('/metric/unit'),
     target: bind('/metric/target'),
+    direction: bind('/metric/direction'),
     delta: bind(metricDeltaPointer),
     note: bind('/metric/reason'),
     freshness: bind(stage === 'watch' && showAfter ? '/metric/watch/freshness' : '/metric/freshness'),
@@ -778,6 +783,7 @@ export function synthesizeGoalSurface(
       value: bind('/secondaryMetric/current'),
       unit: bind('/secondaryMetric/unit'),
       target: bind('/secondaryMetric/target'),
+      direction: bind('/secondaryMetric/direction'),
       delta: bind('/secondaryMetric/delta'),
       note: bind('/secondaryMetric/reason'),
       freshness: bind('/secondaryMetric/freshness'),
@@ -901,6 +907,8 @@ export function synthesizeGoalSurface(
     target: bind('/metric/target'),
     unit: bind('/metric/unit'),
     direction: bind('/metric/direction'),
+    freshness: bind(showAfter ? '/metric/watch/freshness' : '/metric/freshness'),
+    note: bind('/metric/reason'),
   }));
   rootChildren.push('trend');
   add(component('mem', 'MemoryList', { title: 'RewardMemory', items: bind('/memory') }));

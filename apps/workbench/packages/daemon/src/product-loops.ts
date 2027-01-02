@@ -25,7 +25,7 @@ import {
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
 import type { LoopxBindings } from './adapters/loopx/binding.js';
-import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { deliveryChecks, goalQuota, GoalProgressReader, sanitizeWorktreeSlug, type GoalActivity } from './adapters/loopx/goal-progress.js';
 import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -2345,13 +2345,17 @@ function coercePr(raw: unknown): GoalPr | undefined {
     const t = line.t === 'add' || line.t === 'del' || line.t === 'hunk' ? line.t : 'ctx';
     return { t, s: boundedString(line.s, 4000) ?? '' } satisfies GoalPrLine;
   }).slice(0, 400) : [];
+  const worktree = sanitizeWorktreeSlug(raw.worktree) ?? undefined;
+  const agent = boundedString(raw.agent, 64);
   return {
     ...(finiteNumber(raw.number) !== null ? { number: finiteNumber(raw.number)! } : {}),
     ...(validateHttpUrl(raw.url) ? { url: validateHttpUrl(raw.url) } : {}),
     branch,
+    ...(worktree ? { worktree } : {}),
+    ...(agent ? { agent } : {}),
     stats: boundedString(raw.stats, 500) ?? '',
     testReport: boundedString(raw.testReport, 12_000) ?? '',
-    ...(raw.testStatus === 'passed' || raw.testStatus === 'failed' || raw.testStatus === 'untested' ? { testStatus: raw.testStatus } : {}),
+    ...(raw.testStatus === 'running' || raw.testStatus === 'passed' || raw.testStatus === 'failed' || raw.testStatus === 'untested' ? { testStatus: raw.testStatus } : {}),
     lines,
   };
 }
@@ -2361,13 +2365,23 @@ function prFromLoopOrDetail(cycle: LoopCycle | null, detail: ReturnType<typeof n
   if (build) {
     const additions = build.files.reduce((sum, file) => sum + file.additions, 0);
     const deletions = build.files.reduce((sum, file) => sum + file.deletions, 0);
+    // Only report running while the cycle is actively in building; never fake running after exit.
+    const testStatus = build.testStatus === 'running'
+      ? (cycle?.stage === 'building' ? 'running' : 'untested')
+      : build.testStatus;
+    const worktree = build.sandboxKey && !build.sandboxKey.startsWith('linked-')
+      ? (sanitizeWorktreeSlug(build.sandboxKey) ?? undefined)
+      : undefined;
+    const agent = boundedString(build.agent, 64);
     return {
       ...(build.prNumber != null ? { number: build.prNumber } : {}),
       ...(build.prUrl ? { url: build.prUrl } : {}),
       branch: build.branch,
+      ...(worktree ? { worktree } : {}),
+      ...(agent ? { agent } : {}),
       stats: `${build.files.length} files · +${additions} / -${deletions}${build.prStatus === 'local_branch' ? ' · local branch' : ''}`,
-      testReport: build.testReport ?? (build.testStatus === 'untested' ? 'No test report available' : build.testStatus),
-      testStatus: build.testStatus === 'running' ? 'untested' : build.testStatus,
+      testReport: build.testReport ?? (testStatus === 'untested' ? 'No test report available' : testStatus),
+      testStatus,
       lines: parseDiffLines(build.patch ?? ''),
     };
   }

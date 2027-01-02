@@ -143,7 +143,8 @@
 }
 .goal-home-reading strong { font-size: 18px; color: var(--goal-ink); }
 .goal-home-reading .gs-spark { width: 54px; height: 20px; }
-.goal-home-reading .gs-spark path { stroke: var(--goal-ink); vector-effect: non-scaling-stroke; }
+.goal-home-reading .gs-spark path { vector-effect: non-scaling-stroke; }
+.goal-home-reading .gs-spark[data-tone='neutral'] path { stroke: var(--goal-ink); }
 .goal-home-reading[data-state='stale'] span:last-child { color: var(--goal-warning); }
 .goal-home .goal-home-done {
   margin-top: 6px; max-width: 100%; font-size: 14px; text-align: start;

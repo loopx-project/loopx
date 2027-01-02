@@ -1341,3 +1341,39 @@ test('typed tool bridge exposes exactly seven tools, gates writes, and scopes Go
   assert.equal((call as any).result.isError, false);
   assert.ok((call as any).result.structuredContent);
 });
+
+test('prFromLoopOrDetail preserves running testStatus only during active building stage', async () => {
+  const h = harness();
+  const loop = await createLoop(h);
+  const observed = await h.service.runProbe(loop.id);
+  const cycleId = observed.activeCycle!.id;
+  // Seed stitch-loops.json with an active building cycle vs a stale pr_open cycle carrying testStatus=running
+  const file = join(h.dataDir, 'stitch-loops.json');
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  raw.loops[0].cycle.stage = 'building';
+  raw.loops[0].cycle.build = {
+    sandboxKey: '/srv/private/wt-active-1',
+    branch: 'codex/live-build',
+    agent: 'codex',
+    startedAt: new Date().toISOString(),
+    files: [{ path: 'fix.ts', status: 'M', additions: 3, deletions: 1 }],
+    testStatus: 'running',
+    testReport: 'Running vitest',
+    screenshots: [],
+  };
+  writeFileSync(file, JSON.stringify(raw));
+  const activeSvc = new ProductLoopsService({ dataDir: h.dataDir });
+  services.push(activeSvc);
+  const activeModel = activeSvc.buildGoalSurfaceDataModel(loop.goalId!, 'review');
+  assert.equal(activeModel.pr?.testStatus, 'running');
+  assert.equal(activeModel.pr?.worktree, 'wt-active-1');
+  assert.equal(activeModel.pr?.agent, 'codex');
+
+  // Once cycle leaves building stage, running fails closed to untested
+  raw.loops[0].cycle.stage = 'pr_open';
+  writeFileSync(file, JSON.stringify(raw));
+  const exitedSvc = new ProductLoopsService({ dataDir: h.dataDir });
+  services.push(exitedSvc);
+  const exitedModel = exitedSvc.buildGoalSurfaceDataModel(loop.goalId!, 'review');
+  assert.equal(exitedModel.pr?.testStatus, 'untested', `cycle ${cycleId} outside building must not fake running`);
+});

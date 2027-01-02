@@ -119,7 +119,7 @@ function ItemBody({ item, statusText, onOpenFile }: {
   const { task, todo } = item;
   return <div className="gs-check-body gd-item-body">
     {task && <>
-      <span className="gs-owner">{[task.agent, task.model].filter(Boolean).join(' · ')}</span>
+      <span className="gs-owner">{[task.agent, task.model, task.worktree, task.branch].filter(Boolean).join(' · ')}</span>
       {task.errorMessage && <p>{task.errorMessage}</p>}
       {task.resultSummary && <p>{task.resultSummary}</p>}
     </>}
