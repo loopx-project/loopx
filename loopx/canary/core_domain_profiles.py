@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from .qualification_profiles import CONTROL_PLANE_QUALIFICATION_PROFILES
-from .release_profiles import RELEASE_PROMOTION_PROFILE
+from .release_profiles import RELEASE_PROMOTION_PROFILE, RELEASE_VERSION_PROFILE
 
 
 CORE_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
@@ -33,6 +33,7 @@ CORE_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
             },
         ],
     },
+    RELEASE_VERSION_PROFILE,
     RELEASE_PROMOTION_PROFILE,
     {
         "id": "install-update",
