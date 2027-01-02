@@ -79,6 +79,25 @@ test('the scan lists this machine\'s sessions from every existing directory, new
   assert.ok(page.sessions.every((s) => s.agent === 'claude'));
 });
 
+test('a small-page ACP index can offer a live session after fifty pages of removed directories', async () => {
+  const removed = Array.from({ length: 100 }, (_, i) => ({
+    sessionId: `removed-${i}`, cwd: join(workdir, 'deleted'), title: 'Old project',
+  }));
+  writeFileSync(sessionsFile, JSON.stringify([
+    ...removed, { sessionId: 'hist-live', cwd: workdir, title: 'Continue here' },
+  ]));
+  await scanner.scan();
+  assert.deepEqual(scanner.page(10, null).sessions.map(s => s.sessionId), ['hist-live']);
+});
+
+test('a cycling ACP index fails instead of publishing a partial session list', async () => {
+  givenSessions();
+  const adapter = new ClaudeAcpAdapter([process.execPath, join(here, 'fixtures', 'fake-acp.mjs')], {
+    FAKE_ACP_REPEAT_CURSOR: '1',
+  });
+  await assert.rejects(adapter.listSessions(), /repeated session cursor/);
+});
+
 test('pages continue at the cursor, and one timestamp shared by two rows splits them', async () => {
   givenSessions();
   await scanner.scan();
