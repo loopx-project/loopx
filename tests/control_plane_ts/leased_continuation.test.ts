@@ -9,7 +9,7 @@ import {promisify} from "node:util";
 import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
 import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
-import type {AuthorityStore} from "../../loopx/control_plane/coordination/authority_store.ts";
+import type {AuthorityStore, AuthorityStoreCommit} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {configureGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {executeTodoContinuation} from "../../loopx/control_plane/coordination/todo_continuation.ts";
 import {executeCanonicalTaskLeaseLifecycle} from "../../loopx/control_plane/coordination/task_lease_lifecycle.ts";
@@ -37,6 +37,11 @@ async function fixture(t: test.TestContext, provider: "file" | "sqlite") {
   if (provider === "sqlite") await selectLocalSqliteAuthority(root, "goal-a", true);
   const store: AuthorityStore = await openLocalAuthorityStore(root, "goal-a");
   const scale = productionScaleCoordinationFixture("goal-a", "native");
+  // These commands use the live clock. The shared snapshot has fixed historical deadlines.
+  const expires = new Date(Date.now() + 3_600_000).toISOString();
+  for (const lease of scale.projection.leases as JsonObject[]) {
+    if (lease.status === "active") lease.expires_at = expires;
+  }
   assert.equal((await store.commitAuthority({operation_id: "seed", expected_provider_revision: null,
     next_projection: scale.projection, events: [], receipts: []})).status, "applied");
   const base = {goal_id: "goal-a", todo_id: scale.completion_todo_id, agent_id: "agent-a",
@@ -90,6 +95,100 @@ async function idleHandoff(t: test.TestContext, provider: "file" | "sqlite", not
 }
 
 for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: revision-bound adoption requires an active hard-lease sender receipt for idle transfer`, async t => {
+    const f = await idleHandoff(t, provider);
+    const request = await f.release();
+    const commits: AuthorityStoreCommit[] = [];
+    const commit = f.store.commitAuthority.bind(f.store);
+    f.store.commitAuthority = async command => {
+      commits.push(structuredClone(command));
+      const result = await commit(command);
+      // Interrupt between the sender claim and receiver transfer.
+      if (commits.length === 1) await rm(f.artifact);
+      return result;
+    };
+    assert.equal((await executeTodoContinuation(f.store, request)).sender_prepared, true);
+    assert.equal(commits.length, 1);
+    const sender = commits[0]!;
+    assert.equal(sender.expected_provider_revision, request.expected_provider_revision);
+    const reader = await openLocalAuthorityStore(f.root, request.goal_id);
+    const prepared = await loaded(reader);
+    const original = await reader.readReceipt(sender.operation_id);
+    if (original.status !== "found") assert.fail("missing sender receipt");
+    assert.equal(original.provider_revision, prepared.provider_revision);
+    assert.deepEqual(sender.next_projection, prepared.head);
+    assert.equal((original.receipts[0]!.result as JsonObject).handoff_mode, "hard_lease");
+    const source = indexCoordinationProjection(prepared.head, request.goal_id).leases.get(request.todo_id)!;
+    assert.equal(source.owner, request.agent_id);
+    assert.equal(source.status, "active");
+    assert.deepEqual((original.receipts[0]!.result as JsonObject).lease, source);
+    await writeFile(f.artifact, "Ready");
+
+    const read = f.store.readReceipt.bind(f.store);
+    const checks: string[] = [];
+    async function attempt(hard: boolean, active: boolean, replay: boolean) {
+      f.store.readReceipt = async id => {
+        const receipt = structuredClone(await read(id));
+        if (id === sender.operation_id && receipt.status === "found") {
+          const claim = receipt.receipts[0]!.result as JsonObject;
+          if (!hard) claim.handoff_mode = "soft_claim";
+          if (!active) (claim.lease as JsonObject).status = "released";
+        }
+        return receipt;
+      };
+      const before = await loaded(reader);
+      const count = commits.length;
+      const result = await executeTodoContinuation(f.store, request);
+      const after = await loaded(reader);
+      const index = indexCoordinationProjection(after.head, request.goal_id);
+      const lease = index.leases.get(request.todo_id)!;
+      const moved = lease.owner === request.target_agent_id;
+      const wrote = before.provider_revision !== after.provider_revision;
+      assert.equal(commits.length - count, Number(wrote));
+      assert.equal(moved, replay || wrote);
+      assert.equal(index.todos.get(request.todo_id)?.claimed_by, lease.owner);
+      assert.equal(lease.status, "active");
+      assert.equal(lease.lease_epoch, Number(source.lease_epoch) + Number(moved));
+      assert.equal(lease.version, Number(source.version) + Number(moved));
+      if (!wrote) assert.deepEqual(after, before);
+      const transfer = commits[1];
+      if (transfer) {
+        assert.equal(transfer.expected_provider_revision, prepared.provider_revision);
+        assert.deepEqual(transfer.next_projection, after.head);
+        const durable = await reader.readReceipt(transfer.operation_id);
+        if (durable.status !== "found") assert.fail("missing transfer receipt");
+        assert.equal(durable.provider_revision, after.provider_revision);
+        const decision = durable.receipts[0]!.result as JsonObject;
+        assert.equal(decision.claimed_by, request.target_agent_id);
+        assert.deepEqual(decision.lease, lease);
+      }
+      checks.push(`example : observe ${replay} ${hard} ${active} = (${result.ok}, ${wrote}, ${moved}) := by decide`);
+      if (!hard || !active) {
+        assert.equal(result.ok, false);
+        assert.equal(result.result, undefined);
+        assert.equal(wrote, false);
+      } else {
+        assert.equal(result.ok, true);
+        assert.equal((result.result as JsonObject).status, replay ? "replayed" : "applied");
+        assert.equal(moved, true);
+      }
+    }
+    for (const replay of [false, true]) {
+      await attempt(true, false, replay);
+      await attempt(false, true, replay);
+      await attempt(false, false, replay);
+      await attempt(true, true, replay);
+    }
+    assert.equal(commits.length, 2);
+    assert.deepEqual(await reader.readReceipt(sender.operation_id), original);
+    if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+      const model = await readFile(new URL("../models/handoff/Preparation.lean", import.meta.url), "utf8");
+      execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+        input: [model, "open Preparation", ...checks].join("\n"), timeout: 60000,
+      });
+    }
+  });
+
   test(`${provider}: idle handoff refuses a live execution, stale review, changed registration or note`, async t => {
     const f = await idleHandoff(t, provider);
     const busy = await loaded(f.store);

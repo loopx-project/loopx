@@ -291,7 +291,8 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
       original.request_sha256 !== canonicalAuthoritySha256(todoClaimRequestIdentity(sender)) ||
       original.operation_id !== preparation || claim.claim_operation_id !== preparation || claim.todo_id !== todoId ||
       claim.claimed_by !== owner || claim.execution_managed !== true || claim.todo_changed !== false ||
-      claim.lease_changed !== true || lease.owner !== owner ||
+      claim.handoff_mode !== "hard_lease" || claim.lease_changed !== true ||
+      lease.status !== "active" || lease.owner !== owner ||
       lease.idempotency_key !== claimExecutionKey(goalId, todoId, owner, preparation)) {
     return reject("claim_execution_unavailable", "The original sender execution could not be verified");
   }
