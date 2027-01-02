@@ -10,8 +10,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .work_item_regular_file_io import read_regular_file_text
 
 TASK_LEASE_SCHEMA_VERSION = "task_lease_v0"
+_MAX_TASK_LEASE_BYTES = 1 * 1024 * 1024
 
 
 class TaskLeaseError(ValueError):
@@ -28,10 +30,17 @@ class TaskLeaseError(ValueError):
 
 
 def read_lease(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+    raw = read_regular_file_text(
+        path,
+        max_bytes=_MAX_TASK_LEASE_BYTES,
+        label="task lease file",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if raw is None:
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(raw)
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise TaskLeaseError(
             f"lease file is not valid JSON: {path}",

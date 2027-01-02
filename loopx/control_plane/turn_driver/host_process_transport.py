@@ -16,9 +16,11 @@ from typing import Any
 from ...file_lock import lock_holder_host_label
 from ..effect_runtime import _node_executable
 from ..runtime.node_probe import node_typescript_flags
+from ..work_items.work_item_regular_file_io import read_regular_file_text
 from .host_bridge_transport import GuardedHostBridge
 
 HOST_RESULT_MAX_BYTES = 12_000
+_MAX_HOST_PROCESS_RECORD_BYTES = 1 * 1024 * 1024
 HostRequestFinalizer = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
 # Keep Python's Windows executable/batch launcher compatibility. No timeout,
@@ -81,6 +83,8 @@ def prepare_host_process_record(record_path: Path) -> None:
     The operation creator holds its dispatch lock. Retain any existing evidence;
     initialization must not erase a prior launch, including interrupted setup.
     """
+    if record_path.is_symlink():
+        raise OSError("host process record path must not be a symbolic link")
     if not record_path.exists():
         _write_host_process_record(record_path, {
             "schema_version": HOST_PROCESS_RECORD_SCHEMA_VERSION,
@@ -110,9 +114,16 @@ def host_process_supervisor_record(record_path: Path) -> Path:
 
 def _read_host_process_record(path: Path) -> dict[str, Any] | None:
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_HOST_PROCESS_RECORD_BYTES,
+            label="host process record",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return None
+        record = json.loads(raw)
     except (OSError, ValueError):
         return {}  # Unreadable evidence is different from an absent record.
     return record if isinstance(record, dict) else {}

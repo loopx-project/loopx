@@ -11,7 +11,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from ..work_items.work_item_regular_file_io import read_regular_file_bytes
 from .decision_capture import capture_page_range as _capture_page_range, open_regular_capture
+
+_MAX_TRACE_MANIFEST_BYTES = 16 * 1024 * 1024
+_MAX_INPUT_SOURCE_BYTES = 32 * 1024 * 1024
 
 
 def read_native_trace_file(path: Path, *, tail: bool = False) -> bytes:
@@ -354,8 +358,16 @@ def record_codex_input_source(
         if bundle.name in prior_bundles or not bundle.is_dir():
             continue
         manifest_path = bundle / "manifest.json"
-        manifest_path.resolve(strict=True).relative_to(trace_root.resolve(strict=True))
-        manifest = json.loads(manifest_path.read_bytes())
+        resolved_manifest = manifest_path.resolve(strict=True)
+        resolved_manifest.relative_to(trace_root.resolve(strict=True))
+        manifest = json.loads(
+            read_regular_file_bytes(
+                resolved_manifest,
+                max_bytes=_MAX_TRACE_MANIFEST_BYTES,
+                label="native trace manifest",
+                allow_hard_links=True,
+            )
+        )
         if not isinstance(manifest, dict):
             raise ValueError("Invalid native trace manifest")
         if (manifest.get("schema_version") == 1
@@ -379,7 +391,15 @@ def record_codex_input_source(
             path.chmod(0o600)
             output.write(data)
     except FileExistsError:
-        if path.read_bytes() != data:
+        if (
+            read_regular_file_bytes(
+                path,
+                max_bytes=_MAX_INPUT_SOURCE_BYTES,
+                label="native input source",
+                allow_hard_links=False,
+            )
+            != data
+        ):
             raise ValueError("Conflicting native input source")
     return path
 

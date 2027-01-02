@@ -16,6 +16,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from .work_item_regular_file_io import read_regular_file_bytes
+
+_MAX_TEAM_PLAN_SOURCE_BYTES = 16 * 1024 * 1024
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "registered_agent_ids_for_goal": ("...agent_registry", "registered_agent_ids_for_goal"),
     "load_registry": ("...history", "load_registry"),
@@ -94,7 +98,14 @@ def team_plan_state_fingerprint(
 
     registry_path = Path(registry_path).expanduser()
     try:
-        registry_digest = hashlib.sha256(registry_path.read_bytes()).hexdigest()
+        registry_digest = hashlib.sha256(
+            read_regular_file_bytes(
+                registry_path.resolve(),
+                max_bytes=_MAX_TEAM_PLAN_SOURCE_BYTES,
+                label="team plan registry",
+                allow_hard_links=True,
+            )
+        ).hexdigest()
     except OSError as exc:
         raise ValueError("the active LoopX registry is unavailable") from exc
     goal = _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id)
@@ -105,7 +116,14 @@ def team_plan_state_fingerprint(
     if not state_file.is_absolute():
         state_file = project / state_file
     try:
-        state_digest: str | None = hashlib.sha256(state_file.read_bytes()).hexdigest()
+        state_digest: str | None = hashlib.sha256(
+            read_regular_file_bytes(
+                state_file.expanduser().resolve(),
+                max_bytes=_MAX_TEAM_PLAN_SOURCE_BYTES,
+                label="team plan active state",
+                allow_hard_links=True,
+            )
+        ).hexdigest()
     except OSError:
         state_digest = None
     try:
@@ -230,10 +248,13 @@ def apply_team_plan(
             # Only native unpromoted admission may defer to the retained
             # receipt reader. A selected-provider failure still propagates.
             canonical = None
-        try:
-            source_bytes = state.read_bytes()
-        except FileNotFoundError:
-            source_bytes = None
+        source_bytes = read_regular_file_bytes(
+            state.expanduser().resolve(),
+            max_bytes=_MAX_TEAM_PLAN_SOURCE_BYTES,
+            label="team plan active state",
+            allow_hard_links=True,
+            missing_ok=True,
+        )
         try:
             source_text = source_bytes.decode("utf-8") if source_bytes is not None else None
         except UnicodeDecodeError:
@@ -256,10 +277,21 @@ def apply_team_plan(
             "current_state_fingerprint": read_fingerprint() if read_fingerprint else None,
             "source": {
                 "registry": str(registry_path.resolve()), "state_file": str(state.resolve()),
-                "registry_sha256": hashlib.sha256(registry_path.read_bytes()).hexdigest(),
+                "registry_sha256": hashlib.sha256(
+                    read_regular_file_bytes(
+                        registry_path.resolve(),
+                        max_bytes=_MAX_TEAM_PLAN_SOURCE_BYTES,
+                        label="team plan registry",
+                        allow_hard_links=True,
+                    )
+                ).hexdigest(),
                 # Absence is an observation, never a fresh source witness.
                 # The native owner checks receipts before source admission.
-                "state_sha256": hashlib.sha256(source_bytes).hexdigest() if source_text is not None else None,
+                "state_sha256": (
+                    hashlib.sha256(source_bytes).hexdigest()
+                    if source_bytes is not None and source_text is not None
+                    else None
+                ),
             },
             "locks": [lock_witness(target) for target in targets],
         })

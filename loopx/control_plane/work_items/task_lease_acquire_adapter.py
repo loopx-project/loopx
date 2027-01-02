@@ -16,16 +16,23 @@ from ..coordination.coordination_state_contract_generated import (
 )
 from ..todos.handoff_mode import HANDOFF_MODE_LEGACY
 from .local_lease_record import TASK_LEASE_SCHEMA_VERSION, TaskLeaseError
+from .work_item_regular_file_io import read_regular_file_bytes
 
 TASK_LEASE_LIFECYCLE_NATIVE_SCHEMA_VERSION = TASK_LEASE_LIFECYCLE_REQUEST_SCHEMA
 TASK_LEASE_AUTHORITY_SNAPSHOT_ATTEMPTS = 3
+_MAX_AUTHORITY_SOURCE_BYTES = 16 * 1024 * 1024
 
 
 def _authority_source_receipt(source_id: str, path: Path) -> dict[str, Any]:
     resolved = path.expanduser().resolve(strict=False)
-    try:
-        content = resolved.read_bytes()
-    except FileNotFoundError:
+    content = read_regular_file_bytes(
+        resolved,
+        max_bytes=_MAX_AUTHORITY_SOURCE_BYTES,
+        label=f"authority source {source_id}",
+        allow_hard_links=True,
+        missing_ok=True,
+    )
+    if content is None:
         return {
             "source_id": source_id,
             "path": str(resolved),

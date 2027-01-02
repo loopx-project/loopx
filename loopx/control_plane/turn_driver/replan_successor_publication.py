@@ -34,7 +34,10 @@ from ..todos.contract import normalize_todo_id
 from ..todos.list_readback import list_goal_todos
 from ..todos.mutation_api import update_goal_todo
 from ..todos.text import plan_todo_priority
+from ..work_items.work_item_regular_file_io import read_regular_file_text
 from .journal_store import TURN_KEY_RE, load_turn_journal, turn_journal_path
+
+_MAX_SUCCESSOR_LOCATOR_BYTES = 1 * 1024 * 1024
 
 STAGED_REPLAN_SUCCESSOR_RESUME_WHEN = "resume_at:9999-12-31T23:59:59Z"
 REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION = "loopx_replan_successor_locator_v0"
@@ -255,10 +258,17 @@ def _load_replan_successor_locator_doc(
         path = _replan_successor_locator_path(runtime_root, goal_id=goal_id, todo_id=todo_id)
     except ValueError:
         return None
-    if not path.exists() or path.is_symlink() or not path.is_file():
-        return None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_SUCCESSOR_LOCATOR_BYTES,
+            label="replan successor locator",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return None
+        doc = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(doc, Mapping):

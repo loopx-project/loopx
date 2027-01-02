@@ -16,6 +16,9 @@ from typing import Any
 from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..todos.path_resolution import resolve_todo_state_path
+from ..work_items.work_item_regular_file_io import read_regular_file_text
+
+_MAX_MONITOR_BATCH_STATE_BYTES = 16 * 1024 * 1024
 
 
 def _receipt_marker(operation_id: str) -> str:
@@ -100,9 +103,16 @@ def replay_legacy_monitor_poll(
     """Read immutable pre-promotion receipts without reopening a legacy writer."""
     _, state = resolve_todo_state_path(registry_path=registry_path, goal_id=request["goal_id"],
                                       require_existing=False)
-    if not state.exists():
+    state_text = read_regular_file_text(
+        state.expanduser().resolve(),
+        max_bytes=_MAX_MONITOR_BATCH_STATE_BYTES,
+        label="monitor batch state file",
+        allow_hard_links=True,
+        missing_ok=True,
+    )
+    if state_text is None:
         return None
-    previous = _read_receipt(state.read_text(encoding="utf-8"), request["operation_id"])
+    previous = _read_receipt(state_text, request["operation_id"])
     if previous is None:
         return None
     return _writeback(_plan(request, registered_agents=[], todos=[], previous_receipt=previous))
