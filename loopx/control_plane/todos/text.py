@@ -365,15 +365,62 @@ def merge_todo_id_lists(*values: object) -> list[str]:
     return todo_ids
 
 
+_WRITE_SCOPE_WINDOWS_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_WRITE_SCOPE_WHITESPACE = (
+    " \t\n\r\v\f\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_WRITE_SCOPE_FORBIDDEN_CHARS = re.compile(f"[{_WRITE_SCOPE_WHITESPACE}<>]")
+
+
+def _write_scope_character_class_end(pattern: str, start: int) -> int:
+    end = start + 1
+    if end < len(pattern) and pattern[end] == "!":
+        end += 1
+    if end < len(pattern) and pattern[end] == "]":
+        end += 1
+    return pattern.find("]", end)
+
+
 def _normalize_single_write_scope(raw: object) -> str | None:
-    scope = compact_todo_text(raw)
+    scope = ("" if raw is None else str(raw)).strip(_WRITE_SCOPE_WHITESPACE)
     if (
         not scope
         or len(scope) > TODO_WRITE_SCOPE_MAX_CHARS
         or scope.startswith(("/", "~"))
-        or ".." in scope.split("/")
-        or re.search(r"[\s<>]", scope)
+        or "\\" in scope
+        or _WRITE_SCOPE_WINDOWS_DRIVE_PREFIX.match(scope)
+        or _WRITE_SCOPE_FORBIDDEN_CHARS.search(scope)
     ):
+        return None
+    parts: list[str] = []
+    start = 0
+    index = 0
+    while index < len(scope):
+        if scope[index] == "[":
+            closing = _write_scope_character_class_end(scope, index)
+            if closing >= 0:
+                index = closing + 1
+                continue
+        code = ord(scope[index])
+        if code <= 0x1F or code == 0x7F:
+            return None
+        if scope[index] == "/":
+            parts.append(scope[start:index])
+            start = index + 1
+        index += 1
+    parts.append(scope[start:])
+    first_non_dot: str | None = None
+    for part in parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            return None
+        if first_non_dot is None:
+            first_non_dot = part
+    if first_non_dot is None:
+        return scope if scope.endswith("/") else None
+    if first_non_dot.startswith("~") or _WRITE_SCOPE_WINDOWS_DRIVE_PREFIX.match(first_non_dot):
         return None
     return scope
 

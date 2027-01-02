@@ -1,5 +1,11 @@
 /** Lexical request/scope codecs. No lease IO, admission or authority reads. */
 export const TODO_WRITE_SCOPE_MAX_CHARS = 160;
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/u;
+const FORBIDDEN_WRITE_SCOPE_CHARS = /[\s<>]/u;
+
+function isControlCharacter(code: number): boolean {
+  return code <= 0x1f || code === 0x7f;
+}
 
 function compactString(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -33,14 +39,15 @@ export function characterClassEnd(pattern: string, start: number): number {
 
 /**
  * Canonicalize one repository-relative scope without resolving it against a
- * host filesystem. Glob character classes retain their own slash semantics.
+ * host filesystem. Glob character classes retain their own slash and code-point
+ * range semantics while literal path text rejects ASCII control characters.
  */
 export function canonicalWriteScope(value: string): string | null {
   const scope = value.trim();
   if (
     scope.length === 0 || scope.length > TODO_WRITE_SCOPE_MAX_CHARS ||
     scope.startsWith("/") || scope.startsWith("~") || scope.includes("\\") ||
-    /[\s<>]/u.test(scope)
+    WINDOWS_DRIVE_PREFIX.test(scope) || FORBIDDEN_WRITE_SCOPE_CHARS.test(scope)
   ) {
     return null;
   }
@@ -54,6 +61,7 @@ export function canonicalWriteScope(value: string): string | null {
         continue;
       }
     }
+    if (isControlCharacter(scope.charCodeAt(index))) return null;
     if (scope[index] !== "/") continue;
     parts.push(scope.slice(start, index));
     start = index + 1;
@@ -67,6 +75,9 @@ export function canonicalWriteScope(value: string): string | null {
     canonical.push(part);
   }
   if (canonical.length === 0) return trailingSlash ? "./" : null;
+  if (canonical[0].startsWith("~") || WINDOWS_DRIVE_PREFIX.test(canonical[0])) {
+    return null;
+  }
   return `${canonical.join("/")}${trailingSlash ? "/" : ""}`;
 }
 
