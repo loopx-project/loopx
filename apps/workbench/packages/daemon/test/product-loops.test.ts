@@ -1595,3 +1595,31 @@ test('authority coercion handles Core metadata fields, redaction boundaries, fre
   }
   assert.equal(evidence.some(item => item.title === 'Deprecated Alias Copy'), false);
 });
+
+test('active authority aliases bridged by a later entry deduplicate consistently regardless of order or cap', () => {
+  const h = harness();
+  const evidenceFor = (authoritySources: unknown[], docItems: unknown[] = []) => h.service
+    .buildGoalSurfaceDataModel('goal-1', {
+      goal_id: 'goal-1',
+      authority_sources: authoritySources,
+      doc_registry: { items: docItems },
+    }).evidence;
+
+  const idOnly = { id: 'guide', title: 'Guide' };
+  const urlOnly = { title: 'Linked', url: 'https://example.com/guide' };
+  const activeBridge = { id: 'guide', title: 'Bridge', url: 'https://example.com/guide' };
+
+  assert.deepEqual(evidenceFor([idOnly, urlOnly, activeBridge]).map(item => item.title), ['Guide']);
+  assert.deepEqual(evidenceFor([idOnly, activeBridge, urlOnly]).map(item => item.title), ['Guide']);
+  assert.deepEqual(evidenceFor([urlOnly, idOnly], [activeBridge]).map(item => item.title), ['Linked']);
+
+  // An active bridge beyond MAX_EVIDENCE (40) still collapses the earlier split alias pair.
+  const filler = Array.from({ length: 42 }, (_, idx) => ({ id: `other-${idx}`, title: `Other ${idx}` }));
+  const bridgedBeyondCap = evidenceFor([idOnly, urlOnly, ...filler, activeBridge]);
+  assert.equal(bridgedBeyondCap.filter(item => item.title === 'Guide' || item.title === 'Linked').length, 1);
+  assert.equal(bridgedBeyondCap[0]?.title, 'Guide');
+
+  // Unbridged distinct entries still emit both, while a retired bridge suppresses the entire component.
+  assert.deepEqual(evidenceFor([idOnly, urlOnly]).map(item => item.title), ['Guide', 'Linked']);
+  assert.deepEqual(evidenceFor([idOnly, urlOnly, { ...activeBridge, status: 'retired' }]), []);
+});

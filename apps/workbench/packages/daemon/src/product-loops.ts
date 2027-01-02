@@ -2318,20 +2318,44 @@ function coerceAuthoritySources(candidates: readonly unknown[]): GoalEvidence[] 
     }
   }
 
-  const seen = new Set<string>();
-  const out: GoalEvidence[] = [];
-  for (const { entry, keys, inactive } of keyed) {
-    if (out.length >= MAX_EVIDENCE) break;
-    if (inactive) continue;
-    if (keys.some(key => blocked.has(key))) continue;
-    if (keys.some(key => seen.has(key))) {
-      // Preserve all aliases from duplicate entries as well; first source wins for presentation.
-      for (const key of keys) seen.add(key);
-      continue;
+  // Merge connected active aliases across ALL entries before emitting or applying MAX_EVIDENCE
+  // so a later entry bridging two aliases (e.g. id + url) collapses earlier split copies
+  // deterministically regardless of entry order, with the earliest renderable entry winning.
+  const active = keyed.map(row => !row.inactive && !row.keys.some(key => blocked.has(key)));
+  const parent = keyed.map((_, index) => index);
+  const find = (index: number): number => {
+    let cur = index;
+    while (parent[cur] !== cur) {
+      parent[cur] = parent[parent[cur]];
+      cur = parent[cur];
     }
-    const item = coerceAuthoritySource(entry, out.length);
+    return cur;
+  };
+  const union = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+  };
+  const firstByKey = new Map<string, number>();
+  for (let i = 0; i < keyed.length; i++) {
+    if (!active[i]) continue;
+    for (const key of keyed[i].keys) {
+      const prev = firstByKey.get(key);
+      if (prev === undefined) firstByKey.set(key, i);
+      else union(prev, i);
+    }
+  }
+
+  const emittedRoots = new Set<number>();
+  const out: GoalEvidence[] = [];
+  for (let i = 0; i < keyed.length; i++) {
+    if (out.length >= MAX_EVIDENCE) break;
+    if (!active[i]) continue;
+    const root = find(i);
+    if (emittedRoots.has(root)) continue;
+    const item = coerceAuthoritySource(keyed[i].entry, out.length);
     if (!item) continue;
-    for (const key of keys) seen.add(key);
+    emittedRoots.add(root);
     out.push(item);
   }
   return out.length ? out : undefined;
