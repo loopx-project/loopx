@@ -335,6 +335,15 @@ def _instant(value: object) -> str | None:
     return stamp.isoformat(timespec="microseconds") if stamp else None
 
 
+def overflow_handoff_eligible(
+    check: ScheduledTurnCheck, actor: Mapping[str, Any], todo_id: str | None, *, legacy: bool,
+) -> bool:
+    return _controller_result(
+        "overflow_handoff", **check.facts(), todo_id=todo_id, legacy=legacy,
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+    )["eligible"] is True
+
+
 def direct_progress_eligible(
     progress: Mapping[str, Any], *, stop: Any, start: Any, end: Any, upper: Any, following: bool,
     source: str, target: str, transitions: Sequence[tuple[str, str, object]], actor: Mapping[str, Any],

@@ -322,7 +322,7 @@ def _is_precommit_retryable_advancement_turn(
     if _is_zero_effect_pre_dispatch_failed_advancement_turn(turn, now=now):
         return True
     nl = _zero_write_advancement_response(turn, now=now)
-    if nl is None:
+    if nl is None or nl.get("error_code") == "context_window_exceeded":
         return False
     from .managed_retry import quota_cooldown_due_ms
     due_ms = quota_cooldown_due_ms(turn)

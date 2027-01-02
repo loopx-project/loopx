@@ -1792,6 +1792,13 @@ test("same-executor in-place cutover supports auto_rotation without unbound repl
   // Rotation during an outstanding handoff must still accept the original review trigger.
   const next = {...receiver, native_session_id: "thread-new-002"};
   const rotating = {...ledger, ...explicitCutover};
+  const recovery = {operation, event: "cutover", receiver: next, source_executor: receiver.executor_id,
+    auto_rotation: true, explicit_replan: true, rotation_source: receiver.native_session_id};
+  const recovered = projectReplanSemantics({...recovery, ledger: settled}).changes as JsonObject;
+  assert.equal((recovered.pending_cutover as JsonObject).replan_required, true);
+  for (const snapshot of [ledger, rotating, afterAuto]) {
+    assert.throws(() => projectReplanSemantics({...recovery, ledger: snapshot}), /rotation/);
+  }
   const rotated = {...rotating, ...projectReplanSemantics({operation, event: "cutover", ledger: rotating,
     receiver: next, source_executor: receiver.executor_id, auto_rotation: true, rotation_source: receiver.native_session_id}).changes as JsonObject};
   assert.deepEqual(rotated.pending_cutover, {...explicitPending, native_session_id: next.native_session_id});

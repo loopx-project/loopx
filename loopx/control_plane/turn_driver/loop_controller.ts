@@ -993,7 +993,37 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
 function reviewedWorkerFailure(run: JsonObject, proof: JsonObject, todo: string): boolean {
   return run.result_kind === "host_failure" && proof.automatic === true
     && proof.source === proof.target && proof.reviewed_todo === todo
-    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+    && ((object(run.host_failure).kind === "unknown" && run.error_code == null)
+      || (proof.source === "codex-app-server" && run.error_code === "context_window_exceeded"
+        && isDeepStrictEqual(run.host_failure, hostFailureRecordRequest({kind: run.error_code, attempt_text: "1"}))));
+}
+
+// Both a handoff and the subsequent admission need the original failed worker.
+// Qualifying the receipt alone never retries the host or reopens a task.
+function originalFailedWorker(run: JsonObject, actor: JsonObject, proof: JsonObject, todo: string): boolean {
+  const binding = unspentBinding(run, proof);
+  return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
+    && binding?.binding_kind === "todo" && binding.todo_id === todo
+    && proof.source === proof.journal_host && proof.source === proof.target
+    && run.status === "failed" && originalScheduledExecution(run, actor, false)
+    && proof.automatic === true && repeatableTurnStart(run, run.result_kind === "host_failure");
+}
+
+function overflowHandoff(params: JsonObject): boolean {
+  const run = object(params.execution), proof = object(params.stop_observation);
+  const host = object(run.host), todo = text(params.todo_id);
+  const kind = params.legacy === true ? "unknown" : "context_window_exceeded";
+  return host.kind === "codex-app-server" && host.executable === "built-in"
+    && proof.source === host.kind && run.result_kind === "host_failure"
+    && (params.legacy === true ? run.error_code == null : run.error_code === kind)
+    && isDeepStrictEqual(run.host_failure, hostFailureRecordRequest({kind, attempt_text: "1"}))
+    && (params.todo_id === null
+      ? originalScheduledExecution(run, object(params.actor), false) && proof.source === proof.journal_host
+        && !!text(proof.obligation) && proof.obligation === proof.delivered_obligation
+        && !!text(proof.context) && proof.context === proof.delivered
+        && provenReplanHostFailure(run, proof, proof.obligation)
+      : object(run.effects).state_written === false && unspentFirstFailure(run, proof)
+        && originalFailedWorker(run, object(params.actor), proof, todo));
 }
 
 // A repair or blocked no-spend writeback closes only its own slot, without progress credit.
@@ -1004,13 +1034,7 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
   // A provider cooldown closes a failed slot, never the task itself.
   // Unknown failures still need a settled review of this specific Todo.
   if (run.result_kind === "validation_failed" || reviewed || isQuotaExhaustedHostFailure(run)) {
-    const binding = unspentBinding(run, proof);
-    return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
-      && binding?.binding_kind === "todo" && binding.todo_id === todo
-      && proof.source === proof.journal_host && proof.source === proof.target
-      && run.status === "failed" && originalScheduledExecution(run, actor, false)
-      && proof.automatic === true && repeatableTurnStart(run, run.result_kind === "host_failure")
-      && workerFailureDelay(run, proof, reviewed) !== null;
+    return originalFailedWorker(run, actor, proof, todo) && workerFailureDelay(run, proof, reviewed) !== null;
   }
   if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
@@ -1054,6 +1078,8 @@ function workerFailureDelay(result: JsonObject, proof: JsonObject, reviewed = fa
       && isDeepStrictEqual(result.host_failure, hostFailureRecordRequest({kind, attempt_text: "1"}))
       ? quotaCooldownSeconds(result) : null;
   }
+  // A reviewed overflow opens a new window only for the explicitly retained task.
+  if (reviewed && result.error_code === "context_window_exceeded") return 0;
   const failure = observedHostFailure(result, proof);
   if (!failure || !hostCodeMatches(result.error_code, failure.kind)) return null;
   if (failure.kind === "unknown") return reviewed ? 0 : null;
@@ -1295,6 +1321,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
       case "pending_after_failure": return {ok: true, value: pendingAfterFailure(params)};
+      case "overflow_handoff": return {ok: true, value: {eligible: overflowHandoff(params)}};
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);

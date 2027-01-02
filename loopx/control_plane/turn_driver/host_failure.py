@@ -42,6 +42,7 @@ HOST_FAILURE_SCHEMA_VERSION = "loopx_turn_host_failure_v0"
 HOST_FAILURE_KINDS = frozenset(
     {
         "auth_failed",
+        "context_window_exceeded",
         "contract_rejected",
         "executor_timeout",
         "output_budget_exhausted",

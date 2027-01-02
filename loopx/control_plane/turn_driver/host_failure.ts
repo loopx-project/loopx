@@ -4,7 +4,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 
 const hostFailureKinds: ReadonlySet<string> = new Set([
-  "auth_failed", "contract_rejected", "executor_timeout", "output_budget_exhausted",
+  "auth_failed", "context_window_exceeded", "contract_rejected", "executor_timeout", "output_budget_exhausted",
   "provider_capacity", "provider_overloaded", "quota_exhausted", "rate_limited",
   "session_missing", "transport_lost", "unknown",
 ]);
