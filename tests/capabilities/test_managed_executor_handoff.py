@@ -1713,6 +1713,7 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
 
     from loopx.capabilities.native_chat import managed_retry as retry
     from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+    from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 
     store, runtime, *_ = steward
     sid, _, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
@@ -1736,11 +1737,13 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     def offer(**changes):
         store.update_turn(sid, turn["turn_id"], status="completed", completed_at=completed.isoformat(),
                           started_at="2026-01-15T09:59:40Z", response={"native_loopx": {**native, **changes}})
-        return _next_advancement(
-            store, actor, base=slot, todo_ids=set(choices), choices=choices, controller=runtime,
-            decision_for=lambda *_: None, recover=retry.recovery_probe(service, actor, choices=choices),
-            quota_recover=retry.quota_recovery_probe(service, actor, choices=choices),
-        )
+        # Match the request boundary in _read_bound_decisions. Each offer starts fresh.
+        with effect_runtime_request_scope():
+            return _next_advancement(
+                store, actor, base=slot, todo_ids=set(choices), choices=choices, controller=runtime,
+                decision_for=lambda *_: None, recover=retry.recovery_probe(service, actor, choices=choices),
+                quota_recover=retry.quota_recovery_probe(service, actor, choices=choices),
+            )
 
     due_ms = int(completed.timestamp() + 60) * 1000
     monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
